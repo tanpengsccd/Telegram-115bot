@@ -27,10 +27,11 @@
 - **自动重试开关（默认关闭）+ 2 倍指数退避**：可在 TG 面板第 2 页或 Web 设置页实时开关（开启时自动展示完整使用说明）；开启后每轮等待时间翻倍直到达到上限（24h / 2天 / 4天 / 8天 / 16天），成功或最终失败均引用原消息通知。
 - **稳定性增强**：修复 115 `code: 10008` 重复提交死循环、`ed2k`/Base32 磁力匹配差异、Token 过期降级不崩溃以及 Telegram `HTTPXRequest` 长连接防 502 问题。
 
-### 4. Web 管理端（手机/桌面 PWA）与外部 REST API
-- **双运行模式**：默认随 `app/115bot.py` 同进程启动（共享内存进度、115 限流器、Token 与 SQLite）；也可运行 `app/web_server.py` 纯 Web + API 独立启动（无需 TG Bot Token）。
-- **鉴权与文档**：Web 端使用 PBKDF2-SHA256 密码哈希 + `HttpOnly` 签名 Cookie；外部 API 支持 `X-API-Key` 或 `Authorization: Bearer <key>`，自动生成 Swagger 交互文档（`/docs`）。
-- **多端响应式 + SSE 实时流**：桌面端左侧固定侧边栏，手机端底部 5-Tab 固定导航（适配 Safe Area + PWA 添加到主屏幕）；任务队列与运行日志均支持 SSE 实时推送；Web/API 下载完成可选同步推送汇总到 Telegram。
+### 4. 零配置启动、Web 管理端（手机/桌面 PWA）与外部 REST API
+- **零配置全屏初始化向导**：无需手写 `config.yaml`，直接启动即可访问 Web（`:8115`）通过 3 步向导完成管理员账号、115 AppID 扫码授权、可选 Telegram Bot 与初始目录配置；已有配置或恢复备份自动跳过向导。
+- **Web 全量可视化配置 & TG Bot 热启停**：115 AppID、TG Bot（支持开关与热启停，改 Token 无需重启容器）、分类目录增删改、清理策略、STRM/Emby、Aria2、重试与联动设置均可在 Web 可视化维护。
+- **单目录纯用户数据 + 版本化原子 `config.yaml`**：通过 `DATA_DIR`（或自动识别 Docker `/config`、本地 `config/`）固定持久目录，目录内 **100% 仅存放持久用户数据**（`config.yaml`、`db.db`、`115_tokens.json`、`user_session.session`），运行日志独立移至 `tmp/115bot.log`；所有写入采用原子替换 + SQLite 单文件事务模式，支持外部脚本随时热备份且可完整恢复；Web 端提供带 `config_version` / `db_schema_version` 的纯 `config.yaml` 一键导出与校验迁移导入。
+- **双模式运行 & REST API**：默认由 `app/115bot.py` 同进程运行（共享实时进度、115 限流器与 Token），也支持 `app/web_server.py` 独立纯 Web 模式；Web 登录采用 PBKDF2-SHA256 + `HttpOnly` Cookie，外部 API 支持 `X-API-Key` / `Authorization: Bearer`，自带 Swagger 文档（`/docs`）与 SSE 实时推送。
 
 ---
 
@@ -74,67 +75,17 @@
 
 ---
 
-### 第二步：准备配置文件
+### 第二步：零配置直接启动（无需手写 `config.yaml`）
 
-```bash
-cp config/config.yaml.example config/config.yaml
-```
+现在**无需手动复制或编辑 `config.yaml`**！直接按下面任意一种方式启动后，打开 `http://<服务器IP>:8115` 即可通过 **3 步可视化向导**完成全部初始化：
+1. **设置管理员账号与密码**（PBKDF2 哈希存入 `config/config.yaml`）；
+2. **填写 115 AppID 并直接扫码授权**（可跳过稍后配置）；
+3. **可选填写 Telegram Bot Token / 用户 ID 与初始下载目录** → 点击完成，系统自动原子写入 `config/config.yaml`、自动登录并热启动 TG Bot。
 
-按需修改 `config/config.yaml` 中的关键配置：
-
-```yaml
-log_level: info
-
-# Telegram 基础配置（纯 Web 模式可留空）
-bot_token: "your_bot_token"
-allowed_user: [123456789]
-
-# 115 开放平台（推荐配置 115_app_id，之后直接扫码授权）
-115_app_id: "your_115_app_id"
-
-# 下载完成后自动清理小广告文件
-clean_policy:
-  switch: "on"
-  less_than: 400M
-
-# 短时间多条链接消息自动合并间隔（毫秒）
-msgs_merge_interval: 3000
-
-# 115 分类保存目录（首个目录或上次选择的目录会作为默认保存目录）
-category_folder:
-  - name: movies
-    display_name: 电影
-    path_map:
-      - name: 外语电影
-        path: /影视/电影/外语电影
-      - name: 华语电影
-        path: /影视/电影/华语电影
-
-# STRM 软链与 Emby（不需要生成 .strm 时建议设为 false，可大幅减少 API 请求）
-create_strm: false
-mount_root: /CloudNAS/115
-strm_root: /media/115
-emby_server: http://your_emby_server:8096
-api_key: your_emby_api_key
-
-# 交互与自动重试参数（控制面板 / Web 设置页的实时修改优先级高于此文件）
-retry_max_wait_hours: 24          # 自动重试最长等待上限：24 / 48 / 96 / 192 / 384（16天）
-auto_retry_enabled: false         # 自动重试机制开关（默认关闭）
-panel_refresh_debounce_sec: 3     # TG 底部控制面板防抖刷新间隔（秒）
-file_confirm_auto_timeout_sec: 30 # TG 多链接文件确认超时自动下载默认目录（秒，0 为关闭）
-
-# Web 控制台与 REST API 设置
-web:
-  enabled: true
-  host: "0.0.0.0"                 # 若仅通过本机 Nginx/1Panel 反代可改为 127.0.0.1
-  port: 8115
-  username: "admin"
-  password: "your_web_password"   # 留空则首次启动自动生成随机密码并输出在日志中
-  api_key: ""                     # 留空则首次启动自动生成，可在 Web 设置页查看/轮换
-  notify_tg_on_web_download: true # Web/API 下载完成后是否同步推送结果到 Telegram
-```
-
-> **安全提醒**：切勿提交或泄露 `config/config.yaml`、`config/115_tokens.json`、`config/*.db`、`config/user_session.session`、`app/images/qrcode.png`、`*.log` 等运行期敏感文件（已配置 `.gitignore` 忽略）。
+> **迁移与备份说明**：
+> - 所有持久用户数据固定存放在 `config/`（Docker 中为 `/config`，亦可用环境变量 `DATA_DIR` 指定），日志独立放在 `tmp/115bot.log`，外部备份脚本（如 1Panel 定时备份 / `rsync` / `tar`）可随时热备份 `config/` 并完整恢复。
+> - 也可随时在 Web「设置 → 导入导出 / 安全 / 日志」一键导出或上传导入携带 `config_version` 与 `db_schema_version` 的完整 `config.yaml`。
+> - 如需传统方式手动预填配置，可参考 [config/config.yaml.example](config/config.yaml.example)。
 
 ---
 
@@ -271,7 +222,10 @@ web:
 | `GET /api/v1/cloud/tasks?page=1` | 分页获取 115 官方云端离线任务 |
 | `DELETE /api/v1/cloud/tasks/{info_hash}?delete_source=false` | 删除单条 115 云端任务（可选同时删源文件） |
 | `POST /api/v1/cloud/tasks/clear` | 批量清空云端任务（`flag`: `1`全部 / `2`失败 / `4`已完成） |
-| `GET/PATCH /api/v1/settings` | 读取与修改自动重试开关、上限、TG 通知与默认目录 |
+| `GET/PUT /api/v1/config` | 读取与可视化保存全量配置（原子落盘 + 热启停 TG Bot） |
+| `GET /api/v1/config/export` / `POST /api/v1/config/import` | 导出带版本号的完整 `config.yaml` / 上传校验迁移导入 |
+| `GET /api/v1/tg/status` / `POST /api/v1/tg/restart` | 查看 Telegram Bot 在线状态与热重启 |
+| `GET/PATCH /api/v1/settings` | 快捷切换自动重试开关、上限、TG 通知与默认目录 |
 | `GET /api/v1/logs` / `GET /api/v1/logs/download` | 获取最近日志或下载完整 `115bot.log` |
 | `GET /api/v1/events/stream` / `GET /api/v1/logs/stream` | SSE 实时任务进度流与实时日志流（支持 `?api_key=`） |
 
@@ -337,6 +291,7 @@ rm -rf app/web/static && mkdir -p app/web/static && cp -r web-frontend/dist/. ap
 ### 2. 运行全套单元测试（无需真实凭证与网络）
 ```bash
 .venv/bin/python -m compileall -q app
+.venv/bin/python test_config_store_and_setup.py
 .venv/bin/python test_web_api.py
 .venv/bin/python test_file_link_parser_and_confirm.py
 .venv/bin/python test_batch_api_optimization.py

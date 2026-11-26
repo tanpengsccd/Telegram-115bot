@@ -9,8 +9,11 @@ import {
   AlertCircle,
   Loader2,
   Radio,
+  CheckSquare,
+  Square,
 } from 'lucide-react'
-import { api } from '../api/client'
+import { api, getCachedTasks, setCachedTasks } from '../api/client'
+import PaginationBar from '../components/PaginationBar'
 
 interface Props {
   onToast: (msg: string, type?: 'success' | 'error' | 'info') => void
@@ -31,11 +34,20 @@ const CAT_BADGE: Record<string, { label: string; cls: string }> = {
   fail: { label: '已失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
 }
 
+const LIST_PAGE_SIZE = 15
+
 export default function TasksPage({ onToast }: Props) {
+  const initialCache = getCachedTasks()
+
   const [filter, setFilter] = useState('all')
-  const [queueData, setQueueData] = useState<any>(null)
-  const [loading, setLoading] = useState(true)
+  const [page, setPage] = useState(1)
+  const [queueData, setQueueData] = useState<any>(initialCache)
+  const [loading, setLoading] = useState(!initialCache)
   const [sseConnected, setSseConnected] = useState(false)
+
+  // Batch selection (for persisted 'group' tasks)
+  const [selectedGroups, setSelectedGroups] = useState<Set<string>>(new Set())
+  const [batchBusy, setBatchBusy] = useState(false)
 
   // Detail modal state
   const [detailTarget, setDetailTarget] = useState<{ kind: string; id: string } | null>(null)
@@ -48,7 +60,8 @@ export default function TasksPage({ onToast }: Props) {
   const fetchQueue = async () => {
     setLoading(true)
     try {
-      const res = await api.listTasks('all', 120)
+      const res = await api.listTasks('all', 200)
+      setCachedTasks(res)
       setQueueData(res)
     } catch (err: any) {
       onToast(err?.message || '加载任务队列失败', 'error')
@@ -64,7 +77,9 @@ export default function TasksPage({ onToast }: Props) {
     es.onerror = () => setSseConnected(false)
     es.addEventListener('tasks', (ev: MessageEvent) => {
       try {
-        setQueueData(JSON.parse(ev.data))
+        const parsed = JSON.parse(ev.data)
+        setCachedTasks(parsed)
+        setQueueData(parsed)
         setLoading(false)
         setSseConnected(true)
       } catch {}
@@ -72,13 +87,62 @@ export default function TasksPage({ onToast }: Props) {
     return () => es.close()
   }, [])
 
-  const loadDetail = async (kind: string, id: string, page = 1, mode: 'all' | 'failed' = 'all') => {
+  const allTasks = queueData?.tasks || []
+  const visibleTasks = filter === 'all' ? allTasks : allTasks.filter((t: any) => t.category === filter)
+  const counts = queueData?.counts || { all: 0, run: 0, retry: 0, done: 0, fail: 0 }
+
+  const totalPages = Math.max(1, Math.ceil(visibleTasks.length / LIST_PAGE_SIZE))
+  const safePage = Math.min(page, totalPages)
+  const pageTasks = visibleTasks.slice((safePage - 1) * LIST_PAGE_SIZE, safePage * LIST_PAGE_SIZE)
+
+  useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages)
+    }
+  }, [page, totalPages])
+
+  const selectableGroupIds: string[] = pageTasks
+    .filter((t: any) => t.kind === 'group')
+    .map((t: any) => t.id)
+  const allPageSelected =
+    selectableGroupIds.length > 0 && selectableGroupIds.every((id) => selectedGroups.has(id))
+  const selectedCount = selectedGroups.size
+
+  const toggleGroupSelect = (gid: string) => {
+    setSelectedGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(gid)) {
+        next.delete(gid)
+      } else {
+        next.add(gid)
+      }
+      return next
+    })
+  }
+
+  const toggleSelectAllPage = () => {
+    if (allPageSelected) {
+      setSelectedGroups((prev) => {
+        const next = new Set(prev)
+        selectableGroupIds.forEach((id) => next.delete(id))
+        return next
+      })
+    } else {
+      setSelectedGroups((prev) => {
+        const next = new Set(prev)
+        selectableGroupIds.forEach((id) => next.add(id))
+        return next
+      })
+    }
+  }
+
+  const loadDetail = async (kind: string, id: string, targetPage = 1, mode: 'all' | 'failed' = 'all') => {
     setDetailLoading(true)
     try {
       const res =
         kind === 'live'
           ? await api.getLiveTask(id)
-          : await api.getGroupDetail(id, page, mode)
+          : await api.getGroupDetail(id, targetPage, mode)
       setDetailData(res)
     } catch (err: any) {
       onToast(err?.message || '获取任务明细失败', 'error')
@@ -89,9 +153,11 @@ export default function TasksPage({ onToast }: Props) {
 
   const openDetail = (task: any) => {
     setDetailTarget({ kind: task.kind, id: task.id })
-    setDetailMode(task.category === 'retry' || task.category === 'fail' ? 'failed' : 'all')
+    const defaultMode = task.category === 'retry' || task.category === 'fail' ? 'failed' : 'all'
+    setDetailMode(defaultMode)
     setDetailPage(1)
-    loadDetail(task.kind, task.id, 1, task.category === 'retry' || task.category === 'fail' ? 'failed' : 'all')
+    setDetailData(null)
+    loadDetail(task.kind, task.id, 1, defaultMode)
   }
 
   const handleRetryGroup = async (groupId: string) => {
@@ -115,6 +181,11 @@ export default function TasksPage({ onToast }: Props) {
     try {
       await api.deleteGroup(groupId)
       onToast('已删除任务记录', 'success')
+      setSelectedGroups((prev) => {
+        const next = new Set(prev)
+        next.delete(groupId)
+        return next
+      })
       if (detailTarget?.id === groupId) {
         setDetailTarget(null)
         setDetailData(null)
@@ -125,21 +196,111 @@ export default function TasksPage({ onToast }: Props) {
     }
   }
 
+  const handleBatchRetry = async () => {
+    const ids = Array.from(selectedGroups)
+    if (ids.length === 0) return
+    if (!window.confirm(`确认对选中的 ${ids.length} 个任务组触发立即重试？`)) return
+    setBatchBusy(true)
+    try {
+      const res = await api.batchRetryGroups(ids)
+      const msg =
+        res.failed > 0
+          ? `批量重试完成：已触发 ${res.retried} 组，跳过/失败 ${res.failed} 组`
+          : `已成功为 ${res.retried} 个任务组触发立即重试`
+      onToast(msg, res.failed > 0 ? 'info' : 'success')
+      setSelectedGroups(new Set())
+      fetchQueue()
+    } catch (err: any) {
+      onToast(err?.message || '批量重试失败', 'error')
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedGroups)
+    if (ids.length === 0) return
+    if (!window.confirm(`确认批量删除选中的 ${ids.length} 个任务组记录？（不会删除网盘已下载文件）`)) return
+    setBatchBusy(true)
+    try {
+      const res = await api.batchDeleteGroups(ids)
+      onToast(`已批量删除 ${res.deleted} 条任务组记录`, 'success')
+      setSelectedGroups(new Set())
+      fetchQueue()
+    } catch (err: any) {
+      onToast(err?.message || '批量删除失败', 'error')
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
   const handleClearCategory = async (cat: 'done' | 'fail') => {
     const label = cat === 'done' ? '已完成' : '已失败'
     if (!window.confirm(`确认清空所有「${label}」任务记录？（不影响网盘文件）`)) return
     try {
       const res = await api.clearGroups(cat)
       onToast(`已清空 ${res.removed} 条${label}记录`, 'success')
+      setSelectedGroups(new Set())
       fetchQueue()
     } catch (err: any) {
       onToast(err?.message || '清空失败', 'error')
     }
   }
 
-  const allTasks = queueData?.tasks || []
-  const visibleTasks = filter === 'all' ? allTasks : allTasks.filter((t: any) => t.category === filter)
-  const counts = queueData?.counts || { all: 0, run: 0, retry: 0, done: 0, fail: 0 }
+  const batchControlsSlot = (
+    <div className="flex flex-wrap items-center gap-2">
+      {selectableGroupIds.length > 0 && (
+        <button
+          type="button"
+          onClick={toggleSelectAllPage}
+          disabled={batchBusy}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium"
+        >
+          {allPageSelected ? (
+            <CheckSquare className="w-3.5 h-3.5 text-indigo-600" />
+          ) : (
+            <Square className="w-3.5 h-3.5 text-slate-400" />
+          )}
+          <span>{allPageSelected ? '取消全选本页' : '全选本页'}</span>
+        </button>
+      )}
+      {selectedCount > 0 ? (
+        <>
+          <span className="text-indigo-700 font-semibold">已选 {selectedCount} 组</span>
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={handleBatchRetry}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 font-medium"
+          >
+            {batchBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+            批量立即重试
+          </button>
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={handleBatchDelete}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 font-medium"
+          >
+            <Trash2 className="w-3 h-3" />
+            批量删除记录
+          </button>
+          <button
+            type="button"
+            disabled={batchBusy}
+            onClick={() => setSelectedGroups(new Set())}
+            className="px-2 py-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+          >
+            取消
+          </button>
+        </>
+      ) : (
+        <span className="text-slate-500">
+          当前筛选共 {visibleTasks.length} 条 · 第 {safePage} / {totalPages} 页
+        </span>
+      )}
+    </div>
+  )
 
   return (
     <div className="space-y-4">
@@ -157,7 +318,7 @@ export default function TasksPage({ onToast }: Props) {
             </span>
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            自动重试：{queueData?.auto_retry_enabled ? `已开启（上限 ${queueData.retry_max_wait_label}）` : '已关闭（可点击详情手动重试）'}
+            自动重试：{queueData?.auto_retry_enabled ? `已开启（上限 ${queueData.retry_max_wait_label}）` : '已关闭（可勾选批量重试或点进详情）'}
           </p>
         </div>
 
@@ -189,7 +350,11 @@ export default function TasksPage({ onToast }: Props) {
           return (
             <button
               key={f.key}
-              onClick={() => setFilter(f.key)}
+              onClick={() => {
+                setFilter(f.key)
+                setPage(1)
+                setSelectedGroups(new Set())
+              }}
               className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-medium border transition flex items-center gap-1.5 ${
                 active
                   ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -209,36 +374,83 @@ export default function TasksPage({ onToast }: Props) {
         })}
       </div>
 
+      {/* 顶部固定：批量操作 + 翻页栏 */}
+      {visibleTasks.length > 0 && (
+        <PaginationBar
+          position="top"
+          page={safePage}
+          totalPages={totalPages}
+          totalCount={visibleTasks.length}
+          loading={loading}
+          onPageChange={(p) => setPage(p)}
+          leftSlot={batchControlsSlot}
+        />
+      )}
+
       {/* 任务卡片列表 */}
-      {visibleTasks.length === 0 ? (
+      {loading && !queueData ? (
+        <div className="bg-white rounded-2xl border border-indigo-200/80 p-10 flex flex-col items-center justify-center text-center gap-3 shadow-xs">
+          <div className="w-12 h-12 rounded-full bg-indigo-50 flex items-center justify-center">
+            <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+          </div>
+          <div className="text-base font-bold text-slate-900">正在加载统一任务队列…</div>
+          <p className="text-xs sm:text-sm text-slate-500">正在同步进行中任务与历史批次记录，请稍候</p>
+        </div>
+      ) : visibleTasks.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200/80 p-10 text-center text-sm text-slate-400">
           当前筛选下暂无任务记录
         </div>
       ) : (
         <div className="space-y-2.5">
-          {visibleTasks.map((t: any) => {
+          {pageTasks.map((t: any) => {
             const badge = CAT_BADGE[t.category] || CAT_BADGE.done
             const pct = t.total > 0 ? Math.round((t.success / t.total) * 100) : 0
+            const isSelectable = t.kind === 'group'
+            const isSelected = isSelectable && selectedGroups.has(t.id)
+
             return (
               <div
                 key={`${t.kind}-${t.id}`}
                 onClick={() => openDetail(t)}
-                className="cursor-pointer bg-white rounded-2xl border border-slate-200/80 hover:border-indigo-300 p-4 shadow-xs transition active:scale-[0.995]"
+                className={`cursor-pointer rounded-2xl border p-4 shadow-xs transition active:scale-[0.995] ${
+                  isSelected
+                    ? 'bg-indigo-50/50 border-indigo-300'
+                    : 'bg-white border-slate-200/80 hover:border-indigo-300'
+                }`}
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${badge.cls}`}>
-                        {badge.label}
-                      </span>
-                      <span className="text-sm font-semibold text-slate-900 truncate">{t.title}</span>
-                    </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
-                      <span>成功 {t.success}/{t.total}</span>
-                      <span>第 {t.attempt} 次尝试</span>
-                      {t.stage && t.kind === 'live' && <span className="text-sky-600">{t.stage}</span>}
-                      {t.next_retry_text && <span className="text-amber-600">下次重试：{t.next_retry_text}</span>}
-                      <span>{t.created_text}</span>
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    {isSelectable && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleGroupSelect(t.id)
+                        }}
+                        className="mt-0.5 p-0.5 rounded text-slate-400 hover:text-indigo-600 shrink-0"
+                        aria-label={`选择任务组 ${t.title}`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4 text-indigo-600" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                        <span className="text-sm font-semibold text-slate-900 truncate">{t.title}</span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                        <span>成功 {t.success}/{t.total}</span>
+                        <span>第 {t.attempt} 次尝试</span>
+                        {t.stage && t.kind === 'live' && <span className="text-sky-600">{t.stage}</span>}
+                        {t.next_retry_text && <span className="text-amber-600">下次重试：{t.next_retry_text}</span>}
+                        <span>{t.created_text}</span>
+                      </div>
                     </div>
                   </div>
                   <div className="text-right shrink-0">
@@ -263,6 +475,19 @@ export default function TasksPage({ onToast }: Props) {
             )
           })}
         </div>
+      )}
+
+      {/* 底部固定：翻页栏 */}
+      {visibleTasks.length > 0 && (totalPages > 1 || selectedCount > 0) && (
+        <PaginationBar
+          position="bottom"
+          page={safePage}
+          totalPages={totalPages}
+          totalCount={visibleTasks.length}
+          loading={loading}
+          onPageChange={(p) => setPage(p)}
+          leftSlot={selectedCount > 0 ? batchControlsSlot : undefined}
+        />
       )}
 
       {/* 任务明细抽屉 / 弹窗 */}
@@ -291,8 +516,9 @@ export default function TasksPage({ onToast }: Props) {
 
             <div className="p-5 overflow-y-auto flex-1 space-y-4">
               {detailLoading && !detailData ? (
-                <div className="py-12 flex justify-center">
-                  <Loader2 className="w-7 h-7 animate-spin text-indigo-600" />
+                <div className="py-12 flex flex-col items-center justify-center gap-3 text-center">
+                  <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
+                  <div className="text-sm font-medium text-slate-700">正在加载任务明细…</div>
                 </div>
               ) : detailData ? (
                 <>
@@ -346,6 +572,20 @@ export default function TasksPage({ onToast }: Props) {
                     </div>
                   )}
 
+                  {/* 明细顶部翻页栏 */}
+                  {detailData.kind === 'group' && detailData.total_pages > 1 && (
+                    <PaginationBar
+                      position="inline"
+                      page={detailData.page}
+                      totalPages={detailData.total_pages}
+                      loading={detailLoading}
+                      onPageChange={(p) => {
+                        setDetailPage(p)
+                        loadDetail('group', detailTarget.id, p, detailMode)
+                      }}
+                    />
+                  )}
+
                   {/* 逐条磁力明细 */}
                   <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl">
                     {(detailData.items || []).map((it: any) => (
@@ -378,34 +618,18 @@ export default function TasksPage({ onToast }: Props) {
                     ))}
                   </div>
 
+                  {/* 明细底部翻页栏 */}
                   {detailData.kind === 'group' && detailData.total_pages > 1 && (
-                    <div className="flex items-center justify-center gap-3 text-xs">
-                      <button
-                        disabled={detailPage <= 1}
-                        onClick={() => {
-                          const p = detailPage - 1
-                          setDetailPage(p)
-                          loadDetail('group', detailTarget.id, p, detailMode)
-                        }}
-                        className="px-3 py-1.5 rounded-lg border border-slate-200 disabled:opacity-40"
-                      >
-                        上一页
-                      </button>
-                      <span className="text-slate-500">
-                        {detailData.page} / {detailData.total_pages}
-                      </span>
-                      <button
-                        disabled={detailPage >= detailData.total_pages}
-                        onClick={() => {
-                          const p = detailPage + 1
-                          setDetailPage(p)
-                          loadDetail('group', detailTarget.id, p, detailMode)
-                        }}
-                        className="px-3 py-1.5 rounded-lg border border-slate-200 disabled:opacity-40"
-                      >
-                        下一页
-                      </button>
-                    </div>
+                    <PaginationBar
+                      position="inline"
+                      page={detailData.page}
+                      totalPages={detailData.total_pages}
+                      loading={detailLoading}
+                      onPageChange={(p) => {
+                        setDetailPage(p)
+                        loadDetail('group', detailTarget.id, p, detailMode)
+                      }}
+                    />
                   )}
                 </>
               ) : null}

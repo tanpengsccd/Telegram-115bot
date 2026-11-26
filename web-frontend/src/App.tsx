@@ -10,7 +10,8 @@ import {
   Loader2,
   ExternalLink,
 } from 'lucide-react'
-import { api, setUnauthorizedHandler } from './api/client'
+import { api, clearAllClientCache, setUnauthorizedHandler } from './api/client'
+import SetupWizardPage from './pages/SetupWizardPage'
 import LoginPage from './pages/LoginPage'
 import DashboardPage from './pages/DashboardPage'
 import DownloadPage from './pages/DownloadPage'
@@ -28,6 +29,7 @@ const NAV_ITEMS = [
 
 export default function App() {
   const [checkingAuth, setCheckingAuth] = useState(true)
+  const [initialized, setInitialized] = useState(true)
   const [username, setUsername] = useState<string | null>(null)
   const [tab, setTab] = useState('dashboard')
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' | 'info' } | null>(null)
@@ -47,9 +49,24 @@ export default function App() {
       setUsername(null)
     })
     api
-      .me()
-      .then((res) => setUsername(res.username))
-      .catch(() => setUsername(null))
+      .setupStatus()
+      .then((st) => {
+        if (!st.initialized) {
+          setInitialized(false)
+          return
+        }
+        setInitialized(true)
+        return api
+          .me()
+          .then((res) => setUsername(res.username))
+          .catch(() => setUsername(null))
+      })
+      .catch(() => {
+        return api
+          .me()
+          .then((res) => setUsername(res.username))
+          .catch(() => setUsername(null))
+      })
       .finally(() => setCheckingAuth(false))
   }, [])
 
@@ -57,14 +74,38 @@ export default function App() {
     try {
       await api.logout()
     } catch {}
+    clearAllClientCache()
     setUsername(null)
   }
 
   if (checkingAuth) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <Loader2 className="w-8 h-8 animate-spin text-indigo-600" />
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
+        <div className="bg-white border border-slate-200/80 rounded-2xl shadow-sm px-8 py-7 max-w-sm w-full flex flex-col items-center text-center gap-3">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-600 to-sky-500 flex items-center justify-center text-white shadow-xs">
+            <CloudDownload className="w-6 h-6" />
+          </div>
+          <div className="flex items-center gap-2 text-base font-bold text-slate-900">
+            <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+            <span>正在连接控制台…</span>
+          </div>
+          <p className="text-xs text-slate-500 leading-relaxed">
+            正在检查系统初始化状态与登录会话，请稍候
+          </p>
+        </div>
       </div>
+    )
+  }
+
+  if (!initialized) {
+    return (
+      <SetupWizardPage
+        onComplete={(u) => {
+          setInitialized(true)
+          setUsername(u)
+          showToast('初始化完成，欢迎使用！', 'success')
+        }}
+      />
     )
   }
 

@@ -205,13 +205,17 @@ class OpenAPI_115:
     def get_token(self):
         if not self.refresh_token or not self.access_token:
             if not os.path.exists(init.TOKEN_FILE):
-                app_id = init.bot_config.get('115_app_id')
-                if app_id and str(app_id).lower() != "your_115_app_id":
-                    init.logger.info("正在进入PKCE授权流程，获取refresh_token...")
-                    self.auth_pkce(init.get_primary_user(), app_id)
+                app_id = str((init.bot_config or {}).get('115_app_id') or '').strip()
+                primary_user = init.get_primary_user()
+                if app_id and app_id.lower() != "your_115_app_id" and primary_user:
+                    # 仅在 TG 消息队列已就绪时走 TG 推送扫码，否则交由 Web 端扫码授权
+                    import app.utils.message_queue as mq
+                    if mq.global_loop is not None and mq.message_queue is not None:
+                        init.logger.info("正在进入PKCE授权流程，获取refresh_token...")
+                        self.auth_pkce(primary_user, app_id)
                 else:
-                    _access_token = init.bot_config.get('access_token', '')
-                    _refresh_token = init.bot_config.get('refresh_token', '')
+                    _access_token = str((init.bot_config or {}).get('access_token') or '').strip()
+                    _refresh_token = str((init.bot_config or {}).get('refresh_token') or '').strip()
                     if _access_token and _refresh_token and \
                        _access_token.lower() != "your_access_token" and \
                        _refresh_token.lower() != "your_refresh_token":
@@ -219,11 +223,12 @@ class OpenAPI_115:
                         self.refresh_token = _refresh_token
                         init.logger.info("使用配置文件中的access_token和refresh_token")
                         self.save_token_to_file(self.access_token, self.refresh_token, init.TOKEN_FILE)
-            with open(init.TOKEN_FILE, 'r', encoding='utf-8') as f:
-                tokens = json.load(f)
-                # 从文件中读取access_token和refresh_token
-                self.access_token = tokens.get('access_token', '')
-                self.refresh_token = tokens.get('refresh_token', '')
+            if os.path.exists(init.TOKEN_FILE):
+                with open(init.TOKEN_FILE, 'r', encoding='utf-8') as f:
+                    tokens = json.load(f)
+                    # 从文件中读取access_token和refresh_token
+                    self.access_token = tokens.get('access_token', '')
+                    self.refresh_token = tokens.get('refresh_token', '')
         
         
     def auth_pkce(self, sub_user, app_id):
@@ -1947,10 +1952,12 @@ class OpenAPI_115:
             
     @staticmethod
     def save_token_to_file(access_token: str, refresh_token: str, file_path: str):
-        """将access_token和refresh_token保存到文件"""
-        with open(file_path, 'w', encoding='utf-8') as f:
-            json.dump({"access_token": access_token, "refresh_token": refresh_token}, f)
-        init.logger.info(f"Tokens saved to {file_path}")
+        """将access_token和refresh_token原子写入文件（防止外部热备份拿到半截JSON）"""
+        from app.core.config_store import atomic_write_text
+        payload = json.dumps({"access_token": access_token, "refresh_token": refresh_token}, ensure_ascii=False)
+        atomic_write_text(file_path, payload)
+        if init.logger:
+            init.logger.info(f"Tokens saved atomically to {file_path}")
         
     @staticmethod
     def get_challenge() -> str:

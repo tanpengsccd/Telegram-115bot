@@ -110,6 +110,11 @@ def get_retry_max_wait_seconds() -> int:
 def set_retry_max_wait_hours(hours) -> int:
     normalized = normalize_retry_cap_hours(hours)
     set_setting(RETRY_CAP_SETTING_KEY, normalized)
+    try:
+        from app.core.config_store import update_config_fields
+        update_config_fields(lambda cfg: cfg.__setitem__(RETRY_CAP_SETTING_KEY, normalized))
+    except Exception:
+        pass
     return normalized
 
 
@@ -165,6 +170,11 @@ def is_auto_retry_enabled() -> bool:
 def set_auto_retry_enabled(enabled: bool) -> bool:
     flag = bool(enabled)
     set_setting(AUTO_RETRY_SETTING_KEY, "1" if flag else "0")
+    try:
+        from app.core.config_store import update_config_fields
+        update_config_fields(lambda cfg: cfg.__setitem__(AUTO_RETRY_SETTING_KEY, flag))
+    except Exception:
+        pass
     return flag
 
 

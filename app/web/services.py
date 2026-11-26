@@ -2,6 +2,7 @@
 """Shared business service layer backing both the Web UI and external REST API."""
 
 import os
+import threading
 import time
 import uuid
 from collections import deque
@@ -64,8 +65,33 @@ from app.utils.task_tracker import (
 )
 from app.web.auth import get_api_key, get_web_username
 from app.web.config import get_notify_tg_on_web_download, set_notify_tg_on_web_download
+from app.utils.operation_log import list_recent_operations, clear_operation_logs
 
 TZ_CN = timezone(timedelta(hours=8))
+
+_cache_lock = threading.RLock()
+_status_115_cache: Optional[Dict] = None
+_cloud_page_cache: Dict[int, Dict] = {}
+
+
+def invalidate_status_cache() -> None:
+    global _status_115_cache
+    with _cache_lock:
+        _status_115_cache = None
+
+
+def invalidate_cloud_tasks_cache(page: Optional[int] = None) -> None:
+    with _cache_lock:
+        if page is None:
+            _cloud_page_cache.clear()
+        else:
+            _cloud_page_cache.pop(int(page), None)
+
+
+def reset_web_caches() -> None:
+    """Clear status & cloud page caches (useful for unit tests)."""
+    invalidate_status_cache()
+    invalidate_cloud_tasks_cache()
 
 _PARSER_KIND_TO_URL_TYPE = {
     "magnet": DownloadUrlType.MAGNET,
@@ -153,64 +179,90 @@ def get_categories_list() -> List[Dict]:
     return result
 
 
-def get_status_payload() -> Dict:
+def get_status_payload(force: bool = False) -> Dict:
+    global _status_115_cache
     uid = get_effective_user_id()
-    user_info = None
-    quota_info = None
-    if init.openapi_115 is not None:
-        try:
-            user_info = init.openapi_115.get_user_info()
-            if isinstance(user_info, dict) and "user_name" in user_info:
-                quota_info = init.openapi_115.get_quota_info()
-        except Exception as e:
-            if init.logger:
-                init.logger.warn(f"Web 状态查询获取 115 信息异常: {e}")
 
-    authorized = isinstance(user_info, dict) and "user_name" in user_info
-    account = None
-    storage = None
-    if authorized:
-        vip = user_info.get("vip_info") or {}
-        rt_space = user_info.get("rt_space_info") or {}
-        account = {
-            "user_id": user_info.get("user_id"),
-            "user_name": user_info.get("user_name"),
-            "vip_level": vip.get("level_name") or "普通用户",
-            "vip_expire": _fmt_ts(vip.get("expire")),
-        }
-        storage = {
-            "total": rt_space.get("all_total", {}).get("size_format", "未知"),
-            "used": rt_space.get("all_use", {}).get("size_format", "未知"),
-            "remain": rt_space.get("all_remain", {}).get("size_format", "未知"),
-            "total_bytes": rt_space.get("all_total", {}).get("size", 0),
-            "used_bytes": rt_space.get("all_use", {}).get("size", 0),
-            "remain_bytes": rt_space.get("all_remain", {}).get("size", 0),
-        }
+    with _cache_lock:
+        cached_entry = dict(_status_115_cache) if _status_115_cache is not None else None
 
-    quota = None
-    if isinstance(quota_info, dict) and "count" in quota_info:
-        total_q = int(quota_info.get("count") or 0)
-        used_q = int(quota_info.get("used") or 0)
-        surplus_q = int(quota_info.get("surplus", max(0, total_q - used_q)) or 0)
-        quota = {
-            "total": total_q,
-            "used": used_q,
-            "surplus": surplus_q,
-            "max_size": quota_info.get("max_size"),
-            "reset_packages": _extract_quota_packages(quota_info),
+    served_from_cache = False
+    if not force and cached_entry is not None:
+        served_from_cache = True
+        snapshot = cached_entry
+    else:
+        user_info = None
+        quota_info = None
+        if init.openapi_115 is not None:
+            try:
+                user_info = init.openapi_115.get_user_info()
+                if isinstance(user_info, dict) and "user_name" in user_info:
+                    quota_info = init.openapi_115.get_quota_info()
+            except Exception as e:
+                if init.logger:
+                    init.logger.warn(f"Web 状态查询获取 115 信息异常: {e}")
+
+        authorized = isinstance(user_info, dict) and "user_name" in user_info
+        account = None
+        storage = None
+        if authorized:
+            vip = user_info.get("vip_info") or {}
+            rt_space = user_info.get("rt_space_info") or {}
+            account = {
+                "user_id": user_info.get("user_id"),
+                "user_name": user_info.get("user_name"),
+                "vip_level": vip.get("level_name") or "普通用户",
+                "vip_expire": _fmt_ts(vip.get("expire")),
+            }
+            storage = {
+                "total": rt_space.get("all_total", {}).get("size_format", "未知"),
+                "used": rt_space.get("all_use", {}).get("size_format", "未知"),
+                "remain": rt_space.get("all_remain", {}).get("size_format", "未知"),
+                "total_bytes": rt_space.get("all_total", {}).get("size", 0),
+                "used_bytes": rt_space.get("all_use", {}).get("size", 0),
+                "remain_bytes": rt_space.get("all_remain", {}).get("size", 0),
+            }
+
+        quota = None
+        if isinstance(quota_info, dict) and "count" in quota_info:
+            total_q = int(quota_info.get("count") or 0)
+            used_q = int(quota_info.get("used") or 0)
+            surplus_q = int(quota_info.get("surplus", max(0, total_q - used_q)) or 0)
+            quota = {
+                "total": total_q,
+                "used": used_q,
+                "surplus": surplus_q,
+                "max_size": quota_info.get("max_size"),
+                "reset_packages": _extract_quota_packages(quota_info),
+            }
+
+        now_ts = int(time.time())
+        now_text = datetime.fromtimestamp(now_ts, tz=TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
+        snapshot = {
+            "authorized": authorized,
+            "account": account,
+            "storage": storage,
+            "quota": quota,
+            "updated_at": now_ts,
+            "updated_text": now_text,
         }
+        with _cache_lock:
+            _status_115_cache = dict(snapshot)
 
     app_id = str((init.bot_config or {}).get("115_app_id") or "").strip()
     can_qr_auth = bool(app_id and app_id.lower() != "your_115_app_id")
 
     return {
         "version": BOT_VERSION,
-        "server_time": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
-        "authorized": authorized,
+        "server_time": snapshot["updated_text"],
+        "updated_at": snapshot["updated_at"],
+        "updated_text": snapshot["updated_text"],
+        "cached": served_from_cache,
+        "authorized": snapshot["authorized"],
         "can_qr_auth": can_qr_auth,
-        "account": account,
-        "storage": storage,
-        "quota": quota,
+        "account": snapshot["account"],
+        "storage": snapshot["storage"],
+        "quota": snapshot["quota"],
         "remembered_save_path": get_user_last_save_path(uid),
         "default_save_path": get_default_save_path(uid),
         "categories": get_categories_list(),
@@ -218,6 +270,7 @@ def get_status_payload() -> Dict:
         "retry_max_wait_hours": get_retry_max_wait_hours(),
         "retry_max_wait_label": format_retry_cap_label(),
         "notify_tg_on_web_download": get_notify_tg_on_web_download(),
+        "recent_operations": list_recent_operations(limit=15),
     }
 
 
@@ -579,9 +632,62 @@ def retry_group_payload(group_id: str) -> Dict:
     return retry_batch_group_now(group_id)
 
 
+def batch_retry_groups_payload(group_ids: List[str]) -> Dict:
+    unique_ids: List[str] = []
+    seen = set()
+    for gid in group_ids or []:
+        g = str(gid or "").strip()
+        if g and g not in seen:
+            seen.add(g)
+            unique_ids.append(g)
+    if not unique_ids:
+        raise ValueError("请至少选择一个任务组")
+
+    retried = 0
+    failed = 0
+    results: List[Dict] = []
+    for gid in unique_ids:
+        try:
+            res = retry_batch_group_now(gid)
+            ok = bool(res.get("ok"))
+            if ok:
+                retried += 1
+            else:
+                failed += 1
+            results.append({"group_id": gid, "ok": ok, "message": res.get("message") or ""})
+        except Exception as e:
+            failed += 1
+            results.append({"group_id": gid, "ok": False, "message": str(e)})
+    return {
+        "ok": retried > 0 or failed == 0,
+        "total": len(unique_ids),
+        "retried": retried,
+        "failed": failed,
+        "results": results,
+    }
+
+
 def delete_group_payload(group_id: str) -> Dict:
     delete_batch_task_group(group_id)
     return {"ok": True, "group_id": group_id}
+
+
+def batch_delete_groups_payload(group_ids: List[str]) -> Dict:
+    unique_ids: List[str] = []
+    seen = set()
+    for gid in group_ids or []:
+        g = str(gid or "").strip()
+        if g and g not in seen:
+            seen.add(g)
+            unique_ids.append(g)
+    if not unique_ids:
+        raise ValueError("请至少选择一个任务组")
+
+    deleted = 0
+    for gid in unique_ids:
+        delete_batch_task_group(gid)
+        deleted += 1
+    return {"ok": True, "total": len(unique_ids), "deleted": deleted}
 
 
 def clear_groups_payload(category: str) -> Dict:
@@ -591,9 +697,19 @@ def clear_groups_payload(category: str) -> Dict:
     return {"ok": True, "category": category, "removed": removed}
 
 
-def get_cloud_tasks_payload(page: int = 1) -> Dict:
+def get_cloud_tasks_payload(page: int = 1, force: bool = False) -> Dict:
     page = max(1, int(page or 1))
+    if not force:
+        with _cache_lock:
+            cached = _cloud_page_cache.get(page)
+            if cached is not None:
+                res = dict(cached)
+                res["cached"] = True
+                return res
+
     tasks, total_count, page_count = _fetch_cloud_tasks_page(page=page)
+    now_ts = int(time.time())
+    now_text = datetime.fromtimestamp(now_ts, tz=TZ_CN).strftime("%Y-%m-%d %H:%M:%S")
     if tasks is None:
         return {
             "ok": False,
@@ -601,6 +717,9 @@ def get_cloud_tasks_payload(page: int = 1) -> Dict:
             "page_count": 1,
             "total_count": 0,
             "tasks": [],
+            "cached": False,
+            "updated_at": now_ts,
+            "updated_text": now_text,
             "error": "无法获取 115 云端离线任务，请检查 115 授权状态",
         }
     items = []
@@ -626,20 +745,65 @@ def get_cloud_tasks_payload(page: int = 1) -> Dict:
             "add_time": t.get("add_time"),
             "add_time_text": _fmt_ts(t.get("add_time")) if t.get("add_time") else None,
         })
-    return {
+    payload = {
         "ok": True,
         "page": page,
         "page_count": page_count,
         "total_count": total_count,
         "tasks": items,
+        "cached": False,
+        "updated_at": now_ts,
+        "updated_text": now_text,
     }
+    with _cache_lock:
+        _cloud_page_cache[page] = dict(payload)
+    return payload
 
 
 def delete_cloud_task_payload(info_hash: str, delete_source: bool = False) -> Dict:
     if init.openapi_115 is None:
         raise RuntimeError("115 客户端尚未初始化")
     ok = bool(init.openapi_115.del_faild_offline_task(info_hash, delete_source))
+    if ok:
+        invalidate_cloud_tasks_cache()
     return {"ok": ok, "info_hash": info_hash, "delete_source": delete_source}
+
+
+def batch_delete_cloud_tasks_payload(info_hashes: List[str], delete_source: bool = False) -> Dict:
+    if init.openapi_115 is None:
+        raise RuntimeError("115 客户端尚未初始化")
+    unique_hashes: List[str] = []
+    seen = set()
+    for ih in info_hashes or []:
+        h = str(ih or "").strip()
+        if h and h not in seen:
+            seen.add(h)
+            unique_hashes.append(h)
+    if not unique_hashes:
+        raise ValueError("请至少选择一个云端任务")
+
+    deleted = 0
+    failed = 0
+    for ih in unique_hashes:
+        try:
+            ok = bool(init.openapi_115.del_faild_offline_task(ih, bool(delete_source)))
+            if ok:
+                deleted += 1
+            else:
+                failed += 1
+        except Exception as e:
+            failed += 1
+            if init.logger:
+                init.logger.warn(f"批量删除 115 云端任务失败 ({ih}): {e}")
+    if deleted > 0:
+        invalidate_cloud_tasks_cache()
+    return {
+        "ok": deleted > 0,
+        "total": len(unique_hashes),
+        "deleted": deleted,
+        "failed": failed,
+        "delete_source": bool(delete_source),
+    }
 
 
 def clear_cloud_tasks_payload(flag: int) -> Dict:
@@ -648,6 +812,8 @@ def clear_cloud_tasks_payload(flag: int) -> Dict:
     if init.openapi_115 is None:
         raise RuntimeError("115 客户端尚未初始化")
     ok = bool(init.openapi_115.clear_cloud_task(flag))
+    if ok:
+        invalidate_cloud_tasks_cache()
     return {"ok": ok, "flag": flag}
 
 
@@ -721,20 +887,27 @@ def reset_default_path_payload() -> Dict:
 
 def reload_config_payload() -> Dict:
     init.load_yaml_config()
+    invalidate_status_cache()
     if init.logger:
         init.logger.info("Reload configuration success (via Web/API)")
     return {"ok": True, "message": "配置已重载完成"}
 
 
 def get_log_file_path() -> str:
-    return os.path.join(init.CONFIG, "115bot.log")
+    primary = getattr(init, "LOG_FILE", None) or os.path.join(getattr(init, "TEMP", "tmp"), "115bot.log")
+    if os.path.exists(primary):
+        return primary
+    legacy = os.path.join(getattr(init, "CONFIG", "config"), "115bot.log")
+    if os.path.exists(legacy):
+        return legacy
+    return primary
 
 
 def read_log_tail(lines: int = 200) -> Dict:
     lines = max(10, min(2000, int(lines or 200)))
     log_path = get_log_file_path()
     if not os.path.exists(log_path):
-        return {"exists": False, "file_size": 0, "lines": []}
+        return {"exists": False, "file_size": 0, "lines": [], "log_path": log_path}
     file_size = os.path.getsize(log_path)
     buf = deque(maxlen=lines)
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -744,4 +917,343 @@ def read_log_tail(lines: int = 200) -> Dict:
         "exists": True,
         "file_size": file_size,
         "lines": list(buf),
+        "log_path": log_path,
+    }
+
+
+def get_setup_status_payload() -> Dict:
+    from app.core.config_store import (
+        CONFIG_VERSION,
+        DB_SCHEMA_VERSION,
+        has_valid_115_app_id,
+        is_system_initialized,
+    )
+    from app.core.tg_bot_manager import tg_bot_manager
+
+    has_115_auth = bool(
+        init.openapi_115 is not None
+        and getattr(init.openapi_115, "access_token", "")
+        and getattr(init.openapi_115, "refresh_token", "")
+    )
+    return {
+        "initialized": is_system_initialized(),
+        "config_version": CONFIG_VERSION,
+        "db_schema_version": DB_SCHEMA_VERSION,
+        "data_dir": os.path.abspath(getattr(init, "CONFIG", "config")),
+        "log_file": os.path.abspath(get_log_file_path()),
+        "has_115_app_id": has_valid_115_app_id(),
+        "has_115_auth": has_115_auth,
+        "tg_status": tg_bot_manager.get_status(),
+    }
+
+
+def _apply_runtime_side_effects(*, sync_tg: bool = True, refresh_115: bool = False) -> Dict:
+    from app.core.tg_bot_manager import tg_bot_manager
+
+    try:
+        init.init_aria2()
+    except Exception:
+        pass
+
+    if refresh_115:
+        try:
+            init.initialize_115open()
+        except Exception:
+            pass
+
+    if sync_tg:
+        return tg_bot_manager.sync_with_config()
+    return tg_bot_manager.get_status()
+
+
+def complete_initial_setup_payload(
+    *,
+    username: str,
+    password: str,
+    app_id_115: str = "",
+    tg_enabled: bool = True,
+    bot_token: str = "",
+    allowed_users=None,
+    default_save_path: str = "",
+    category_folder: Optional[List[Dict]] = None,
+) -> Dict:
+    import secrets
+    from app.core.config_store import (
+        build_default_config,
+        is_config_in_active_data_dir,
+        is_system_initialized,
+        normalize_allowed_users,
+        save_config_atomic,
+    )
+    from app.web.auth import (
+        WEB_API_KEY_KEY,
+        WEB_PASSWORD_HASH_KEY,
+        WEB_SESSION_SECRET_KEY,
+        WEB_USERNAME_KEY,
+        hash_password,
+    )
+    from app.utils.bot_settings import set_setting
+
+    if is_system_initialized():
+        raise PermissionError("系统已完成初始化，请直接登录控制台")
+
+    clean_user = (username or "").strip() or "admin"
+    if not password or len(password) < 6:
+        raise ValueError("管理员密码长度不能少于 6 位")
+
+    cfg = build_default_config()
+    if isinstance(init.bot_config, dict):
+        # Preserve any existing tokens/settings if partially populated during QR step
+        cfg.update({k: v for k, v in init.bot_config.items() if k != "web"})
+        if isinstance(init.bot_config.get("web"), dict):
+            cfg["web"].update(init.bot_config["web"])
+
+    pwd_hash = hash_password(password)
+    session_secret = secrets.token_hex(32)
+    api_key = str(cfg["web"].get("api_key") or "").strip() or f"t115_{secrets.token_hex(20)}"
+
+    cfg["115_app_id"] = (app_id_115 or "").strip()
+    cfg["tg_enabled"] = bool(tg_enabled) and bool((bot_token or "").strip())
+    cfg["bot_token"] = (bot_token or "").strip()
+    cfg["allowed_user"] = normalize_allowed_users(allowed_users)
+    cfg["default_save_path"] = (default_save_path or "").strip()
+
+    if isinstance(category_folder, list) and category_folder:
+        cfg["category_folder"] = category_folder
+    elif cfg["default_save_path"] and not cfg.get("category_folder"):
+        cfg["category_folder"] = [
+            {
+                "name": "default",
+                "display_name": "默认分类",
+                "path_map": [{"name": "默认目录", "path": cfg["default_save_path"]}],
+            }
+        ]
+
+    cfg["web"].update({
+        "enabled": True,
+        "username": clean_user,
+        "password": "",
+        "password_hash": pwd_hash,
+        "session_secret": session_secret,
+        "api_key": api_key,
+        "initialized": True,
+    })
+
+    if is_config_in_active_data_dir():
+        save_config_atomic(cfg)
+    else:
+        init.bot_config = cfg
+
+    set_setting(WEB_USERNAME_KEY, clean_user)
+    set_setting(WEB_PASSWORD_HASH_KEY, pwd_hash)
+    set_setting(WEB_SESSION_SECRET_KEY, session_secret)
+    set_setting(WEB_API_KEY_KEY, api_key)
+
+    if cfg["default_save_path"]:
+        remember_user_last_save_path(get_effective_user_id(), cfg["default_save_path"])
+
+    tg_status = _apply_runtime_side_effects(sync_tg=True, refresh_115=False)
+    return {
+        "ok": True,
+        "username": clean_user,
+        "api_key": api_key,
+        "tg_status": tg_status,
+    }
+
+
+def get_full_config_payload() -> Dict:
+    from app.core.config_store import (
+        CONFIG_VERSION,
+        DB_SCHEMA_VERSION,
+        migrate_config_dict,
+        normalize_allowed_users,
+    )
+    from app.core.tg_bot_manager import tg_bot_manager
+
+    migrated, _ = migrate_config_dict(getattr(init, "bot_config", None) or {})
+    uid = get_effective_user_id()
+    web_sec = dict(migrated.get("web") or {})
+    web_sec.pop("password_hash", None)
+    web_sec.pop("session_secret", None)
+    web_sec.pop("password", None)
+    web_sec["username"] = get_web_username()
+    web_sec["api_key"] = get_api_key()
+    web_sec["notify_tg_on_web_download"] = get_notify_tg_on_web_download()
+
+    return {
+        "config_version": migrated.get("config_version", CONFIG_VERSION),
+        "db_schema_version": migrated.get("db_schema_version", DB_SCHEMA_VERSION),
+        "data_dir": os.path.abspath(getattr(init, "CONFIG", "config")),
+        "log_file": os.path.abspath(get_log_file_path()),
+        "log_level": migrated.get("log_level", "info"),
+        "tg_enabled": migrated.get("tg_enabled", True) is not False,
+        "bot_token": str(migrated.get("bot_token") or ""),
+        "allowed_user": normalize_allowed_users(migrated.get("allowed_user")),
+        "bot_name": str(migrated.get("bot_name") or ""),
+        "tg_api_id": str(migrated.get("tg_api_id") or ""),
+        "tg_api_hash": str(migrated.get("tg_api_hash") or ""),
+        "app_id_115": str(migrated.get("115_app_id") or ""),
+        "access_token": str(migrated.get("access_token") or ""),
+        "refresh_token": str(migrated.get("refresh_token") or ""),
+        "clean_policy": migrated.get("clean_policy") or {"switch": "on", "less_than": "400M"},
+        "msgs_merge_interval": int(migrated.get("msgs_merge_interval") or 3000),
+        "default_save_path": get_user_last_save_path(uid) or str(migrated.get("default_save_path") or ""),
+        "category_folder": migrated.get("category_folder") or [],
+        "create_strm": bool(migrated.get("create_strm", False)),
+        "mount_root": str(migrated.get("mount_root") or "/CloudNAS/115"),
+        "strm_root": str(migrated.get("strm_root") or "/media/115"),
+        "emby_server": str(migrated.get("emby_server") or ""),
+        "emby_api_key": str(migrated.get("api_key") or ""),
+        "aria2": migrated.get("aria2") or {
+            "enable": False,
+            "device_name": "",
+            "host": "",
+            "port": 6800,
+            "rpc_secret": "",
+            "dowload_path": "/Downloads",
+        },
+        "retry_max_wait_hours": get_retry_max_wait_hours(),
+        "auto_retry_enabled": is_auto_retry_enabled(),
+        "panel_refresh_debounce_sec": get_panel_refresh_debounce_sec(),
+        "file_confirm_auto_timeout_sec": get_file_confirm_auto_timeout_sec(),
+        "web": web_sec,
+        "tg_status": tg_bot_manager.get_status(),
+    }
+
+
+def save_full_config_payload(updates: Dict) -> Dict:
+    from app.core.config_store import (
+        normalize_allowed_users,
+        update_config_fields,
+    )
+
+    prev_auto_retry = is_auto_retry_enabled()
+    prev_115_tokens = (
+        str((init.bot_config or {}).get("access_token") or ""),
+        str((init.bot_config or {}).get("refresh_token") or ""),
+    )
+
+    def _mutate(cfg: Dict):
+        simple_map = {
+            "log_level": "log_level",
+            "tg_enabled": "tg_enabled",
+            "bot_token": "bot_token",
+            "bot_name": "bot_name",
+            "tg_api_id": "tg_api_id",
+            "tg_api_hash": "tg_api_hash",
+            "app_id_115": "115_app_id",
+            "access_token": "access_token",
+            "refresh_token": "refresh_token",
+            "msgs_merge_interval": "msgs_merge_interval",
+            "default_save_path": "default_save_path",
+            "create_strm": "create_strm",
+            "mount_root": "mount_root",
+            "strm_root": "strm_root",
+            "emby_server": "emby_server",
+            "emby_api_key": "api_key",
+            "panel_refresh_debounce_sec": "panel_refresh_debounce_sec",
+            "file_confirm_auto_timeout_sec": "file_confirm_auto_timeout_sec",
+        }
+        for src_k, dst_k in simple_map.items():
+            if src_k in updates and updates[src_k] is not None:
+                cfg[dst_k] = updates[src_k]
+
+        if "allowed_user" in updates and updates["allowed_user"] is not None:
+            cfg["allowed_user"] = normalize_allowed_users(updates["allowed_user"])
+
+        if "clean_policy" in updates and isinstance(updates["clean_policy"], dict):
+            cp = cfg.setdefault("clean_policy", {})
+            cp.update(updates["clean_policy"])
+
+        if "category_folder" in updates and isinstance(updates["category_folder"], list):
+            cleaned_cats = []
+            for cat in updates["category_folder"]:
+                if not isinstance(cat, dict):
+                    continue
+                display = str(cat.get("display_name") or cat.get("name") or "").strip()
+                name = str(cat.get("name") or display).strip()
+                if not display:
+                    continue
+                pm_list = []
+                for pm in cat.get("path_map") or []:
+                    if isinstance(pm, dict) and str(pm.get("path") or "").strip():
+                        pm_list.append({
+                            "name": str(pm.get("name") or display).strip(),
+                            "path": str(pm.get("path")).strip(),
+                        })
+                if pm_list:
+                    cleaned_cats.append({"name": name, "display_name": display, "path_map": pm_list})
+            cfg["category_folder"] = cleaned_cats
+
+        if "aria2" in updates and isinstance(updates["aria2"], dict):
+            a2 = cfg.setdefault("aria2", {})
+            a2.update(updates["aria2"])
+
+        if "web" in updates and isinstance(updates["web"], dict):
+            web = cfg.setdefault("web", {})
+            for wk in ("enabled", "host", "port", "notify_tg_on_web_download"):
+                if wk in updates["web"] and updates["web"][wk] is not None:
+                    web[wk] = updates["web"][wk]
+
+    update_config_fields(_mutate)
+
+    guide_html = None
+    if "auto_retry_enabled" in updates and updates["auto_retry_enabled"] is not None:
+        new_flag = set_auto_retry_enabled(bool(updates["auto_retry_enabled"]))
+        if new_flag and not prev_auto_retry:
+            guide_html = build_auto_retry_guide_text()
+
+    if "retry_max_wait_hours" in updates and updates["retry_max_wait_hours"] is not None:
+        set_retry_max_wait_hours(updates["retry_max_wait_hours"])
+
+    if "web" in updates and isinstance(updates["web"], dict) and updates["web"].get("notify_tg_on_web_download") is not None:
+        set_notify_tg_on_web_download(bool(updates["web"]["notify_tg_on_web_download"]))
+
+    if "default_save_path" in updates and updates["default_save_path"] is not None:
+        uid = get_effective_user_id()
+        dp = str(updates["default_save_path"]).strip()
+        if dp:
+            remember_user_last_save_path(uid, dp)
+        else:
+            clear_user_last_save_path(uid)
+
+    cur_115_tokens = (
+        str((init.bot_config or {}).get("access_token") or ""),
+        str((init.bot_config or {}).get("refresh_token") or ""),
+    )
+    tokens_changed = cur_115_tokens != prev_115_tokens and bool(cur_115_tokens[0] and cur_115_tokens[1])
+    invalidate_status_cache()
+    tg_status = _apply_runtime_side_effects(sync_tg=True, refresh_115=tokens_changed)
+
+    payload = get_full_config_payload()
+    payload["tg_status"] = tg_status
+    payload["auto_retry_guide_html"] = guide_html
+    return payload
+
+
+def import_config_yaml_payload(yaml_text: str) -> Dict:
+    from app.core.config_store import import_config_yaml
+    from app.web.auth import apply_imported_web_credentials
+
+    migrated = import_config_yaml(yaml_text)
+    apply_imported_web_credentials()
+
+    # Mirror imported retry/notification/default path settings into SQLite cache
+    set_auto_retry_enabled(bool(migrated.get("auto_retry_enabled", False)))
+    set_retry_max_wait_hours(migrated.get("retry_max_wait_hours", 24))
+    web_sec = migrated.get("web") or {}
+    set_notify_tg_on_web_download(bool(web_sec.get("notify_tg_on_web_download", True)))
+    dp = str(migrated.get("default_save_path") or "").strip()
+    if dp:
+        remember_user_last_save_path(get_effective_user_id(), dp)
+
+    invalidate_status_cache()
+    invalidate_cloud_tasks_cache()
+    tg_status = _apply_runtime_side_effects(sync_tg=True, refresh_115=False)
+    return {
+        "ok": True,
+        "config_version": migrated.get("config_version"),
+        "db_schema_version": migrated.get("db_schema_version"),
+        "tg_status": tg_status,
+        "message": "配置已校验、迁移并热生效（旧配置已备份至 tmp/config.yaml.bak）",
     }

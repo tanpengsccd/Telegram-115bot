@@ -940,9 +940,13 @@ def build_cloud_item_view(chat_id: int, page: int, idx_str: str) -> Tuple[str, I
 
 def prepare_log_snapshot() -> Tuple[Optional[str], str, bool]:
     """Create a safe snapshot of 115bot.log in init.TEMP for sending via Telegram."""
-    log_path = os.path.join(init.CONFIG, "115bot.log")
+    log_path = getattr(init, "LOG_FILE", None) or os.path.join(init.TEMP, "115bot.log")
     if not os.path.exists(log_path):
-        return None, "⚠️ 未找到日志文件（115bot.log）。", False
+        legacy_path = os.path.join(init.CONFIG, "115bot.log")
+        if os.path.exists(legacy_path):
+            log_path = legacy_path
+        else:
+            return None, "⚠️ 未找到日志文件（115bot.log）。", False
 
     file_size = os.path.getsize(log_path)
     if file_size == 0:
@@ -1411,6 +1415,11 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             new_enabled = await asyncio.to_thread(set_auto_retry_enabled, not is_auto_retry_enabled())
             init.logger.info(f"自动重试机制开关已切换为: {'开启' if new_enabled else '关闭'}")
+            try:
+                from app.utils.operation_log import record_operation
+                record_operation("TG", "切换自动重试", f"自动重试已{'开启' if new_enabled else '关闭'}")
+            except Exception:
+                pass
             if new_enabled:
                 tip = await asyncio.to_thread(build_auto_retry_guide_text)
             else:
@@ -1608,6 +1617,14 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 item["info_hash"],
                 del_src,
             )
+            if ok:
+                try:
+                    from app.web.services import invalidate_cloud_tasks_cache
+                    from app.utils.operation_log import record_operation
+                    invalidate_cloud_tasks_cache()
+                    record_operation("TG", "删除115云端任务", f"{item['name'][:40]}（{'含源文件' if del_src else '仅删记录'}）")
+                except Exception:
+                    pass
             text, markup = await asyncio.to_thread(build_cloud_tasks_view, chat_id, page)
             prefix = (
                 f"✅ 已删除云端任务（{'含源文件' if del_src else '仅移除记录'}）：<code>{html.escape(item['name'][:40])}</code>\n\n"
@@ -1643,6 +1660,14 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
             ok = False
             if init.openapi_115 is not None:
                 ok = bool(await asyncio.to_thread(init.openapi_115.clear_cloud_task, flag))
+            if ok:
+                try:
+                    from app.web.services import invalidate_cloud_tasks_cache
+                    from app.utils.operation_log import record_operation
+                    invalidate_cloud_tasks_cache()
+                    record_operation("TG", "清空115云端任务", f"清空云端{label}")
+                except Exception:
+                    pass
             text, markup = await asyncio.to_thread(build_cloud_tasks_view, chat_id, 1 if ok else page)
             prefix = f"✅ 已清空 115 云端{label}！\n\n" if ok else f"❌ 清空 115 云端{label}失败。\n\n"
             await _safe_edit_query_html(query, prefix + text, markup)
@@ -1694,6 +1719,11 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if action == "panel:reload":
             init.load_yaml_config()
             init.logger.info("Reload configuration success (via panel)")
+            try:
+                from app.utils.operation_log import record_operation
+                record_operation("TG", "重载配置", "通过 TG 面板热重载 config.yaml")
+            except Exception:
+                pass
             await send_panel_result(context.bot, chat_id, "🔁 配置已重载完成！")
             await ensure_bottom_panel(context.bot, chat_id, extra_old_panel_id=clicked_msg_id)
             reposted_panel = True
@@ -1702,6 +1732,12 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if action == "panel:reset_path":
             from app.handlers.download_handler import clear_user_last_save_path
             cleared = clear_user_last_save_path(user_id)
+            if cleared:
+                try:
+                    from app.utils.operation_log import record_operation
+                    record_operation("TG", "重置默认目录", "清空已记住的默认保存目录")
+                except Exception:
+                    pass
             msg = "🔄 已重置您的默认保存目录，下次发送链接时将重新选择分类。" if cleared else "ℹ️ 当前尚未记住默认保存目录。"
             await send_panel_result(context.bot, chat_id, msg)
             await ensure_bottom_panel(context.bot, chat_id, extra_old_panel_id=clicked_msg_id)

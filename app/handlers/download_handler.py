@@ -93,6 +93,12 @@ def remember_user_last_save_path(user_id: int, selected_path: str):
         set_setting(f"{_DEFAULT_SAVE_PATH_PREFIX}{user_id}", selected_path)
     except Exception:
         pass
+    try:
+        from app.core.config_store import is_config_in_active_data_dir, update_config_fields
+        if is_config_in_active_data_dir():
+            update_config_fields(lambda cfg: cfg.__setitem__("default_save_path", selected_path))
+    except Exception:
+        pass
 
 
 def get_user_last_save_path(user_id: int):
@@ -166,6 +172,13 @@ def clear_user_last_save_path(user_id: int = None):
                 cleared = True
     except Exception:
         pass
+    try:
+        from app.core.config_store import is_config_in_active_data_dir, update_config_fields
+        if is_config_in_active_data_dir() and (getattr(init, "bot_config", None) or {}).get("default_save_path"):
+            update_config_fields(lambda cfg: cfg.__setitem__("default_save_path", ""))
+            cleared = True
+    except Exception:
+        pass
     return cleared
 
 
@@ -229,6 +242,11 @@ async def finalize_download_submission(context, user_id, selected_path, custom_f
         custom_folder_name,
         reaction_targets,
     )
+    try:
+        from app.utils.operation_log import record_operation
+        record_operation("TG", "提交离线下载", f"添加 {total_count} 条链接 → {folder_display}")
+    except Exception:
+        pass
 
     # 仅在走旧版共享 user_data 路径时清理对应键，避免误清其他并发任务的待确认数据或 rename_data
     if used_legacy_user_data and isinstance(getattr(context, "user_data", None), dict):
@@ -2616,6 +2634,11 @@ def _schedule_confirm_auto_download(
                 custom_folder_name,
                 reaction_targets,
             )
+            try:
+                from app.utils.operation_log import record_operation
+                record_operation("TG", "超时自动下载", f"30秒自动确认 {len(links)} 条链接 → {folder_display}")
+            except Exception:
+                pass
             from app.handlers.menu_handler import schedule_bottom_panel_refresh
             schedule_bottom_panel_refresh(bot, chat_id)
         except asyncio.CancelledError:

@@ -15,6 +15,7 @@ for _p in (_APP_DIR, _ROOT_DIR):
 import uvicorn
 
 import init
+from app.core.config_store import is_system_initialized
 from app.core.scheduler import start_scheduler_in_thread
 from app.web.app import create_web_app
 from app.web.auth import ensure_web_credentials
@@ -26,10 +27,11 @@ def main():
     init.create_logger()
     init.create_tmp()
     init.init_db()
-    init.initialize_115open()  # Non-fatal if token expired; Web UI allows QR authorization
+    init.initialize_115open()  # Non-fatal if unconfigured or expired; Web UI allows QR authorization
     start_scheduler_in_thread()
 
-    ensure_web_credentials()
+    if is_system_initialized():
+        ensure_web_credentials()
     cfg = get_web_config()
     host = cfg["host"]
     port = cfg["port"]
@@ -38,7 +40,7 @@ def main():
         init.logger.info(f"🌐 独立 Web/API 模式启动中: http://{host}:{port}（Swagger 文档: /docs）")
 
     app = create_web_app()
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    uvicorn.run(app, host=host, port=port, log_config=None, access_log=False)
 
 
 if __name__ == "__main__":

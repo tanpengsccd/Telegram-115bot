@@ -35,6 +35,7 @@ def _reset_env():
     init.DB_FILE = TEST_DB
     init.CONFIG = TEST_LOG_DIR
     init.TEMP = os.path.join(ROOT_DIR, "tmp")
+    init.LOG_FILE = os.path.join(TEST_LOG_DIR, "115bot.log")
     init.logger = _DummyLogger()
     init.bot_config = {
         "allowed_user": [42],
@@ -63,10 +64,12 @@ def _reset_env():
     from app.core import batch_task_manager as btm
     from app.handlers.download_handler import clear_user_last_save_path
     from app.utils import task_tracker
+    from app.web.services import reset_web_caches
 
     btm.initialize_batch_task_tables(reset_sql=False)
     clear_user_last_save_path()
     task_tracker.clear_tasks()
+    reset_web_caches()
 
 
 def _make_fake_115():
@@ -369,11 +372,145 @@ def test_queue_cloud_settings_logs_qr_and_sse():
         assert r_qr_st.status_code == 200
 
 
+def test_status_and_cloud_caching_plus_operation_logs():
+    from fastapi.testclient import TestClient
+    from app.web.app import create_web_app
+    from app.utils.operation_log import record_operation
+
+    _reset_env()
+    fake_115 = _make_fake_115()
+    init.openapi_115 = fake_115
+    client = TestClient(create_web_app())
+    hdr = {"X-API-Key": "t115_fixed_test_api_key_0001"}
+
+    # 1. Status caching: cold load hits 115 once; repeat hits cache (0 extra 115 calls); force=true refreshes
+    r1 = client.get("/api/v1/status", headers=hdr)
+    assert r1.status_code == 200
+    assert r1.json()["cached"] is False
+    assert r1.json()["updated_text"]
+    assert fake_115.get_user_info.call_count == 1
+
+    r2 = client.get("/api/v1/status", headers=hdr)
+    assert r2.status_code == 200
+    assert r2.json()["cached"] is True
+    assert fake_115.get_user_info.call_count == 1
+
+    r3 = client.get("/api/v1/status?force=true", headers=hdr)
+    assert r3.status_code == 200
+    assert r3.json()["cached"] is False
+    assert fake_115.get_user_info.call_count == 2
+
+    # 2. Cloud tasks caching per page + force=true + automatic invalidation after delete/clear
+    c1 = client.get("/api/v1/cloud/tasks?page=1", headers=hdr)
+    assert c1.status_code == 200 and c1.json()["cached"] is False and c1.json()["updated_text"]
+    assert fake_115.get_offline_tasks_by_page.call_count == 1
+
+    c2 = client.get("/api/v1/cloud/tasks?page=1", headers=hdr)
+    assert c2.status_code == 200 and c2.json()["cached"] is True
+    assert fake_115.get_offline_tasks_by_page.call_count == 1
+
+    c3 = client.get("/api/v1/cloud/tasks?page=1&force=true", headers=hdr)
+    assert c3.status_code == 200 and c3.json()["cached"] is False
+    assert fake_115.get_offline_tasks_by_page.call_count == 2
+
+    # Mutation via API invalidates cloud cache AND logs an "API" operation
+    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 4}, headers=hdr).status_code == 200
+    c4 = client.get("/api/v1/cloud/tasks?page=1", headers=hdr)
+    assert c4.json()["cached"] is False
+    assert fake_115.get_offline_tasks_by_page.call_count == 3
+
+    # 3. Unified operation logs across API, Web, and TG
+    assert client.post("/api/v1/auth/login", json={"username": "admin", "password": "secret_password_123"}).status_code == 200
+    assert client.patch("/api/v1/settings", json={"auto_retry_enabled": True}).status_code == 200
+    record_operation("TG", "提交离线下载", "添加 3 条链接 → /115/Movies")
+
+    st = client.get("/api/v1/status", headers=hdr).json()
+    ops = st["recent_operations"]
+    sources = {op["source"] for op in ops}
+    assert {"API", "Web", "TG"}.issubset(sources)
+    assert ops[0]["source"] == "TG"
+
+    # Source filtering & clearing
+    r_tg = client.get("/api/v1/operations?source=TG", headers=hdr)
+    assert r_tg.status_code == 200
+    assert len(r_tg.json()["items"]) == 1
+    assert client.delete("/api/v1/operations", headers=hdr).status_code == 200
+    assert client.get("/api/v1/operations", headers=hdr).json()["count"] == 0
+
+
+def test_batch_operations_and_nocache_headers():
+    from fastapi.testclient import TestClient
+    from app.web.app import create_web_app
+    from app.core import batch_task_manager as btm
+
+    _reset_env()
+    fake_115 = _make_fake_115()
+    init.openapi_115 = fake_115
+    client = TestClient(create_web_app())
+    hdr = {"X-API-Key": "t115_fixed_test_api_key_0001"}
+
+    # 1. Batch delete cloud tasks invalidates cloud cache & logs operation
+    c1 = client.get("/api/v1/cloud/tasks?page=1", headers=hdr)
+    assert c1.status_code == 200 and c1.json()["cached"] is False
+    assert client.get("/api/v1/cloud/tasks?page=1", headers=hdr).json()["cached"] is True
+
+    r_bdel_cloud = client.post(
+        "/api/v1/cloud/tasks/batch-delete",
+        json={"info_hashes": ["ih_ok", "ih_fail", "ih_ok"], "delete_source": False},
+        headers=hdr,
+    )
+    assert r_bdel_cloud.status_code == 200
+    body = r_bdel_cloud.json()
+    assert body["ok"] is True
+    assert body["total"] == 2
+    assert body["deleted"] == 2
+    assert body["failed"] == 0
+    assert fake_115.del_faild_offline_task.call_count == 2
+    # Cache was invalidated
+    assert client.get("/api/v1/cloud/tasks?page=1", headers=hdr).json()["cached"] is False
+
+    # 2. Batch retry & batch delete task groups
+    m1 = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    m2 = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    g1 = btm.create_batch_task_group("Batch1", "/115/Movies/Foreign", 1, chat_id=42)
+    btm.save_batch_task_items(g1, [{"link": m1}])
+    btm.update_task_item_status(m1, g1, "failed", "")
+    btm.update_task_group_counts(g1)
+
+    g2 = btm.create_batch_task_group("Batch2", "/115/Movies/Foreign", 1, chat_id=42)
+    btm.save_batch_task_items(g2, [{"link": m2}])
+    btm.update_task_item_status(m2, g2, "failed", "")
+    btm.update_task_group_counts(g2)
+
+    with patch("app.web.services.retry_batch_group_now", return_value={"ok": True, "message": "ok"}) as mock_retry:
+        r_bretry = client.post("/api/v1/tasks/groups/batch-retry", json={"group_ids": [g1, g2]}, headers=hdr)
+        assert r_bretry.status_code == 200
+        assert r_bretry.json()["retried"] == 2
+        assert mock_retry.call_count == 2
+
+    r_bdel_grp = client.post("/api/v1/tasks/groups/batch-delete", json={"group_ids": [g1, g2]}, headers=hdr)
+    assert r_bdel_grp.status_code == 200
+    assert r_bdel_grp.json()["deleted"] == 2
+    assert client.get(f"/api/v1/tasks/groups/{g1}", headers=hdr).status_code == 404
+    assert client.get(f"/api/v1/tasks/groups/{g2}", headers=hdr).status_code == 404
+
+    # 3. SPA index.html and sw.js include no-cache headers so browser never sticks on stale UI
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    if "text/html" in (r_index.headers.get("content-type") or "") and "tg115-boot" in r_index.text:
+        assert "no-cache" in (r_index.headers.get("cache-control") or "")
+    r_sw = client.get("/sw.js")
+    if r_sw.status_code == 200:
+        assert "no-cache" in (r_sw.headers.get("cache-control") or "")
+
+
 if __name__ == "__main__":
     try:
         test_auth_session_api_key_password_and_rotation()
         test_status_files_downloads_and_notify_tg_gate()
         test_queue_cloud_settings_logs_qr_and_sse()
+        test_status_and_cloud_caching_plus_operation_logs()
+        test_batch_operations_and_nocache_headers()
         print("All FastAPI Web UI & REST API tests passed!")
     finally:
         if os.path.exists(TEST_DB):

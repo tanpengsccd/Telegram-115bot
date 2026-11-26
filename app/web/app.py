@@ -47,6 +47,12 @@ def create_web_app() -> FastAPI:
     if os.path.isdir(assets_dir):
         app.mount("/assets", StaticFiles(directory=assets_dir), name="web-assets")
 
+    no_cache_headers = {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
         if full_path.startswith("api/"):
@@ -60,11 +66,13 @@ def create_web_app() -> FastAPI:
                 os.path.abspath(candidate).startswith(os.path.abspath(STATIC_DIR))
                 and os.path.isfile(candidate)
             ):
+                if os.path.basename(candidate) in ("index.html", "sw.js", "manifest.webmanifest"):
+                    return FileResponse(candidate, headers=no_cache_headers)
                 return FileResponse(candidate)
 
         index_file = os.path.join(STATIC_DIR, "index.html")
         if os.path.isfile(index_file):
-            return FileResponse(index_file)
+            return FileResponse(index_file, headers=no_cache_headers)
 
         return HTMLResponse(
             "<html><body style='font-family:sans-serif;padding:2rem'>"
@@ -101,7 +109,7 @@ def start_web_server_in_thread() -> Optional[threading.Thread]:
         web_app,
         host=host,
         port=port,
-        log_level="warning",
+        log_config=None,
         access_log=False,
     )
     server = uvicorn.Server(uv_config)

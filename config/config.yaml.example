@@ -1,131 +1,91 @@
-# Telegram-115Bot配置文件, 请检查所有必填项目，如不填会影响机器人正常运行
+# Telegram-115Bot 配置文件模板（可选：现已支持零配置直接启动并通过 Web 3 步向导可视化配置！）
+# 所有配置由 Web 控制台原子维护，并携带版本号方便跨版本与数据库迁移。
+config_version: 2
+db_schema_version: 2
 
 ############################################日志设置##################################
-# log_level （必填）
-# 日志级别
-# debug|info|warning|error|critical
+# 日志级别: debug | info | warning | error | critical
+# 注意：运行日志独立存放在 tmp/115bot.log，不混入 config/ 持久用户数据目录，方便脚本随时热备。
 log_level: info
+
 ############################################Telegram设置##################################
-# bot token （必填）
-# 机器人唯一Token，如果没有@BotFather创建
-bot_token: your_bot_token
+# 是否启用 Telegram 机器人（支持在 Web 端随时开关并热启停；留空 bot_token 则纯 Web 模式运行）
+tg_enabled: true
+bot_token: ""
+# 授权可以使用该 bot 的数字 user_id 列表（可通过 @getidsbot 获取）
+allowed_user: []
 
-# allowed_user （必填）
-# 授权可以使用该bot的user_id，可以通过@getidsbot获取
-# 数字类型不要引号
-allowed_user: your_user_id
-
-# 机器人名称 例如：@your_bot_name 
-# 非必填，转存视频需要
-bote_name: "@your_bot_name"
-
-# telegram 的api信息 
-# 非必填，转存视频需要
-tg_api_id: your_tg_api_id
-tg_api_hash: your_tg_api_hash
+# 以下三项非必填，仅转发超过 20MB 大视频时需要
+bot_name: ""
+tg_api_id: ""
+tg_api_hash: ""
 
 ############################################115开放平台##################################
-# 115_app_id 
-# 申请地址https://open.115.com/
-# 如已填写115_app_id, access_token,refresh_token可留空！
-115_app_id: your_115_app_id
-
-# 如没有115_app_id，请填写access_token和refresh_token！
-# 115_app_id和token不能同时为空！！！
-access_token: your_access_token
-refresh_token: your_refresh_token
+# 申请地址 https://open.115.com/ ；填写后可直接在 Web 或 TG 扫码授权
+115_app_id: ""
+access_token: ""
+refresh_token: ""
 
 #############################################115离线下载设置###################################
-# 下载完成后自动删除文件夹中的广告文件
+# 下载完成后自动删除文件夹中的小广告文件
 clean_policy:
-  # 是否开启自动清理 on: 开启 off: 关闭
-  # 当设置为off时，所有策略不会生效，默认为开启
   switch: "on"
-  # 文件小于设置值则自动删除单位K,M,G
   less_than: 400M
 
-# 设置分类文件夹
-# 分类文件夹设置只针对离线任务，离线下载完成后，会弹出需要移动到的分类文件夹，可以设置多个
+# 短时间多条链接消息自动合并间隔（毫秒）
+msgs_merge_interval: 3000
+
+# 默认保存目录（在 TG/Web 选择一次目录后自动记住并落盘）
+default_save_path: ""
+
+# 分类文件夹（亦可在 Web 设置页可视化增删改）
 category_folder:
-  # 电影下的分类目录
   - name: movies
     display_name: 电影
     path_map:
-      # 显示名称
       - name: 外语电影
-      # 对应115上的完整路径
         path: /影视/电影/外语电影
       - name: 华语电影
         path: /影视/电影/华语电影
       - name: 动画电影
         path: /影视/电影/动画电影
-  # AV
-  - name: av
-    display_name: AV
-    path_map:
-      - name: 码の谜
-        path: /AV/有码
-      - name: 祼の真
-        path: /AV/无码
 
-#############################################软链接设置####################################
-# strm可以极大地减小请求115的次数避免风控，建议开启
-# create_strm只针对通过“dl”命令下载的资源有效，不建议使用“dl”下载AV资源
-# AV资源建议使用“av”命令下载，并搭配第三方削刮工具自动生成软链，体验更好
-# 是否创建软链（非302）
-create_strm: true
-# CloudDrive2 挂载115的根目录
+#############################################软链接与Emby设置####################################
+# 不需要生成 .strm 时建议设为 false，可大幅减少 115 目录 API 查询
+create_strm: false
 mount_root: /CloudNAS/115
-# 软链接根目录，软链接目录可以看成是115挂载目录的镜像，也是Emby设置媒体库的目录，需要挂载到容器
 strm_root: /media/115
+emby_server: ""
+api_key: ""
 
-#############################################EMBY设置####################################
-# 有新资源入库时会同时Emby扫库，所有媒体库建议按“加入日期”到排序
-# EmbyServer地址 格式 http(s)://ip(域名):端口
-emby_server: http://your_emby_server:8096
-# Emby APIkey  Emby-->API秘钥-->新建
-api_key: your_api_key
-
-##########################################Aria2#######################################
-# 设置Aria2可选择将离线的影片推送到Aria2
-# 默认关闭
+##########################################Aria2设置#######################################
 aria2:
-  # 是否启用
   enable: false
-  # 指定设备名称, 例如“我的群晖”，“我的飞牛”
-  device_name: 我的飞牛
-  # Arai2地址 http(s)://your_aria2_host
-  host: http://your_aria2_host
-  # Aria2 RPC端口
+  device_name: ""
+  host: ""
   port: 6800
-  # Aria2 密钥
-  rpc_secret: your_aria2_rpc_secret
-  # 下载目录 (Aari2容器中的下载位置)
+  rpc_secret: ""
   dowload_path: "/Downloads"
 
-
-# 自动重试最长等待上限（小时）：未完成的磁力每次重新添加后等待时间翻倍（10分→20分→40分…），
-# 等待时间翻倍达到该上限且仍未完成时标记失败。可选 24 / 48 / 96 / 192 / 384（16天），也可在控制面板第2页修改（面板设置优先）
+##########################################重试与交互参数##################################
+# 自动重试最长等待上限（小时）：可选 24 / 48 / 96 / 192 / 384（16天）
 retry_max_wait_hours: 24
-# 自动重试机制开关（默认关闭 false；也可在控制面板第2页实时开关，面板设置优先）
+# 自动重试机制开关（默认关闭 false；可在 TG 面板第 2 页或 Web 设置页实时开关）
 auto_retry_enabled: false
-# 底部控制面板防抖刷新间隔（秒，默认 3 秒；短时间连发多个文件时合并为只重发一次面板）
+# TG 底部控制面板防抖刷新间隔（秒，默认 3 秒）
 panel_refresh_debounce_sec: 3
-# 多链接文件确认超时自动下载默认文件夹的时间（秒，默认 30 秒；设为 0 关闭自动倒计时）
+# TG 多链接文件确认超时自动下载默认文件夹的时间（秒，默认 30 秒；0 关闭）
 file_confirm_auto_timeout_sec: 30
 
 #############################################Web 控制台与 REST API 设置###################################
 web:
-  # 是否随 TG Bot 同进程启用 Web 控制台与 REST API（也可运行 python app/web_server.py 独立启动）
   enabled: true
-  # 监听地址（默认 0.0.0.0；若仅允许 1Panel/Nginx 本地反代可改为 127.0.0.1）
   host: "0.0.0.0"
-  # 监听端口（默认 8115，Swagger 文档位于 /docs）
   port: 8115
-  # 初始登录账号密码（首次启动会哈希存入 SQLite，之后可在 Web 设置页修改密码）
   username: "admin"
-  password: "your_web_password"
-  # 外部 REST API 密钥（Header: X-API-Key 或 Authorization: Bearer <key>；留空则首次启动自动生成，可在 Web 设置页查看/重置）
+  password: ""
+  password_hash: ""
+  session_secret: ""
   api_key: ""
-  # 通过 Web / API 提交的下载任务完成后，是否同步发一条汇总消息到 Telegram（默认开启，也可在 Web 设置页或单次请求中覆盖）
   notify_tg_on_web_download: true
+  initialized: false

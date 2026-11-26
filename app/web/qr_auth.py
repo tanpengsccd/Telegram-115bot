@@ -122,6 +122,13 @@ def _poll_qr_session(session_id: str) -> None:
                         init.openapi_115.access_token = access_token
                         init.openapi_115.refresh_token = refresh_token
                     init.openapi_115.save_token_to_file(access_token, refresh_token, init.TOKEN_FILE)
+                    try:
+                        from app.web.services import invalidate_status_cache
+                        from app.utils.operation_log import record_operation
+                        invalidate_status_cache()
+                        record_operation("Web", "115 扫码授权", "通过 Web 端扫码完成 115 账号授权")
+                    except Exception:
+                        pass
                     if init.logger:
                         init.logger.info("✅ Web 端 115 PKCE 扫码授权成功，Token 已保存")
                     with _lock:
@@ -146,11 +153,11 @@ def _poll_qr_session(session_id: str) -> None:
             _sessions[session_id]["message"] = "二维码等待超时，请重新生成"
 
 
-def start_qr_session() -> Dict:
+def start_qr_session(app_id_override: Optional[str] = None) -> Dict:
     """Start a new 115 PKCE QR authorization session and return QR data URL + session_id."""
-    app_id = str((init.bot_config or {}).get("115_app_id") or "").strip()
+    app_id = str(app_id_override or (init.bot_config or {}).get("115_app_id") or "").strip()
     if not app_id or app_id.lower() == "your_115_app_id":
-        raise ValueError("尚未在 config.yaml 中配置有效的 115_app_id")
+        raise ValueError("请先填写有效的 115_app_id")
 
     verifier, challenge = _generate_pkce_pair()
     headers = {
@@ -214,3 +221,16 @@ def get_qr_session_status(session_id: str) -> Optional[Dict]:
             "message": sess["message"],
             "qr_data_url": sess["qr_data_url"],
         }
+
+
+def cancel_qr_session(session_id: str) -> bool:
+    """Cancel an in-flight QR session immediately (never touches existing 115 tokens)."""
+    with _lock:
+        sess = _sessions.get(session_id)
+        if not sess:
+            return False
+        if sess["status"] in ("waiting", "scanned"):
+            sess["status"] = "cancelled"
+            sess["message"] = "已取消扫码，原有 115 授权保持不变"
+            return True
+        return False

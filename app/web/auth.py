@@ -61,58 +61,95 @@ def _b64url_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode((text + padding).encode("ascii"))
 
 
+def _web_cfg_dict() -> Dict:
+    cfg = getattr(init, "bot_config", None) or {}
+    raw = cfg.get("web") if isinstance(cfg, dict) else {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _sync_web_fields_to_config(**fields) -> None:
+    try:
+        from app.core.config_store import update_config_fields
+        def _mut(cfg):
+            web = cfg.setdefault("web", {})
+            for k, v in fields.items():
+                if v is not None:
+                    web[k] = v
+        update_config_fields(_mut)
+    except Exception:
+        pass
+
+
 def _get_or_create_session_secret() -> str:
-    secret = get_setting(WEB_SESSION_SECRET_KEY)
+    secret = str(_web_cfg_dict().get("session_secret") or "").strip() or get_setting(WEB_SESSION_SECRET_KEY)
     if not secret:
         secret = secrets.token_hex(32)
         set_setting(WEB_SESSION_SECRET_KEY, secret)
+        _sync_web_fields_to_config(session_secret=secret)
     return str(secret)
 
 
 def get_web_username() -> str:
+    cfg_user = str(_web_cfg_dict().get("username") or "").strip()
     stored = get_setting(WEB_USERNAME_KEY)
     if stored:
         return str(stored)
+    if cfg_user:
+        return cfg_user
     return get_web_config()["username"]
 
 
-def ensure_web_credentials() -> Dict[str, Optional[str]]:
+def ensure_web_credentials(*, allow_auto_generate_password: bool = True) -> Dict[str, Optional[str]]:
     """
-    Ensure username, PBKDF2 password hash, session secret, and API Key exist in SQLite.
-    Returns metadata including any one-time auto-generated password for startup logging.
+    Ensure username, PBKDF2 password hash, session secret, and API Key exist.
+    Prefers `config.yaml` (`web.password_hash` / `web.api_key`) for portable single-file restore,
+    while syncing with SQLite `bot_setting` for backward compatibility.
     """
     cfg = get_web_config()
+    web_raw = _web_cfg_dict()
     generated_password: Optional[str] = None
 
-    username = get_setting(WEB_USERNAME_KEY)
-    if not username:
-        username = cfg["username"] or "admin"
+    username = str(web_raw.get("username") or "").strip() or get_setting(WEB_USERNAME_KEY) or cfg["username"] or "admin"
+    if get_setting(WEB_USERNAME_KEY) != username:
         set_setting(WEB_USERNAME_KEY, username)
 
-    pwd_hash = get_setting(WEB_PASSWORD_HASH_KEY)
+    pwd_hash = str(web_raw.get("password_hash") or "").strip() or str(get_setting(WEB_PASSWORD_HASH_KEY) or "").strip()
     if not pwd_hash:
         raw_pwd = cfg["password"]
         if raw_pwd and raw_pwd.lower() not in _PLACEHOLDER_PASSWORDS:
             pwd_hash = hash_password(raw_pwd)
-        else:
+            set_setting(WEB_PASSWORD_HASH_KEY, pwd_hash)
+            _sync_web_fields_to_config(username=username, password="", password_hash=pwd_hash, initialized=True)
+        elif allow_auto_generate_password:
             generated_password = secrets.token_urlsafe(10)
             pwd_hash = hash_password(generated_password)
             if init.logger:
                 init.logger.warn(
                     f"⚠️ 未在 config.yaml 配置 web.password，已为 Web 账号「{username}」自动生成初始密码: {generated_password}（登录后请在设置页修改）"
                 )
-        set_setting(WEB_PASSWORD_HASH_KEY, pwd_hash)
+            set_setting(WEB_PASSWORD_HASH_KEY, pwd_hash)
+            _sync_web_fields_to_config(username=username, password="", password_hash=pwd_hash, initialized=True)
+    else:
+        if get_setting(WEB_PASSWORD_HASH_KEY) != pwd_hash:
+            set_setting(WEB_PASSWORD_HASH_KEY, pwd_hash)
 
     _get_or_create_session_secret()
 
-    api_key = get_setting(WEB_API_KEY_KEY)
+    api_key = str(web_raw.get("api_key") or "").strip()
+    if api_key.lower() in _PLACEHOLDER_API_KEYS:
+        api_key = ""
+    if not api_key:
+        api_key = str(get_setting(WEB_API_KEY_KEY) or "").strip()
     if not api_key:
         raw_key = cfg["api_key"]
         if raw_key and raw_key.lower() not in _PLACEHOLDER_API_KEYS:
             api_key = raw_key
         else:
             api_key = f"t115_{secrets.token_hex(20)}"
+    if get_setting(WEB_API_KEY_KEY) != api_key:
         set_setting(WEB_API_KEY_KEY, api_key)
+    if str(web_raw.get("api_key") or "").strip() != api_key:
+        _sync_web_fields_to_config(api_key=api_key)
 
     return {
         "username": str(username),
@@ -122,35 +159,65 @@ def ensure_web_credentials() -> Dict[str, Optional[str]]:
 
 
 def get_api_key() -> str:
-    ensure_web_credentials()
+    ensure_web_credentials(allow_auto_generate_password=False)
+    web_key = str(_web_cfg_dict().get("api_key") or "").strip()
+    if web_key and web_key.lower() not in _PLACEHOLDER_API_KEYS:
+        return web_key
     return str(get_setting(WEB_API_KEY_KEY) or "")
 
 
 def rotate_api_key() -> str:
-    ensure_web_credentials()
+    ensure_web_credentials(allow_auto_generate_password=False)
     new_key = f"t115_{secrets.token_hex(20)}"
     set_setting(WEB_API_KEY_KEY, new_key)
+    _sync_web_fields_to_config(api_key=new_key)
     return new_key
 
 
 def update_web_password(new_password: str, new_username: Optional[str] = None) -> None:
     if not new_password or len(new_password) < 6:
         raise ValueError("新密码长度不能少于 6 位")
-    ensure_web_credentials()
-    if new_username is not None and new_username.strip():
-        set_setting(WEB_USERNAME_KEY, new_username.strip())
-    set_setting(WEB_PASSWORD_HASH_KEY, hash_password(new_password))
-    # Rotate session secret to invalidate stale sessions if desired, or keep current user re-issued
-    set_setting(WEB_SESSION_SECRET_KEY, secrets.token_hex(32))
+    ensure_web_credentials(allow_auto_generate_password=False)
+    final_user = (new_username or "").strip() or get_web_username()
+    new_hash = hash_password(new_password)
+    new_secret = secrets.token_hex(32)
+    set_setting(WEB_USERNAME_KEY, final_user)
+    set_setting(WEB_PASSWORD_HASH_KEY, new_hash)
+    set_setting(WEB_SESSION_SECRET_KEY, new_secret)
+    _sync_web_fields_to_config(
+        username=final_user,
+        password="",
+        password_hash=new_hash,
+        session_secret=new_secret,
+        initialized=True,
+    )
+
+
+def apply_imported_web_credentials() -> None:
+    """Sync web auth fields from newly imported `init.bot_config['web']` into SQLite cache."""
+    web_raw = _web_cfg_dict()
+    if web_raw.get("username"):
+        set_setting(WEB_USERNAME_KEY, str(web_raw["username"]).strip())
+    if web_raw.get("password_hash"):
+        set_setting(WEB_PASSWORD_HASH_KEY, str(web_raw["password_hash"]).strip())
+    elif web_raw.get("password") and str(web_raw["password"]).strip().lower() not in _PLACEHOLDER_PASSWORDS:
+        h = hash_password(str(web_raw["password"]).strip())
+        set_setting(WEB_PASSWORD_HASH_KEY, h)
+        web_raw["password_hash"] = h
+        web_raw["password"] = ""
+    if web_raw.get("session_secret"):
+        set_setting(WEB_SESSION_SECRET_KEY, str(web_raw["session_secret"]).strip())
+    if web_raw.get("api_key") and str(web_raw["api_key"]).strip().lower() not in _PLACEHOLDER_API_KEYS:
+        set_setting(WEB_API_KEY_KEY, str(web_raw["api_key"]).strip())
 
 
 def authenticate_user(username: str, password: str) -> bool:
     ensure_web_credentials()
     expected_user = get_web_username()
-    stored_hash = get_setting(WEB_PASSWORD_HASH_KEY) or ""
+    stored_hash = str(_web_cfg_dict().get("password_hash") or "").strip() or str(get_setting(WEB_PASSWORD_HASH_KEY) or "")
     if not hmac.compare_digest(str(username or "").strip(), expected_user):
         return False
-    return verify_password(password, str(stored_hash))
+    return verify_password(password, stored_hash)
 
 
 def create_session_token(username: str) -> str:

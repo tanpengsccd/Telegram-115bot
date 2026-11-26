@@ -20,10 +20,11 @@ class Logger:
         ch.setLevel(level)
         self.logger.addHandler(ch)
 
-        # 始终启用文件输出（无论是否为 debug_model）
-        from app.init import CONFIG
-        # 日志文件输出
-        fs = logging.FileHandler(os.path.join(CONFIG, "115bot.log"), encoding="utf-8", mode='w')
+        # 运行日志独立存放于 tmp/115bot.log（不混入 config/ 持久用户数据目录，便于外部脚本备份）
+        import init
+        log_file = getattr(init, "LOG_FILE", None) or os.path.join(getattr(init, "TEMP", "tmp"), "115bot.log")
+        os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+        fs = logging.FileHandler(log_file, encoding="utf-8", mode='w')
         fs.setLevel(level)
         fs.setFormatter(fmt)
         self.logger.addHandler(fs)

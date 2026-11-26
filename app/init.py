@@ -53,11 +53,32 @@ from app.utils.logger import Logger
 from app.utils.sqlitelib import *
 
 
-# 调试模式
-debug_mode = True
+# 自动识别固定用户数据目录（DATA_DIR 环境变量优先；否则容器内使用 /config，本地使用 config）
+def _resolve_runtime_paths():
+    env_data_dir = (os.environ.get("DATA_DIR") or "").strip()
+    in_docker = os.path.exists("/.dockerenv")
+    if env_data_dir:
+        config_dir = env_data_dir
+        temp_dir = (os.environ.get("TEMP_DIR") or "").strip() or ("/tmp" if in_docker else "tmp")
+        app_dir = "/app" if in_docker and os.path.isdir("/app/images") else "app"
+        is_debug = not in_docker
+    elif in_docker:
+        config_dir = "/config"
+        temp_dir = "/tmp"
+        app_dir = "/app"
+        is_debug = False
+    else:
+        config_dir = "config"
+        temp_dir = "tmp"
+        app_dir = "app"
+        is_debug = True
+    return is_debug, config_dir, temp_dir, app_dir
+
+
+debug_mode, CONFIG, TEMP, APP = _resolve_runtime_paths()
 
 # 全局日志
-logger:Optional[Logger] = None
+logger: Optional[Logger] = None
 
 # 全局配置
 bot_config = dict()
@@ -72,46 +93,20 @@ tg_user_client: Optional[TelegramClient] = None
 aria2_client = None
 
 # 用户消息收集缓冲区（用于合并短时间内的多条链接消息）
-# {user_id: {
-#     "messages": [msg1_text, msg2_text, ...],  # 所有消息文本
-#     "links": [...],                           # 所有提取的链接
-#     "timer_task": asyncio.Task,               # 定时器任务
-#     "context": ContextTypes.DEFAULT_TYPE,     # 保存context
-#     "chat_id": int                            # 聊天ID
-# }}
 pending_messages_buffer = {}
 
-# yaml配置文件
-CONFIG_FILE = "/config/config.yaml"
-# 抓取策略文件
-STRATEGY_FILE = "/config/crawling_strategy.yaml"
-# SessionFile
-TG_SESSION_FILE = "/config/user_session.session"
-# DB File
-DB_FILE = "/config/db.db"
-# 115 Token File
-TOKEN_FILE = "/config/115_tokens.json"
-# APP path
-APP = "/app"
-# Config path
-CONFIG = "/config"
-# Temp path
-TEMP = "/tmp"
-IMAGE_PATH = "/app/images"
+# 全部持久用户数据均固定存放在 CONFIG 目录（100% 纯用户数据，方便脚本随时备份恢复）
+CONFIG_FILE = os.path.join(CONFIG, "config.yaml")
+STRATEGY_FILE = os.path.join(CONFIG, "crawling_strategy.yaml")
+TG_SESSION_FILE = os.path.join(CONFIG, "user_session.session")
+DB_FILE = os.path.join(CONFIG, "db.db")
+TOKEN_FILE = os.path.join(CONFIG, "115_tokens.json")
+
+# 运行日志独立存放在 TEMP 目录（不污染 config/ 持久用户数据目录）
+LOG_FILE = os.path.join(TEMP, "115bot.log")
+IMAGE_PATH = os.path.join(APP, "images")
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-
-# 调试用
-if debug_mode:
-    CONFIG_FILE = "config/config.yaml"
-    STRATEGY_FILE = "config/crawling_strategy.yaml"
-    TG_SESSION_FILE = "config/user_session.session"
-    DB_FILE = "config/db.db"
-    TOKEN_FILE = "config/115_tokens.json"
-    APP = "app"
-    CONFIG = "config"
-    TEMP = "tmp"
-    IMAGE_PATH = "app/images"
 
 
 def create_logger():
@@ -139,58 +134,32 @@ def create_logger():
 
 def load_yaml_config():
     """
-    读取配置文件
-    :return:
+    读取并迁移配置文件；若 config.yaml 尚不存在，则以零配置默认值启动（进入 Web 初始化向导）。
     """
     global bot_config, CONFIG_FILE
-    yaml_path = CONFIG_FILE
-    # 获取yaml文件名称
     try:
-        # 获取yaml文件路径
-        if os.path.exists(yaml_path):
-            with open(yaml_path, 'r', encoding='utf-8') as f:
-                cfg = f.read()
-                f.close()
-            bot_config = yaml.load(cfg, Loader=yaml.FullLoader)
-        else:
-            # 如果找不到配置文件，直接复制config.yaml.example到/config/config.yaml
-            example_config_path = f"{APP}/config.yaml.example"
-            if os.path.exists(example_config_path):
-                # 确保目标目录存在
-                os.makedirs(os.path.dirname(yaml_path), exist_ok=True)
-                # 复制示例配置文件
-                shutil.copy2(example_config_path, yaml_path)
-                print(f"已复制示例配置文件到 {yaml_path}")
-                # 重新读取配置文件
-                with open(yaml_path, 'r', encoding='utf-8') as f:
-                    cfg = f.read()
-                    f.close()
-                bot_config = yaml.load(cfg, Loader=yaml.FullLoader)
-            else:
-                print("Config example file not found!")
+        from app.core.config_store import load_config_from_disk
+        bot_config = load_config_from_disk(CONFIG_FILE)
     except Exception as e:
-        print(f"配置文件[{yaml_path}]格式有误，请检查!")
+        print(f"配置文件[{CONFIG_FILE}]格式有误，请检查: {e}")
+        from app.core.config_store import build_default_config
+        bot_config = build_default_config()
 
 
 def get_bot_token():
     global CONFIG_FILE, bot_config
-    bot_token = ""
-    if 'bot_token' in bot_config.keys():
-        bot_token = bot_config['bot_token']
-    else:
-        yaml_path = CONFIG_FILE
-        if os.path.exists(yaml_path):
-            with open(yaml_path, 'r', encoding='utf-8') as f:
-                cfg = f.read()
-                f.close()
-            bot_config = yaml.load(cfg, Loader=yaml.FullLoader)
-            bot_token = bot_config['bot_token']
-    return bot_token
+    if not bot_config:
+        load_yaml_config()
+    return str((bot_config or {}).get('bot_token') or "").strip()
 
 def create_tmp():
+    os.makedirs(CONFIG, exist_ok=True)
     if not os.path.exists(TEMP):
-        os.mkdir(TEMP, mode=0o777)
-        os.chmod(TEMP, 0o777)
+        os.makedirs(TEMP, mode=0o777, exist_ok=True)
+        try:
+            os.chmod(TEMP, 0o777)
+        except Exception:
+            pass
 
 def initialize_tg_usr_client():
     """
@@ -250,39 +219,32 @@ def initialize_115open():
 
 def check_user(user_id):
     global bot_config
-    allowed_user = bot_config['allowed_user']
+    from app.core.config_store import normalize_allowed_users
+    users = normalize_allowed_users((bot_config or {}).get('allowed_user'))
+    try:
+        return int(user_id) in users
+    except (TypeError, ValueError):
+        return False
 
-    # 支持单个用户ID或用户ID列表
-    if isinstance(allowed_user, list):
-        return user_id in allowed_user
-    else:
-        return user_id == allowed_user
 
 def get_primary_user():
     """
     获取主用户ID (用于系统消息发送)
-    如果配置了多个用户，返回第一个用户
-    如果配置了单个用户，返回该用户
+    如果配置了多个用户，返回第一个用户；未配置时返回 None
     """
     global bot_config
-    allowed_user = bot_config['allowed_user']
+    from app.core.config_store import normalize_allowed_users
+    users = normalize_allowed_users((bot_config or {}).get('allowed_user'))
+    return users[0] if users else None
 
-    if isinstance(allowed_user, list):
-        return allowed_user[0] if allowed_user else None
-    else:
-        return allowed_user
 
 def get_all_users():
     """
     获取所有授权用户ID列表
     """
     global bot_config
-    allowed_user = bot_config['allowed_user']
-
-    if isinstance(allowed_user, list):
-        return allowed_user
-    else:
-        return [allowed_user]
+    from app.core.config_store import normalize_allowed_users
+    return normalize_allowed_users((bot_config or {}).get('allowed_user'))
 
 def create_tg_session_file():
     """
@@ -379,12 +341,27 @@ def init_db():
 
         # 批量任务管理表
         from app.core.batch_task_manager import initialize_batch_task_tables
-        import os
+        from app.core.config_store import (
+            DB_SCHEMA_VERSION,
+            is_config_in_active_data_dir,
+            save_config_atomic,
+            sync_legacy_db_settings_into_config,
+        )
+        from app.utils.sqlitelib import set_db_user_version
+
         # 从环境变量读取 RESET_SQL，默认为 False
         reset_sql = os.environ.get('RESET_SQL', 'false').lower() in ('true', '1', 'yes')
         initialize_batch_task_tables(reset_sql=reset_sql)
+        from app.utils.operation_log import ensure_operation_log_table
+        ensure_operation_log_table(sqlite)
+        set_db_user_version(DB_SCHEMA_VERSION)
 
-        logger.info("init DataBase success.")
+        # 旧版本升级：自动把旧 SQLite bot_setting 一次性同步进 config.yaml
+        if os.path.exists(CONFIG_FILE) and is_config_in_active_data_dir():
+            if sync_legacy_db_settings_into_config(bot_config):
+                save_config_atomic(bot_config)
+
+        logger.info(f"init DataBase success (schema v{DB_SCHEMA_VERSION}).")
         
 
 def init_log():

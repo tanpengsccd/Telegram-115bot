@@ -71,4 +71,9 @@ def get_notify_tg_on_web_download() -> bool:
 def set_notify_tg_on_web_download(enabled: bool) -> bool:
     flag = bool(enabled)
     set_setting(NOTIFY_TG_SETTING_KEY, "1" if flag else "0")
+    try:
+        from app.core.config_store import update_config_fields
+        update_config_fields(lambda cfg: cfg.setdefault("web", {}).__setitem__("notify_tg_on_web_download", flag))
+    except Exception:
+        pass
     return flag

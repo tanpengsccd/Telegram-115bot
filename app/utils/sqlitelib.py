@@ -1,8 +1,34 @@
 # -*- coding: utf-8 -*-
 
+import os
 import sqlite3
 import init
 from typing import Optional
+
+
+def get_db_user_version(db_file: Optional[str] = None) -> int:
+    path = db_file or init.DB_FILE
+    if not path or not os.path.exists(path):
+        return 0
+    conn = sqlite3.connect(path, timeout=15)
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    finally:
+        conn.close()
+
+
+def set_db_user_version(version: int, db_file: Optional[str] = None) -> None:
+    path = db_file or init.DB_FILE
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=15)
+    try:
+        conn.execute(f"PRAGMA user_version = {int(version)}")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 class SqlLiteLib:
@@ -18,9 +44,16 @@ class SqlLiteLib:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()  # 自动关闭连接
 
-    def connect(self, db_file:str):
-        self.conn = sqlite3.connect(db_file)
+    def connect(self, db_file: str):
+        parent = os.path.dirname(os.path.abspath(db_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self.conn = sqlite3.connect(db_file, timeout=15)
         self.cursor = self.conn.cursor()
+        # 单文件安全事务模式（避免残留 -wal/-shm 副文件，保障外部脚本随时热备份 config/ 可完整恢复）
+        self.cursor.execute("PRAGMA journal_mode = DELETE")
+        self.cursor.execute("PRAGMA synchronous = FULL")
+        self.cursor.execute("PRAGMA busy_timeout = 5000")
 
     def execute_sql(self, sql: str, params: tuple = ()):
         try:
