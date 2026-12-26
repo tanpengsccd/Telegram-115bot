@@ -414,7 +414,7 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
     assert r_ro.status_code == 200
     ro_settings = r_ro.json()
     assert ro_settings["mode"] == "read_only"
-    assert ro_settings["tool_counts"] == {"total": 22, "read_only": 14, "write": 8, "exposed": 14}
+    assert ro_settings["tool_counts"] == {"total": 25, "read_only": 14, "write": 11, "exposed": 14}
 
     # 2. tools/list in read_only returns ONLY 14 read-only tools
     r_list_ro = _rpc(client, "tools/list", token=tok)
@@ -445,14 +445,14 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
     assert res_blocked["isError"] is True
     assert "只读模式" in res_blocked["content"][0]["text"]
 
-    # 3. Switch back to full mode -> all 22 tools visible
+    # 3. Switch back to full mode -> all 25 tools visible
     r_full = client.patch("/api/v1/mcp/settings", json={"mode": "full"}, headers=whdr)
     assert r_full.status_code == 200
-    assert r_full.json()["tool_counts"] == {"total": 22, "read_only": 14, "write": 8, "exposed": 22}
+    assert r_full.json()["tool_counts"] == {"total": 25, "read_only": 14, "write": 11, "exposed": 25}
 
     r_list_full = _rpc(client, "tools/list", token=tok)
     full_tools = r_list_full.json()["result"]["tools"]
-    assert len(full_tools) == 22
+    assert len(full_tools) == 25
     expected_write_names = {
         "tg115_submit_download",
         "tg115_retry_task_group",
@@ -462,6 +462,9 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
         "tg115_activate_theme",
         "tg115_extract_cloud_archive",
         "tg115_submit_file_download",
+        "tg115_mv_cloud_file",
+        "tg115_delete_cloud_files",
+        "tg115_upload_cloud_file",
     }
     assert {t["name"] for t in full_tools} == (expected_ro_names | expected_write_names)
 
@@ -798,8 +801,8 @@ def test_06_web_mcp_management_api_and_config_put(mcp_env):
     assert body["endpoint_path"] == "/mcp"
     assert body["icon_path"] == "/mcp/icon.svg"
     assert body["protocol_versions"] == ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-    assert len(body["tools"]) == 22
-    assert body["tool_counts"] == {"total": 22, "read_only": 14, "write": 8, "exposed": 22}
+    assert len(body["tools"]) == 25
+    assert body["tool_counts"] == {"total": 25, "read_only": 14, "write": 11, "exposed": 25}
 
     # Invalid mode rejected with 400
     assert client.patch("/api/v1/mcp/settings", json={"mode": "superadmin"}, headers=whdr).status_code == 400

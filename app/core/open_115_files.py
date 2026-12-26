@@ -6,7 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import time
-from typing import Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 import init
 from app.core.open_115_auth import (
@@ -117,6 +117,78 @@ class OpenAPI115FilesMixin:
                 return response
             return None
 
+    @staticmethod
+    def _normalize_file_ids_csv(file_ids: Union[str, int, Iterable[Any]]) -> str:
+        """Normalize single or iterable file_ids into a deduplicated comma-separated string."""
+        if file_ids is None:
+            return ""
+        if isinstance(file_ids, (str, int)):
+            raw_items = str(file_ids).split(",")
+        else:
+            raw_items = [str(x) for x in file_ids]
+        seen = set()
+        cleaned = []
+        for item in raw_items:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        return ",".join(cleaned)
+
+    @staticmethod
+    def _is_openapi_state_ok(response: Any) -> bool:
+        if not isinstance(response, dict):
+            return False
+        if response.get("state") is True:
+            return True
+        if response.get("state") is False:
+            return False
+        return response.get("code") == 0
+
+    @staticmethod
+    def _extract_openapi_error(response: Any, default_msg: str = "115 API 调用失败") -> str:
+        if isinstance(response, dict):
+            msg = str(response.get("message") or response.get("error") or "").strip()
+            code = response.get("code")
+            if msg and code not in (None, 0, "0"):
+                return f"{msg} (code={code})"
+            if msg:
+                return msg
+            if code not in (None, 0, "0"):
+                return f"{default_msg} (code={code})"
+        return default_msg
+
+    @handle_token_expiry
+    def _move_files_by_ids_raw(self, ids_csv: str, to_cid_str: str):
+        url = f"{self.base_url}/open/ufile/move"
+        data = {
+            "file_ids": ids_csv,
+            "to_cid": to_cid_str,
+        }
+        response = self._make_api_request("POST", url, data=data, headers=self._get_headers())
+        _raise_if_rate_limited(response)
+        if self._is_openapi_state_ok(response):
+            init.logger.info(f"按 ID 移动文件成功: file_ids={ids_csv} -> to_cid={to_cid_str}")
+            return True, ""
+        if isinstance(response, dict) and response.get("code") == 40140125:
+            return response
+        err_msg = self._extract_openapi_error(response, "移动文件失败")
+        init.logger.warn(f"按 ID 移动文件失败: file_ids={ids_csv} -> to_cid={to_cid_str}, err={err_msg}")
+        return False, err_msg
+
+    def move_files_by_ids(self, file_ids: Union[str, int, Iterable[Any]], to_cid: Union[str, int]) -> Tuple[bool, str]:
+        """按 file_ids（逗号分隔或列表）直接移动到目标目录 to_cid，返回 (ok, err_msg)。"""
+        ids_csv = self._normalize_file_ids_csv(file_ids)
+        to_cid_str = str(to_cid if to_cid is not None else "").strip()
+        if not ids_csv:
+            return False, "file_ids 不能为空"
+        if not to_cid_str:
+            return False, "to_cid 不能为空"
+        res = self._move_files_by_ids_raw(ids_csv, to_cid_str)
+        if isinstance(res, tuple) and len(res) == 2:
+            return bool(res[0]), str(res[1] or "")
+        return False, "115 Access Token 已过期或刷新失败，请重新扫码授权"
+
     @handle_token_expiry
     def move_file(self, source_path, target_path):
         """移动文件或目录"""
@@ -174,6 +246,37 @@ class OpenAPI115FilesMixin:
             if isinstance(response, dict) and response.get("code") == 40140125:
                 return response
             return None
+
+    @handle_token_expiry
+    def _rename_file_by_id_raw(self, file_id_str: str, new_name_str: str):
+        url = f"{self.base_url}/open/ufile/update"
+        data = {
+            "file_id": file_id_str,
+            "file_name": new_name_str,
+        }
+        response = self._make_api_request("POST", url, data=data, headers=self._get_headers())
+        _raise_if_rate_limited(response)
+        if self._is_openapi_state_ok(response):
+            init.logger.info(f"按 ID 重命名成功: file_id={file_id_str} -> [{new_name_str}]")
+            return True, ""
+        if isinstance(response, dict) and response.get("code") == 40140125:
+            return response
+        err_msg = self._extract_openapi_error(response, "重命名失败")
+        init.logger.warn(f"按 ID 重命名失败: file_id={file_id_str} -> [{new_name_str}], err={err_msg}")
+        return False, err_msg
+
+    def rename_file_by_id_with_detail(self, file_id: Union[str, int], new_name: str) -> Tuple[bool, str]:
+        """按 file_id 重命名文件或目录，返回清晰的 (ok, err_msg)。"""
+        fid_str = str(file_id if file_id is not None else "").strip()
+        name_str = str(new_name or "").strip()
+        if not fid_str:
+            return False, "file_id 不能为空"
+        if not name_str:
+            return False, "new_name 不能为空"
+        res = self._rename_file_by_id_raw(fid_str, name_str)
+        if isinstance(res, tuple) and len(res) == 2:
+            return bool(res[0]), str(res[1] or "")
+        return False, "115 Access Token 已过期或刷新失败，请重新扫码授权"
 
     @handle_token_expiry
     def rename_by_id(self, file_id, old_name, new_name):
@@ -290,6 +393,31 @@ class OpenAPI115FilesMixin:
                     last_path = item
 
         init.logger.info(f"目录[{path}]创建成功！")
+
+    @handle_token_expiry
+    def _delete_files_by_ids_raw(self, ids_csv: str):
+        url = f"{self.base_url}/open/ufile/delete"
+        data = {"file_ids": ids_csv}
+        response = self._make_api_request("POST", url, data=data, headers=self._get_headers())
+        _raise_if_rate_limited(response)
+        if self._is_openapi_state_ok(response):
+            init.logger.info(f"按 ID 删除文件或目录至回收站成功: file_ids={ids_csv}")
+            return True, ""
+        if isinstance(response, dict) and response.get("code") == 40140125:
+            return response
+        err_msg = self._extract_openapi_error(response, "删除文件或目录失败")
+        init.logger.warn(f"按 ID 删除文件或目录失败: file_ids={ids_csv}, err={err_msg}")
+        return False, err_msg
+
+    def delete_files_by_ids(self, file_ids: Union[str, int, Iterable[Any]]) -> Tuple[bool, str]:
+        """按 file_ids（逗号分隔或列表）删除文件或目录至 115 回收站，返回 (ok, err_msg)。"""
+        ids_csv = self._normalize_file_ids_csv(file_ids)
+        if not ids_csv:
+            return False, "file_ids 不能为空"
+        res = self._delete_files_by_ids_raw(ids_csv)
+        if isinstance(res, tuple) and len(res) == 2:
+            return bool(res[0]), str(res[1] or "")
+        return False, "115 Access Token 已过期或刷新失败，请重新扫码授权"
 
     @handle_token_expiry
     def delet_file(self, file_ids):
@@ -462,6 +590,222 @@ class OpenAPI115FilesMixin:
             err_msg = response.get("message", str(response)) if isinstance(response, dict) else str(response)
             init.logger.warn(f"文件上传初始化失败: {err_msg}")
             return False, False
+
+    @handle_token_expiry
+    def _upload_file_to_cid_raw(
+        self,
+        *,
+        file_path: str,
+        file_name: str,
+        to_cid: str,
+        file_size: int,
+        fileid: str,
+        sign_key: str = "",
+        sign_val: str = "",
+        request_times: int = 1,
+    ):
+        """按目标目录 cid 直传或秒传文件，支持二次区间校验，绝不记录 OSS STS 密钥。"""
+        target = f"U_1_{to_cid}"
+        url = f"{self.base_url}/open/upload/init"
+        data = {
+            "file_name": file_name,
+            "file_size": int(file_size),
+            "target": target,
+            "fileid": fileid,
+        }
+        if sign_key and sign_val:
+            data["sign_key"] = sign_key
+            data["sign_val"] = sign_val
+
+        response = self._make_api_request("POST", url, data=data, headers=self._get_headers())
+        _raise_if_rate_limited(response)
+        if isinstance(response, dict) and response.get("code") == 0:
+            resp_data = response.get("data") or {}
+            if resp_data.get("sign_key") and resp_data.get("sign_check") and request_times == 1:
+                try:
+                    start_str, end_str = str(resp_data["sign_check"]).split("-", 1)
+                    sign_val_calc = file_sha1_by_range(file_path, int(start_str), int(end_str)).upper()
+                except Exception as e:
+                    init.logger.warn(f"计算上传二次区间校验 SHA1 失败: {e}")
+                    return {
+                        "ok": False,
+                        "instant_upload": False,
+                        "file_id": "",
+                        "error": f"计算二次区间校验失败: {e}",
+                    }
+                return self._upload_file_to_cid_raw(
+                    file_path=file_path,
+                    file_name=file_name,
+                    to_cid=to_cid,
+                    file_size=file_size,
+                    fileid=fileid,
+                    sign_key=str(resp_data["sign_key"]),
+                    sign_val=sign_val_calc,
+                    request_times=2,
+                )
+
+            if resp_data.get("status") == 2:
+                uploaded_fid = str(resp_data.get("file_id") or resp_data.get("fid") or "").strip()
+                init.logger.info(f"[{file_name}]秒传成功 (to_cid={to_cid})！")
+                return {
+                    "ok": True,
+                    "instant_upload": True,
+                    "file_id": uploaded_fid,
+                    "error": "",
+                }
+
+            callback_params = resp_data.get("callback") or {}
+            bucket = resp_data.get("bucket")
+            object_key = resp_data.get("object")
+            if not callback_params or not bucket or not object_key:
+                init.logger.warn(f"[{file_name}]上传初始化缺少 OSS 回调或目标桶参数")
+                return {
+                    "ok": False,
+                    "instant_upload": False,
+                    "file_id": "",
+                    "error": "上传初始化返回缺少 OSS 参数",
+                }
+
+            token_info = self.get_upload_token()
+            if isinstance(token_info, list) and token_info:
+                token_info = token_info[0]
+            if not isinstance(token_info, dict):
+                init.logger.warn("获取上传 OSS token 失败")
+                return {
+                    "ok": False,
+                    "instant_upload": False,
+                    "file_id": "",
+                    "error": "获取 115 上传 OSS Token 失败",
+                }
+
+            access_key_id = token_info.get("AccessKeyId", "")
+            access_key_secret = token_info.get("AccessKeySecret", "")
+            security_token = token_info.get("SecurityToken", "")
+            endpoint = token_info.get("endpoint", "")
+            if not (access_key_id and access_key_secret and security_token and endpoint):
+                init.logger.warn("获取上传 OSS token 缺少必要 STS 字段")
+                return {
+                    "ok": False,
+                    "instant_upload": False,
+                    "file_id": "",
+                    "error": "115 上传 OSS STS 凭据不完整",
+                }
+
+            region = "cn-shenzhen"
+            callback_body_str = callback_params.get("callback", "{}")
+            callback_vars_str = callback_params.get("callback_var", "{}")
+            callback_b64 = base64.b64encode(str(callback_body_str).encode("utf-8")).decode("ascii")
+            callback_var_b64 = base64.b64encode(str(callback_vars_str).encode("utf-8")).decode("ascii")
+
+            try:
+                init.logger.info(f"开始直传文件到 OSS: {file_name} (to_cid={to_cid})")
+                oss_uploader = _get_facade_attr("upload_file_to_oss", upload_file_to_oss)
+                upload_result = oss_uploader(
+                    access_key_id=access_key_id,
+                    access_key_secret=access_key_secret,
+                    security_token=security_token,
+                    endpoint=endpoint,
+                    bucket=bucket,
+                    file_path=file_path,
+                    key=object_key,
+                    region=region,
+                    callback=callback_b64,
+                    callback_var=callback_var_b64,
+                )
+                if upload_result:
+                    uploaded_fid = ""
+                    if isinstance(upload_result, dict):
+                        uploaded_fid = str(upload_result.get("file_id") or upload_result.get("fid") or "").strip()
+                    if not uploaded_fid:
+                        uploaded_fid = str(resp_data.get("file_id") or resp_data.get("fid") or "").strip()
+                    init.logger.info(f"[{file_name}]直传 OSS 成功 (to_cid={to_cid})！")
+                    return {
+                        "ok": True,
+                        "instant_upload": False,
+                        "file_id": uploaded_fid,
+                        "error": "",
+                    }
+                init.logger.warn(f"[{file_name}]直传 OSS 失败 (to_cid={to_cid})")
+                return {
+                    "ok": False,
+                    "instant_upload": False,
+                    "file_id": "",
+                    "error": "上传文件到阿里云 OSS 失败",
+                }
+            except Exception as e:
+                init.logger.warn(f"直传文件到 OSS 异常 ({file_name}): {type(e).__name__}")
+                return {
+                    "ok": False,
+                    "instant_upload": False,
+                    "file_id": "",
+                    "error": f"上传文件到 OSS 时发生异常: {type(e).__name__}",
+                }
+
+        if isinstance(response, dict) and response.get("code") == 40140125:
+            return response
+        err_msg = self._extract_openapi_error(response, "文件上传初始化失败")
+        init.logger.warn(f"文件上传初始化失败 ({file_name}): {err_msg}")
+        return {
+            "ok": False,
+            "instant_upload": False,
+            "file_id": "",
+            "error": err_msg,
+        }
+
+    def upload_file_to_cid(
+        self,
+        *,
+        file_path: str,
+        file_name: str,
+        to_cid: str,
+        file_size: Optional[int] = None,
+        fileid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """直接上传本地文件到指定目录 cid（支持 SHA1 秒传、二次区间校验与 OSS 直传）。"""
+        to_cid_str = str(to_cid if to_cid is not None else "0").strip() or "0"
+        if not file_path or not os.path.isfile(file_path):
+            return {"ok": False, "instant_upload": False, "file_id": "", "error": "本地待上传文件不存在"}
+        actual_size = int(os.path.getsize(file_path)) if file_size is None else int(file_size)
+        if actual_size <= 0:
+            return {"ok": False, "instant_upload": False, "file_id": "", "error": "不允许上传 0 字节空文件"}
+        sha1_hex = str(fileid or "").strip().upper()
+        if not sha1_hex:
+            sha1_hex = file_sha1(file_path).upper()
+
+        try:
+            res = self._upload_file_to_cid_raw(
+                file_path=file_path,
+                file_name=str(file_name or os.path.basename(file_path)),
+                to_cid=to_cid_str,
+                file_size=actual_size,
+                fileid=sha1_hex,
+                request_times=1,
+            )
+        except RateLimitAPIError:
+            raise
+        except Exception as e:
+            if getattr(init, "logger", None):
+                init.logger.warn(f"上传文件到指定目录异常: {type(e).__name__}")
+            return {
+                "ok": False,
+                "instant_upload": False,
+                "file_id": "",
+                "error": f"上传文件发生异常: {type(e).__name__}",
+            }
+
+        if isinstance(res, dict) and "ok" in res:
+            return {
+                "ok": bool(res.get("ok")),
+                "instant_upload": bool(res.get("instant_upload")),
+                "file_id": str(res.get("file_id") or ""),
+                "error": str(res.get("error") or ""),
+            }
+        return {
+            "ok": False,
+            "instant_upload": False,
+            "file_id": "",
+            "error": "115 Access Token 已过期或刷新失败，请重新扫码授权",
+        }
 
     def upload_file(self, **kwargs) -> Tuple[bool, bool]:
         """上传文件；异常或 Token 刷新失败时统一返回 (False, False)（RateLimitAPIError 仍上抛）。"""

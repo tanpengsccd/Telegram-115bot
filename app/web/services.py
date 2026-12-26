@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Shared business service layer backing both the Web UI and external REST API."""
 
+import hashlib
 import os
 import re
 import tempfile
@@ -9,7 +10,7 @@ import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import init
 from app.core.batch_task_manager import (
@@ -2022,3 +2023,979 @@ def get_cloud_extract_progress_payload(extract_id: str) -> Dict:
 def get_active_cloud_extract_payload(*, refresh: bool = False) -> Dict:
     from app.core.cloud_extract_115 import get_active_extract
     return get_active_extract(refresh=refresh)
+
+
+# ── 115 Cloud File Operations (Move / Rename / Delete / Upload via OpenAPI) ──
+
+_cloud_file_ops_lock = threading.Lock()
+MAX_CLOUD_FILE_BATCH_SIZE = 50
+_MAX_DIR_SCAN_PAGES = 20
+_DIR_SCAN_PAGE_LIMIT = 500
+
+
+def _validate_cloud_item_name(name: Any, field_name: str = "file_name") -> str:
+    """Validate a single cloud file/directory name (no slashes, backslashes, control chars, or '..')."""
+    if not isinstance(name, str):
+        raise ValueError(f"参数 {field_name} 必须为字符串")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise ValueError(f"参数 {field_name} 不允许包含控制字符或换行符")
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError(f"参数 {field_name} 不能为空")
+    if "/" in cleaned or "\\" in cleaned:
+        raise ValueError(f"参数 {field_name} 不允许包含路径分隔符 '/' 或 '\\'")
+    if cleaned == "." or ".." in cleaned:
+        raise ValueError(f"参数 {field_name} 不允许为 '.' 或包含 '..'")
+    if len(cleaned) > 255:
+        raise ValueError(f"参数 {field_name} 长度不能超过 255 个字符")
+    return cleaned
+
+
+def _normalize_cloud_path(path: Any, *, field_name: str = "path") -> str:
+    """Validate and normalize an absolute 115 cloud path to '/' or '/a/b/c'."""
+    if not isinstance(path, str):
+        raise ValueError(f"参数 {field_name} 必须为字符串")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError(f"参数 {field_name} 不允许包含控制字符")
+    raw = path.strip()
+    if not raw:
+        raise ValueError(f"参数 {field_name} 不能为空")
+    if "\\" in raw:
+        raise ValueError(f"参数 {field_name} 不允许包含反斜杠 '\\'")
+    parts = [seg for seg in raw.split("/") if seg != ""]
+    for seg in parts:
+        if seg in (".", "..") or ".." in seg:
+            raise ValueError(f"参数 {field_name} 不允许包含 '.' 或 '..' 路径段")
+    if not parts:
+        return "/"
+    return "/" + "/".join(parts)
+
+
+def _normalize_cloud_path_loose(path: Any) -> str:
+    """Normalize a config or metadata path without raising on empty strings."""
+    if not isinstance(path, str):
+        return ""
+    raw = path.strip()
+    if not raw:
+        return ""
+    parts = [seg for seg in raw.replace("\\", "/").split("/") if seg and seg not in (".", "..")]
+    if not parts:
+        return "/"
+    return "/" + "/".join(parts)
+
+
+def _collect_protected_cloud_paths() -> Set[str]:
+    """Collect all configured category paths, default_save_path, offline_path, and all their ancestor dirs."""
+    cfg = getattr(init, "bot_config", None) or {}
+    raw_paths: List[str] = []
+
+    if isinstance(cfg, dict):
+        for key in ("default_save_path", "offline_path"):
+            val = cfg.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_paths.append(val.strip())
+
+        for cat in cfg.get("category_folder") or []:
+            if not isinstance(cat, dict):
+                continue
+            for pm in cat.get("path_map") or []:
+                if isinstance(pm, dict) and isinstance(pm.get("path"), str) and pm["path"].strip():
+                    raw_paths.append(pm["path"].strip())
+
+    protected: Set[str] = set()
+    for p in raw_paths:
+        norm = _normalize_cloud_path_loose(p)
+        if not norm or norm == "/":
+            continue
+        segs = [s for s in norm.split("/") if s]
+        cur = ""
+        for seg in segs:
+            cur = f"{cur}/{seg}"
+            protected.add(cur)
+    return protected
+
+
+def _is_protected_cloud_target(
+    *,
+    file_id: str = "",
+    path: str = "",
+    parent_id: str = "",
+    is_dir: bool = False,
+    name: str = "",
+    protected_paths: Optional[Set[str]] = None,
+    extra_protected_ids: Optional[Set[str]] = None,
+) -> Tuple[bool, str]:
+    """
+    Hard guard blocking move/delete of:
+    1) Root directory ('0', '/', or empty);
+    2) Any first-level top directory (path depth <= 1, or is_dir and parent_id == '0');
+    3) Any configured category_folder path_map[*].path, default_save_path, offline_path, or their ancestors.
+    """
+    fid = str(file_id or "").strip()
+    pid = str(parent_id or "").strip()
+    norm_path = _normalize_cloud_path_loose(path)
+    label = norm_path or str(name or "").strip() or fid or "(空)"
+
+    # 1. Root directory / empty target
+    if fid == "0" or norm_path == "/" or (not fid and not norm_path):
+        return True, f"受保护目标硬拦截：禁止移动或删除 115 网盘根目录（{label}）"
+
+    # 2. Explicitly matched protected directory file_id
+    if extra_protected_ids and fid and fid in extra_protected_ids:
+        return True, f"受保护目录硬拦截：禁止移动或删除系统配置目录或其祖先目录（{label}）"
+
+    # 3. Any first-level top directory
+    if is_dir:
+        if pid == "0":
+            return True, f"受保护目录硬拦截：禁止移动或删除一级顶层目录（{label}）"
+        if norm_path:
+            depth = len([s for s in norm_path.split("/") if s])
+            if depth <= 1:
+                return True, f"受保护目录硬拦截：禁止移动或删除一级顶层目录（{norm_path}）"
+
+    # 4. Configured category/default/offline paths and their ancestor directories
+    prot = protected_paths if protected_paths is not None else _collect_protected_cloud_paths()
+    if norm_path and norm_path in prot:
+        return True, f"受保护目录硬拦截：禁止移动或删除配置中的分类/默认下载目录或其祖先目录（{norm_path}）"
+
+    return False, ""
+
+
+def _parse_openapi_item_meta(
+    info: Dict[str, Any],
+    *,
+    fallback_fid: str = "",
+    fallback_path: str = "",
+) -> Dict[str, Any]:
+    """Extract normalized item metadata from 115 `/open/folder/get_info` response dict."""
+    fid = str(info.get("file_id") or info.get("fid") or fallback_fid or "").strip()
+    name = str(info.get("file_name") or info.get("fn") or info.get("name") or "").strip()
+    raw_fc = info.get("file_category")
+    if raw_fc is None:
+        raw_fc = info.get("fc")
+    if raw_fc is not None:
+        is_dir = str(raw_fc) == "0"
+    else:
+        is_dir = bool(info.get("is_dir"))
+
+    raw_pid = info.get("parent_id")
+    if raw_pid is None:
+        raw_pid = info.get("pid")
+    parent_id = str(raw_pid).strip() if raw_pid is not None else ""
+
+    derived_path = ""
+    raw_paths = info.get("paths")
+    if isinstance(raw_paths, list) and raw_paths:
+        segs: List[str] = []
+        last_ancestor_id = "0"
+        for entry in raw_paths:
+            if not isinstance(entry, dict):
+                continue
+            pe_id = str(entry.get("file_id") or entry.get("cid") or "").strip()
+            pe_name = str(entry.get("file_name") or entry.get("name") or "").strip()
+            if pe_id == "0":
+                last_ancestor_id = "0"
+                continue
+            if fid and pe_id == fid:
+                break
+            if pe_name:
+                segs.append(pe_name)
+            if pe_id:
+                last_ancestor_id = pe_id
+        if not parent_id:
+            parent_id = last_ancestor_id
+        if name:
+            derived_path = "/" + "/".join(segs + [name])
+        elif segs:
+            derived_path = "/" + "/".join(segs)
+
+    if not derived_path:
+        if isinstance(info.get("path"), str) and info["path"].strip():
+            derived_path = _normalize_cloud_path_loose(info["path"])
+        elif fallback_path:
+            derived_path = _normalize_cloud_path_loose(fallback_path)
+        elif parent_id == "0" and name:
+            derived_path = f"/{name}"
+
+    if not name and derived_path and derived_path != "/":
+        name = derived_path.rsplit("/", 1)[-1]
+
+    try:
+        size = int(info.get("size_byte") or info.get("fs") or info.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+
+    return {
+        "file_id": fid,
+        "parent_id": parent_id,
+        "name": name,
+        "is_dir": bool(is_dir),
+        "path": derived_path,
+        "size": 0 if is_dir else max(0, size),
+        "pick_code": str(info.get("pick_code") or info.get("pc") or "").strip(),
+    }
+
+
+def _resolve_source_cloud_items(
+    *,
+    file_ids: Optional[List[str]] = None,
+    source_paths: Optional[List[str]] = None,
+    paths_field_name: str = "source_paths",
+) -> List[Dict[str, Any]]:
+    """
+    Validate, deduplicate (1..50), look up authoritative metadata via OpenAPI, and run atomic
+    protected-target checks across the ENTIRE batch before any mutation occurs.
+    """
+    if init.openapi_115 is None:
+        raise RuntimeError("115 客户端尚未初始化，请先在首页完成 115 扫码授权")
+
+    clean_ids: List[str] = []
+    seen_raw_ids: Set[str] = set()
+    if file_ids is not None:
+        if not isinstance(file_ids, list):
+            raise ValueError("参数 file_ids 必须为数组")
+        for raw in file_ids:
+            if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+                raise ValueError("参数 file_ids 的每一项必须为非空字符串或整数")
+            s = str(raw).strip()
+            if not s or s == "0":
+                raise ValueError("受保护目标硬拦截：禁止移动或删除 115 网盘根目录（file_id=0 或空）")
+            if s not in seen_raw_ids:
+                seen_raw_ids.add(s)
+                clean_ids.append(s)
+
+    clean_paths: List[str] = []
+    seen_raw_paths: Set[str] = set()
+    if source_paths is not None:
+        if not isinstance(source_paths, list):
+            raise ValueError(f"参数 {paths_field_name} 必须为数组")
+        for raw in source_paths:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"受保护目标硬拦截：参数 {paths_field_name} 包含空路径，禁止操作根目录")
+            norm = _normalize_cloud_path(raw, field_name=paths_field_name)
+            if norm == "/":
+                raise ValueError("受保护目标硬拦截：禁止移动或删除 115 网盘根目录（/）")
+            if norm not in seen_raw_paths:
+                seen_raw_paths.add(norm)
+                clean_paths.append(norm)
+
+    total_requested = len(clean_ids) + len(clean_paths)
+    if total_requested == 0:
+        raise ValueError(f"请至少提供一个目标（file_ids 或 {paths_field_name}）")
+    if total_requested > MAX_CLOUD_FILE_BATCH_SIZE:
+        raise ValueError(f"单次批量操作最多支持 {MAX_CLOUD_FILE_BATCH_SIZE} 项（当前传入 {total_requested} 项）")
+
+    protected_paths = _collect_protected_cloud_paths()
+
+    # Fast-fail before network lookup if any explicit path already hits protected configured paths
+    for norm_p in clean_paths:
+        blocked, reason = _is_protected_cloud_target(
+            file_id="__pending__",
+            path=norm_p,
+            is_dir=False,
+            protected_paths=protected_paths,
+        )
+        if blocked:
+            raise ValueError(reason)
+
+    resolved_items: List[Dict[str, Any]] = []
+    seen_fids: Set[str] = set()
+
+    for fid in clean_ids:
+        info = init.openapi_115.get_file_info_by_id(fid)
+        if not isinstance(info, dict) or not (info.get("file_id") or info.get("fid")):
+            raise ValueError(f"未找到网盘文件或目录：file_id={fid}")
+        meta = _parse_openapi_item_meta(info, fallback_fid=fid)
+        if not meta["file_id"]:
+            raise ValueError(f"无法解析网盘条目 file_id：{fid}")
+        if meta["file_id"] not in seen_fids:
+            seen_fids.add(meta["file_id"])
+            resolved_items.append(meta)
+
+    for norm_p in clean_paths:
+        info = init.openapi_115.get_file_info(norm_p)
+        if not isinstance(info, dict) or not (info.get("file_id") or info.get("fid")):
+            raise ValueError(f"未找到网盘文件或目录：{norm_p}")
+        meta = _parse_openapi_item_meta(info, fallback_path=norm_p)
+        if not meta["file_id"]:
+            raise ValueError(f"无法解析网盘路径的 file_id：{norm_p}")
+        if meta["file_id"] not in seen_fids:
+            seen_fids.add(meta["file_id"])
+            resolved_items.append(meta)
+
+    if not resolved_items:
+        raise ValueError("未解析到任何有效的网盘目标")
+    if len(resolved_items) > MAX_CLOUD_FILE_BATCH_SIZE:
+        raise ValueError(f"单次批量操作最多支持 {MAX_CLOUD_FILE_BATCH_SIZE} 项")
+
+    # Resolve file_id for candidate protected paths when a directory item has no path/paths metadata
+    protected_path_id_cache: Dict[str, str] = {}
+    for meta in resolved_items:
+        extra_protected_ids: Set[str] = set()
+        if meta["is_dir"] and not meta["path"] and meta["name"]:
+            for pp in protected_paths:
+                if pp.rsplit("/", 1)[-1] == meta["name"]:
+                    if pp not in protected_path_id_cache:
+                        try:
+                            pinfo = init.openapi_115.get_file_info(pp)
+                            protected_path_id_cache[pp] = (
+                                str(pinfo.get("file_id") or pinfo.get("fid") or "").strip()
+                                if isinstance(pinfo, dict)
+                                else ""
+                            )
+                        except RateLimitAPIError:
+                            raise
+                        except Exception:
+                            protected_path_id_cache[pp] = ""
+                    if protected_path_id_cache[pp]:
+                        extra_protected_ids.add(protected_path_id_cache[pp])
+                        if protected_path_id_cache[pp] == meta["file_id"]:
+                            meta["path"] = pp
+
+        blocked, reason = _is_protected_cloud_target(
+            file_id=meta["file_id"],
+            path=meta["path"],
+            parent_id=meta["parent_id"],
+            is_dir=meta["is_dir"],
+            name=meta["name"],
+            protected_paths=protected_paths,
+            extra_protected_ids=extra_protected_ids,
+        )
+        if blocked:
+            raise ValueError(reason)
+
+    return resolved_items
+
+
+def _resolve_target_dir_cid(
+    *,
+    to_cid: str = "",
+    to_path: str = "",
+    create_dir: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Resolve destination directory `cid` & `path`, optionally creating missing `to_path`."""
+    cid_str = str(to_cid or "").strip()
+    path_raw = str(to_path or "").strip()
+
+    if cid_str and path_raw:
+        raise ValueError("参数 to_cid 与 to_path 请二选一，不可同时传入")
+
+    if cid_str:
+        if cid_str == "0":
+            return {
+                "target_cid": "0",
+                "target_path": "/",
+                "will_create_dir": False,
+                "dir_created": False,
+            }
+        info = init.openapi_115.get_file_info_by_id(cid_str)
+        if not isinstance(info, dict) or not (info.get("file_id") or info.get("fid")):
+            raise ValueError(f"目标目录不存在：to_cid={cid_str}")
+        meta = _parse_openapi_item_meta(info, fallback_fid=cid_str)
+        raw_fc = info.get("file_category") if info.get("file_category") is not None else info.get("fc")
+        if raw_fc is not None and str(raw_fc) != "0":
+            raise ValueError(f"目标 to_cid={cid_str} 是文件而非目录")
+        return {
+            "target_cid": meta["file_id"],
+            "target_path": meta["path"] or "",
+            "will_create_dir": False,
+            "dir_created": False,
+        }
+
+    norm_path = _normalize_cloud_path(path_raw, field_name="to_path")
+    if norm_path == "/":
+        return {
+            "target_cid": "0",
+            "target_path": "/",
+            "will_create_dir": False,
+            "dir_created": False,
+        }
+
+    info = init.openapi_115.get_file_info(norm_path)
+    if isinstance(info, dict) and (info.get("file_id") or info.get("fid")):
+        raw_fc = info.get("file_category") if info.get("file_category") is not None else info.get("fc")
+        if raw_fc is not None and str(raw_fc) != "0":
+            raise ValueError(f"目标路径不是目录：{norm_path}")
+        return {
+            "target_cid": str(info.get("file_id") or info.get("fid")).strip(),
+            "target_path": norm_path,
+            "will_create_dir": False,
+            "dir_created": False,
+        }
+
+    if not create_dir:
+        raise ValueError(f"目标目录不存在：{norm_path}（如需自动创建请传 create_dir=true）")
+
+    if dry_run:
+        return {
+            "target_cid": "",
+            "target_path": norm_path,
+            "will_create_dir": True,
+            "dir_created": False,
+        }
+
+    init.openapi_115.create_dir_recursive(norm_path)
+    created_info = init.openapi_115.get_file_info(norm_path)
+    if not isinstance(created_info, dict) or not (created_info.get("file_id") or created_info.get("fid")):
+        raise RuntimeError(f"自动创建目标目录后无法读取其信息：{norm_path}")
+    return {
+        "target_cid": str(created_info.get("file_id") or created_info.get("fid")).strip(),
+        "target_path": norm_path,
+        "will_create_dir": False,
+        "dir_created": True,
+    }
+
+
+def _find_same_name_in_dir(target_cid: str, file_name: str) -> Optional[Dict[str, Any]]:
+    """Scan a 115 directory for an exact-name entry (file or folder) via official OpenAPI."""
+    offset = 0
+    for _ in range(_MAX_DIR_SCAN_PAGES):
+        raw_list = init.openapi_115.get_file_list({
+            "cid": target_cid,
+            "limit": _DIR_SCAN_PAGE_LIMIT,
+            "offset": offset,
+            "show_dir": 1,
+        })
+        if raw_list is None:
+            raise RuntimeError(f"无法读取目标目录（cid={target_cid}）文件列表，请检查 115 授权状态")
+        if isinstance(raw_list, dict):
+            entries = raw_list.get("data") or raw_list.get("list") or []
+        elif isinstance(raw_list, list):
+            entries = raw_list
+        else:
+            entries = []
+
+        valid_entries = [x for x in entries if isinstance(x, dict)]
+        for entry in valid_entries:
+            entry_name = str(entry.get("fn") or entry.get("file_name") or entry.get("n") or "").strip()
+            if entry_name == file_name:
+                raw_fc = entry.get("fc")
+                if raw_fc is None:
+                    raw_fc = entry.get("file_category")
+                if raw_fc is not None:
+                    is_dir = str(raw_fc) == "0"
+                else:
+                    is_dir = bool(entry.get("is_dir"))
+                try:
+                    size = int(entry.get("fs") or entry.get("file_size") or entry.get("size") or 0)
+                except (TypeError, ValueError):
+                    size = 0
+                return {
+                    "file_id": str(entry.get("fid") or entry.get("file_id") or entry.get("cid") or "").strip(),
+                    "parent_id": str(entry.get("pid") or entry.get("parent_id") or target_cid).strip(),
+                    "name": entry_name,
+                    "is_dir": is_dir,
+                    "size": 0 if is_dir else max(0, size),
+                    "pick_code": str(entry.get("pc") or entry.get("pick_code") or "").strip(),
+                }
+
+        if len(valid_entries) < _DIR_SCAN_PAGE_LIMIT:
+            break
+        offset += _DIR_SCAN_PAGE_LIMIT
+    return None
+
+
+def mv_cloud_files_payload(
+    *,
+    file_ids: Optional[List[str]] = None,
+    source_paths: Optional[List[str]] = None,
+    to_cid: str = "",
+    to_path: str = "",
+    new_name: str = "",
+    create_dir: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Move and/or rename 115 cloud files/directories with strict protected-dir guard & serialization."""
+    if init.openapi_115 is None:
+        raise RuntimeError("115 客户端尚未初始化，请先在首页完成 115 扫码授权")
+
+    cid_str = str(to_cid or "").strip()
+    path_str = str(to_path or "").strip()
+    has_target = bool(cid_str or path_str)
+
+    clean_new_name = ""
+    if new_name is not None and new_name != "":
+        clean_new_name = _validate_cloud_item_name(new_name, field_name="new_name")
+
+    if not has_target and not clean_new_name:
+        raise ValueError("至少需要提供目标目录（to_cid / to_path）或新名称（new_name）之一")
+
+    items = _resolve_source_cloud_items(
+        file_ids=file_ids,
+        source_paths=source_paths,
+        paths_field_name="source_paths",
+    )
+
+    if len(items) > 1 and clean_new_name:
+        raise ValueError("批量移动（超过 1 项）时禁止传入 new_name，以免发生同名冲突")
+
+    target_cid = ""
+    target_path = ""
+    will_create_dir = False
+    dir_created = False
+
+    if has_target:
+        target_info = _resolve_target_dir_cid(
+            to_cid=cid_str,
+            to_path=path_str,
+            create_dir=bool(create_dir),
+            dry_run=bool(dry_run),
+        )
+        target_cid = target_info["target_cid"]
+        target_path = target_info["target_path"]
+        will_create_dir = bool(target_info["will_create_dir"])
+        dir_created = bool(target_info["dir_created"])
+
+        # Prevent moving a directory into itself or its own descendant
+        for it in items:
+            if not it["is_dir"]:
+                continue
+            if target_cid and it["file_id"] == target_cid:
+                raise ValueError(f"不能将目录「{it['name']}」移动到其自身目录中")
+            if it["path"] and target_path:
+                prefix = it["path"].rstrip("/") + "/"
+                if target_path == it["path"] or target_path.startswith(prefix):
+                    raise ValueError(f"不能将目录「{it['path']}」移动到其自身或子目录「{target_path}」中")
+
+    if has_target and clean_new_name:
+        action = "move_and_rename"
+    elif has_target:
+        action = "move"
+    else:
+        action = "rename"
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "executed": False,
+            "action": action,
+            "count": len(items),
+            "items": items,
+            "target_cid": target_cid,
+            "target_path": target_path,
+            "new_name": clean_new_name,
+            "will_create_dir": will_create_dir,
+            "dir_created": False,
+            "moved": False,
+            "renamed": False,
+            "partial": False,
+        }
+
+    # Case 1: Rename only
+    if action == "rename":
+        ren_ok, ren_err = init.openapi_115.rename_file_by_id_with_detail(items[0]["file_id"], clean_new_name)
+        return {
+            "ok": bool(ren_ok),
+            "dry_run": False,
+            "executed": True,
+            "action": "rename",
+            "count": 1,
+            "items": items,
+            "target_cid": items[0]["parent_id"],
+            "target_path": "",
+            "new_name": clean_new_name,
+            "will_create_dir": False,
+            "dir_created": False,
+            "moved": False,
+            "renamed": bool(ren_ok),
+            "partial": False,
+            "error": "" if ren_ok else (ren_err or "重命名失败"),
+        }
+
+    # Case 2: Move only
+    if action == "move":
+        with _cloud_file_ops_lock:
+            mv_ok, mv_err = init.openapi_115.move_files_by_ids([it["file_id"] for it in items], target_cid)
+        return {
+            "ok": bool(mv_ok),
+            "dry_run": False,
+            "executed": True,
+            "action": "move",
+            "count": len(items),
+            "items": items,
+            "target_cid": target_cid,
+            "target_path": target_path,
+            "new_name": "",
+            "will_create_dir": False,
+            "dir_created": dir_created,
+            "moved": bool(mv_ok),
+            "renamed": False,
+            "partial": False,
+            "error": "" if mv_ok else (mv_err or "移动失败"),
+        }
+
+    # Case 3: Move + Rename (guaranteed single item)
+    with _cloud_file_ops_lock:
+        mv_ok, mv_err = init.openapi_115.move_files_by_ids([items[0]["file_id"]], target_cid)
+    if not mv_ok:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "executed": True,
+            "action": "move_and_rename",
+            "count": 1,
+            "items": items,
+            "target_cid": target_cid,
+            "target_path": target_path,
+            "new_name": clean_new_name,
+            "will_create_dir": False,
+            "dir_created": dir_created,
+            "moved": False,
+            "renamed": False,
+            "partial": False,
+            "error": f"移动失败（未执行重命名）：{mv_err or '未知错误'}",
+        }
+
+    ren_ok, ren_err = init.openapi_115.rename_file_by_id_with_detail(items[0]["file_id"], clean_new_name)
+    if not ren_ok:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "executed": True,
+            "action": "move_and_rename",
+            "count": 1,
+            "items": items,
+            "target_cid": target_cid,
+            "target_path": target_path,
+            "new_name": clean_new_name,
+            "will_create_dir": False,
+            "dir_created": dir_created,
+            "moved": True,
+            "renamed": False,
+            "partial": True,
+            "error": f"文件已移动到目标目录，但重命名失败：{ren_err or '未知错误'}",
+        }
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "executed": True,
+        "action": "move_and_rename",
+        "count": 1,
+        "items": items,
+        "target_cid": target_cid,
+        "target_path": target_path,
+        "new_name": clean_new_name,
+        "will_create_dir": False,
+        "dir_created": dir_created,
+        "moved": True,
+        "renamed": True,
+        "partial": False,
+        "error": "",
+    }
+
+
+def delete_cloud_files_payload(
+    *,
+    file_ids: Optional[List[str]] = None,
+    paths: Optional[List[str]] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Delete 1..50 cloud files/directories into 115 recycle bin with atomic protected-dir guard."""
+    if init.openapi_115 is None:
+        raise RuntimeError("115 客户端尚未初始化，请先在首页完成 115 扫码授权")
+
+    items = _resolve_source_cloud_items(
+        file_ids=file_ids,
+        source_paths=paths,
+        paths_field_name="paths",
+    )
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "deleted": False,
+            "destination": "115_recycle_bin",
+            "count": len(items),
+            "items": items,
+        }
+
+    with _cloud_file_ops_lock:
+        del_ok, del_err = init.openapi_115.delete_files_by_ids([it["file_id"] for it in items])
+
+    return {
+        "ok": bool(del_ok),
+        "dry_run": False,
+        "deleted": bool(del_ok),
+        "destination": "115_recycle_bin",
+        "count": len(items),
+        "items": items,
+        "error": "" if del_ok else (del_err or "删除失败"),
+    }
+
+
+def upload_cloud_file_payload(
+    *,
+    file_name: str,
+    content_bytes: bytes,
+    to_cid: str = "",
+    to_path: str = "",
+    create_dir: bool = False,
+    overwrite: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Upload a 1B..10MB file to 115 cloud via official OpenAPI (SHA1 instant upload + OSS direct upload).
+    When `overwrite=True` and an existing same-name file exists:
+      - Rejects overwriting a same-name folder;
+      - Never deletes before uploading: uploads under unique temp name -> deletes old file to recycle bin
+        under `_cloud_file_ops_lock` -> renames temp file to `file_name`.
+    """
+    if init.openapi_115 is None:
+        raise RuntimeError("115 客户端尚未初始化，请先在首页完成 115 扫码授权")
+
+    clean_name = _validate_cloud_item_name(file_name, field_name="file_name")
+    if content_bytes is None or not isinstance(content_bytes, (bytes, bytearray)):
+        raise ValueError("文件内容不能为空")
+    raw_data = bytes(content_bytes)
+    size_bytes = len(raw_data)
+    if size_bytes < 1:
+        raise ValueError("不支持上传 0 字节空文件，文件内容至少需要 1 字节")
+    if size_bytes > MAX_UPLOAD_FILE_BYTES:
+        raise ValueError("文件体积超过上限（最大 10MB）")
+
+    sha1_hex = hashlib.sha1(raw_data).hexdigest().upper()
+
+    cid_str = str(to_cid or "").strip()
+    path_str = str(to_path or "").strip()
+    if not cid_str and not path_str:
+        uid = get_effective_user_id()
+        default_path = (get_default_save_path(uid) or "").strip()
+        if not default_path:
+            raise ValueError("未指定目标目录（to_cid / to_path），且系统尚未配置默认保存目录")
+        path_str = default_path
+
+    target_info = _resolve_target_dir_cid(
+        to_cid=cid_str,
+        to_path=path_str,
+        create_dir=bool(create_dir),
+        dry_run=bool(dry_run),
+    )
+    target_cid = target_info["target_cid"]
+    target_path = target_info["target_path"]
+    will_create_dir = bool(target_info["will_create_dir"])
+    dir_created = bool(target_info["dir_created"])
+
+    existing_same_name: Optional[Dict[str, Any]] = None
+    if overwrite and target_cid and not dir_created:
+        existing_same_name = _find_same_name_in_dir(target_cid, clean_name)
+        if existing_same_name and existing_same_name.get("is_dir"):
+            raise ValueError(f"目标目录下已存在同名文件夹「{clean_name}」，严禁覆盖目录！")
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "uploaded": False,
+            "file_name": clean_name,
+            "size_bytes": size_bytes,
+            "sha1": sha1_hex,
+            "target_cid": target_cid,
+            "target_path": target_path,
+            "will_create_dir": will_create_dir,
+            "dir_created": False,
+            "overwrite": bool(overwrite),
+            "existing_same_name": existing_same_name,
+            "will_overwrite": bool(overwrite and existing_same_name is not None),
+            "instant_upload": False,
+            "file_id": "",
+        }
+
+    temp_root = getattr(init, "TEMP", None) or tempfile.gettempdir()
+    os.makedirs(temp_root, exist_ok=True)
+    tmp_dir_obj = tempfile.TemporaryDirectory(dir=temp_root, prefix="cloud_up_")
+    try:
+        local_safe = re.sub(r'[\\/:*?"<>|\r\n]+', "_", clean_name) or "upload.bin"
+        local_path = os.path.join(tmp_dir_obj.name, local_safe)
+        with open(local_path, "wb") as fh:
+            fh.write(raw_data)
+
+        # Standard upload (overwrite=False OR no existing same-name file)
+        if not overwrite or existing_same_name is None:
+            up_res = init.openapi_115.upload_file_to_cid(
+                file_path=local_path,
+                file_name=clean_name,
+                to_cid=target_cid,
+                file_size=size_bytes,
+                fileid=sha1_hex,
+            )
+            ok = bool(up_res.get("ok"))
+            return {
+                "ok": ok,
+                "dry_run": False,
+                "uploaded": ok,
+                "overwritten": False,
+                "partial": False,
+                "file_name": clean_name,
+                "size_bytes": size_bytes,
+                "sha1": sha1_hex,
+                "target_cid": target_cid,
+                "target_path": target_path,
+                "will_create_dir": False,
+                "dir_created": dir_created,
+                "overwrite": bool(overwrite),
+                "existing_same_name": existing_same_name,
+                "instant_upload": bool(up_res.get("instant_upload")),
+                "file_id": str(up_res.get("file_id") or ""),
+                "error": "" if ok else str(up_res.get("error") or "上传失败"),
+            }
+
+        # Zero-data-loss 3-step overwrite:
+        # 1) Upload new file under unique temp name -> 2) Delete old file under lock -> 3) Rename temp to file_name
+        old_fid = str(existing_same_name.get("file_id") or "").strip()
+        if not old_fid:
+            raise RuntimeError(f"无法获取目标同名旧文件「{clean_name}」的 file_id，已中止覆盖")
+
+        temp_prefix = f".__tg115_ow_{uuid.uuid4().hex[:8]}_"
+        max_base_len = max(1, 255 - len(temp_prefix))
+        temp_cloud_name = f"{temp_prefix}{clean_name[:max_base_len]}"
+
+        # Step 1: Upload under temp name
+        up_res = init.openapi_115.upload_file_to_cid(
+            file_path=local_path,
+            file_name=temp_cloud_name,
+            to_cid=target_cid,
+            file_size=size_bytes,
+            fileid=sha1_hex,
+        )
+        if not up_res.get("ok"):
+            return {
+                "ok": False,
+                "dry_run": False,
+                "uploaded": False,
+                "overwritten": False,
+                "partial": False,
+                "old_deleted": False,
+                "renamed": False,
+                "stage": "upload_temp",
+                "file_name": clean_name,
+                "temp_file_name": temp_cloud_name,
+                "old_file_id": old_fid,
+                "size_bytes": size_bytes,
+                "sha1": sha1_hex,
+                "target_cid": target_cid,
+                "target_path": target_path,
+                "dir_created": dir_created,
+                "overwrite": True,
+                "existing_same_name": existing_same_name,
+                "instant_upload": False,
+                "file_id": "",
+                "error": f"覆盖上传失败（原文件未受任何影响）：{up_res.get('error') or '未知错误'}",
+            }
+
+        new_fid = str(up_res.get("file_id") or "").strip()
+        if not new_fid:
+            located = _find_same_name_in_dir(target_cid, temp_cloud_name)
+            if located and located.get("file_id"):
+                new_fid = str(located["file_id"]).strip()
+
+        if not new_fid:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "uploaded": True,
+                "overwritten": False,
+                "partial": True,
+                "old_deleted": False,
+                "renamed": False,
+                "stage": "locate_temp",
+                "file_name": clean_name,
+                "temp_file_name": temp_cloud_name,
+                "old_file_id": old_fid,
+                "size_bytes": size_bytes,
+                "sha1": sha1_hex,
+                "target_cid": target_cid,
+                "target_path": target_path,
+                "dir_created": dir_created,
+                "overwrite": True,
+                "existing_same_name": existing_same_name,
+                "instant_upload": bool(up_res.get("instant_upload")),
+                "file_id": "",
+                "error": f"临时文件已上传但未能定位其 file_id，已中止删除旧文件以保护原数据（临时文件：{temp_cloud_name}）",
+            }
+
+        # Step 2: Delete old file into 115 recycle bin under global lock
+        with _cloud_file_ops_lock:
+            del_ok, del_err = init.openapi_115.delete_files_by_ids([old_fid])
+        if not del_ok:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "uploaded": True,
+                "overwritten": False,
+                "partial": True,
+                "old_deleted": False,
+                "renamed": False,
+                "stage": "delete_old",
+                "file_name": clean_name,
+                "temp_file_name": temp_cloud_name,
+                "old_file_id": old_fid,
+                "size_bytes": size_bytes,
+                "sha1": sha1_hex,
+                "target_cid": target_cid,
+                "target_path": target_path,
+                "dir_created": dir_created,
+                "overwrite": True,
+                "existing_same_name": existing_same_name,
+                "instant_upload": bool(up_res.get("instant_upload")),
+                "file_id": new_fid,
+                "error": f"新文件已安全上传为临时名「{temp_cloud_name}」，但删除旧文件失败（原文件完好）：{del_err or '未知错误'}",
+            }
+
+        # Step 3: Rename newly uploaded temp file to clean_name
+        ren_ok, ren_err = init.openapi_115.rename_file_by_id_with_detail(new_fid, clean_name)
+        if not ren_ok:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "uploaded": True,
+                "overwritten": False,
+                "partial": True,
+                "old_deleted": True,
+                "renamed": False,
+                "stage": "rename_temp",
+                "file_name": clean_name,
+                "temp_file_name": temp_cloud_name,
+                "old_file_id": old_fid,
+                "size_bytes": size_bytes,
+                "sha1": sha1_hex,
+                "target_cid": target_cid,
+                "target_path": target_path,
+                "dir_created": dir_created,
+                "overwrite": True,
+                "existing_same_name": existing_same_name,
+                "instant_upload": bool(up_res.get("instant_upload")),
+                "file_id": new_fid,
+                "error": f"旧文件已移入 115 回收站，新文件已上传为「{temp_cloud_name}」，但重命名为「{clean_name}」失败：{ren_err or '未知错误'}",
+            }
+
+        return {
+            "ok": True,
+            "dry_run": False,
+            "uploaded": True,
+            "overwritten": True,
+            "partial": False,
+            "old_deleted": True,
+            "renamed": True,
+            "file_name": clean_name,
+            "old_file_id": old_fid,
+            "size_bytes": size_bytes,
+            "sha1": sha1_hex,
+            "target_cid": target_cid,
+            "target_path": target_path,
+            "will_create_dir": False,
+            "dir_created": dir_created,
+            "overwrite": True,
+            "existing_same_name": existing_same_name,
+            "instant_upload": bool(up_res.get("instant_upload")),
+            "file_id": new_fid,
+            "error": "",
+        }
+    finally:
+        try:
+            tmp_dir_obj.cleanup()
+        except Exception:
+            pass

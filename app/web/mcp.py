@@ -10,7 +10,7 @@ Protocol compatibility:
   - `DELETE /mcp` & `OPTIONS /mcp` return `204 No Content`.
   - `GET/HEAD /mcp/icon.svg` serves a public 64x64 Glacier Cyan cloud-download SVG icon.
 - Auth uses independent `mcp.token` if set, otherwise falls back to `web.api_key` (constant-time comparison).
-- Supports `mcp.mode` (`read_only` -> 14 tools, `full` -> 22 tools), `mcp.allow_destructive`,
+- Supports `mcp.mode` (`read_only` -> 14 tools, `full` -> 25 tools), `mcp.allow_destructive`,
   and `mcp.mask_sensitive` (personal privacy redaction across all MCP tool outputs).
 """
 
@@ -49,7 +49,9 @@ from app.web.config import (
 from app.web.services import (
     MAX_UPLOAD_FILE_BYTES,
     VALID_FOLDER_STRATEGIES,
+    _validate_cloud_item_name,
     clear_cloud_tasks_payload,
+    delete_cloud_files_payload,
     delete_cloud_task_payload,
     delete_group_payload,
     get_active_cloud_extract_payload,
@@ -65,12 +67,14 @@ from app.web.services import (
     list_cloud_archive_entries_payload,
     list_cloud_files_payload,
     list_unified_tasks_payload,
+    mv_cloud_files_payload,
     parse_raw_text_payload,
     parse_uploaded_file_payload,
     push_cloud_extract_payload,
     retry_group_payload,
     start_cloud_extract_payload,
     submit_download_payload,
+    upload_cloud_file_payload,
 )
 from app.web.themes import (
     ThemeNotFoundError,
@@ -234,7 +238,12 @@ class McpToolError(Exception):
         self.message = message
 
 
-# ── Tool Registry (14 Read-Only + 8 Read-Write = 22 Core Tools) ──────────────
+# ── Tool Registry (14 Read-Only + 11 Read-Write = 25 Core Tools) ─────────────
+
+_UPLOAD_OVERWRITE_DANGER_WARNING = (
+    "⚠️ 危险操作：overwrite=true 会在新文件上传后删除目标目录下原有同名文件（移入 115 回收站）并替换，"
+    "除非明确知晓后果且确实必要，否则严禁启用；启用该参数需在设置页开启 mcp.allow_destructive。"
+)
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     # ── Read-Only Tools (14) ──
@@ -532,7 +541,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
-    # ── Read-Write Tools (8, visible & callable only in `full` mode) ──
+    # ── Read-Write Tools (11, visible & callable only in `full` mode) ──
     {
         "name": "tg115_submit_download",
         "title": "提交 115 离线下载任务",
@@ -709,6 +718,142 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "tg115_mv_cloud_file",
+        "title": "移动或重命名 115 网盘文件/目录",
+        "description": (
+            "通过官方 OpenAPI（无需 Cookie）移动或重命名 115 网盘文件/目录（单次 1-50 项）。"
+            "支持单独移动、原地改名、单条移动并改名（move → rename，部分失败如实回传）；"
+            "硬拦截根目录 0 / '/'、任意一级顶层目录以及已配置的分类/默认下载目录及其祖先目录。"
+            "支持 create_dir=true 自动递归创建不存在的目标路径，以及 dry_run=true 零副作用预检。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "待移动/重命名的网盘 file_id 列表（与 source_paths 二选一或合并去重，最多 50 项）",
+                },
+                "source_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "待移动/重命名的网盘绝对路径列表（如 /媒体库/临时/demo.mkv，最多 50 项）",
+                },
+                "to_cid": {
+                    "type": "string",
+                    "default": "",
+                    "description": "目标目录 file_id（与 to_path 二选一）",
+                },
+                "to_path": {
+                    "type": "string",
+                    "default": "",
+                    "description": "目标目录绝对路径（与 to_cid 二选一；不存在时默认报错，create_dir=true 可递归创建）",
+                },
+                "new_name": {
+                    "type": "string",
+                    "default": "",
+                    "description": "新文件名/目录名（仅单条操作允许传入，禁止含 '/'、'\\'、'..' 或控制字符）",
+                },
+                "create_dir": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "目标 to_path 不存在时是否自动递归创建目录（默认 false）",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "为 true 时仅校验目标与保护目录规则并返回执行计划，不动网盘、不建目录、不写审计",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_delete_cloud_files",
+        "title": "删除 115 网盘文件或目录至回收站",
+        "description": (
+            "通过官方 OpenAPI（无需 Cookie）删除 1-50 个 115 网盘文件或目录至 115 回收站。"
+            "正式删除（dry_run=false）强制要求在设置页显式开启 mcp.allow_destructive=true；"
+            "硬拦截根目录 0 / '/'、任意一级顶层目录及配置中的分类/默认下载目录及其祖先目录（整批原子前置拒绝）。"
+            "支持 dry_run=true 零副作用预演目标清单。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "待删除的网盘 file_id 列表（与 paths 二选一或合并去重，最多 50 项）",
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "待删除的网盘绝对路径列表（最多 50 项）",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "为 true 时仅反查校验目标清单与保护目录规则，不执行删除",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_upload_cloud_file",
+        "title": "上传中小文件至 115 网盘",
+        "description": (
+            "通过官方 OpenAPI（无需 Cookie，自动优先 SHA1 秒传，未命中时经阿里云 OSS 直传）上传 1B-10MB 文件到 115 网盘。"
+            "内容通过 content_text（UTF-8）或 content_base64（标准 Base64）严格二选一传入，严禁传入服务端本地路径；"
+            "目标目录省略时自动回退系统默认保存目录。默认 overwrite=false（由 115 自动追加序号防覆盖）。"
+            f"{_UPLOAD_OVERWRITE_DANGER_WARNING}"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "required": ["file_name"],
+            "properties": {
+                "file_name": {
+                    "type": "string",
+                    "description": "上传到网盘的目标文件名（禁止含 '/'、'\\'、'..' 或控制字符）",
+                },
+                "content_text": {
+                    "type": "string",
+                    "description": "UTF-8 文本文件内容（1B-10MB，与 content_base64 严格二选一）",
+                },
+                "content_base64": {
+                    "type": "string",
+                    "description": "标准 Base64 编码的二进制文件内容（解码后 1B-10MB，与 content_text 严格二选一）",
+                },
+                "to_cid": {
+                    "type": "string",
+                    "default": "",
+                    "description": "目标目录 file_id（与 to_path 二选一；均省略时回退系统默认保存目录）",
+                },
+                "to_path": {
+                    "type": "string",
+                    "default": "",
+                    "description": "目标目录绝对路径（与 to_cid 二选一；不存在时默认报错，create_dir=true 可递归创建）",
+                },
+                "create_dir": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "目标 to_path 不存在时是否自动递归创建目录（默认 false）",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": _UPLOAD_OVERWRITE_DANGER_WARNING,
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "为 true 时仅计算 SHA1、体积并检查目标目录与同名冲突，不上传、不建目录、不写审计",
+                },
+            },
+        },
+    },
 ]
 
 _MCP_TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in MCP_TOOLS}
@@ -728,6 +873,7 @@ _SECRET_KEYS_PATTERN = (
     r"bot_token|access_token|refresh_token|api_key|web_api_key|x-api-key|"
     r"archive_password|password_hash|password|passwd|pwd|rpc_secret|session_secret|"
     r"tg_api_hash|mcp_token|token|code_verifier|tg115_session|"
+    r"access_key_id|access_key_secret|security_token|accesskeyid|accesskeysecret|securitytoken|"
     r"115_cookie|raw_cookie|cookie_str|cookies|cookie|seid|kid|secret"
 )
 _P115_COOKIE_UID_RE = re.compile(
@@ -1044,6 +1190,44 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
                 if item.get("error"):
                     item["error"] = redact_log_privacy(str(item["error"]))
 
+    elif tool_name == "tg115_mv_cloud_file":
+        masked["target_path"] = _mask_path(masked.get("target_path"))
+        masked["new_name"] = _mask_non_empty(masked.get("new_name"), "[MASKED_FILE]")
+        if masked.get("error"):
+            masked["error"] = redact_log_privacy(str(masked["error"]))
+        for item in masked.get("items") or []:
+            if isinstance(item, dict):
+                item["name"] = _mask_non_empty(item.get("name"), "[MASKED_FILE]")
+                item["path"] = _mask_path(item.get("path"))
+                item["pick_code"] = _mask_non_empty(item.get("pick_code"), "[MASKED_PC]")
+
+    elif tool_name == "tg115_delete_cloud_files":
+        if masked.get("error"):
+            masked["error"] = redact_log_privacy(str(masked["error"]))
+        if masked.get("warning"):
+            masked["warning"] = redact_log_privacy(str(masked["warning"]))
+        for item in masked.get("items") or []:
+            if isinstance(item, dict):
+                item["name"] = _mask_non_empty(item.get("name"), "[MASKED_FILE]")
+                item["path"] = _mask_path(item.get("path"))
+                item["pick_code"] = _mask_non_empty(item.get("pick_code"), "[MASKED_PC]")
+
+    elif tool_name == "tg115_upload_cloud_file":
+        masked["file_name"] = _mask_non_empty(masked.get("file_name"), "[MASKED_FILE]")
+        if "temp_file_name" in masked:
+            masked["temp_file_name"] = _mask_non_empty(masked.get("temp_file_name"), "[MASKED_FILE]")
+        masked["target_path"] = _mask_path(masked.get("target_path"))
+        if masked.get("error"):
+            masked["error"] = redact_log_privacy(str(masked["error"]))
+        if masked.get("warning"):
+            masked["warning"] = redact_log_privacy(str(masked["warning"]))
+        existing = masked.get("existing_same_name")
+        if isinstance(existing, dict):
+            existing["name"] = _mask_non_empty(existing.get("name"), "[MASKED_FILE]")
+            if "path" in existing:
+                existing["path"] = _mask_path(existing.get("path"))
+            existing["pick_code"] = _mask_non_empty(existing.get("pick_code"), "[MASKED_PC]")
+
     return masked
 
 
@@ -1258,6 +1442,114 @@ def _decode_mcp_uploaded_file_args(args: Dict[str, Any]) -> Tuple[str, bytes, st
         archive_password or "",
         (save_path or "").strip(),
         strategy_clean,
+    )
+
+
+def _validate_optional_id_list(args: Dict[str, Any], key: str) -> Optional[List[str]]:
+    val = args.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, list):
+        raise McpToolError("invalid_params", f"参数 {key} 必须为字符串数组")
+    out: List[str] = []
+    for item in val:
+        if isinstance(item, bool) or not isinstance(item, (str, int)):
+            raise McpToolError("invalid_params", f"参数 {key} 的元素必须为非空字符串")
+        out.append(str(item))
+    return out
+
+
+def _validate_optional_path_list(args: Dict[str, Any], key: str) -> Optional[List[str]]:
+    val = args.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise McpToolError("invalid_params", f"参数 {key} 必须为字符串数组")
+    return list(val)
+
+
+def _decode_mcp_cloud_upload_args(args: Dict[str, Any]) -> Tuple[str, bytes, str, str, bool, bool, bool]:
+    """
+    Validate & decode arguments for `tg115_upload_cloud_file`.
+    Enforces anti-LFI checks, strict filename safety (no '/', '\\', '..', control chars),
+    strict `content_text` XOR `content_base64`, and 1B..10MB size limit.
+    """
+    for bad_key in _FORBIDDEN_LOCAL_PATH_ARGS:
+        if bad_key in args and args.get(bad_key) not in (None, ""):
+            raise McpToolError(
+                "forbidden_path_arg",
+                "安全限制：不允许传入服务端本地文件路径参数，请通过 content_text 或 content_base64 传入文件内容",
+            )
+
+    raw_file_name = args.get("file_name")
+    try:
+        safe_file_name = _validate_cloud_item_name(raw_file_name, field_name="file_name")
+    except ValueError as e:
+        raise McpToolError("invalid_params", str(e))
+
+    content_text = args.get("content_text")
+    content_base64 = args.get("content_base64")
+    if content_text is not None and not isinstance(content_text, str):
+        raise McpToolError("invalid_params", "参数 content_text 必须为字符串")
+    if content_base64 is not None and not isinstance(content_base64, str):
+        raise McpToolError("invalid_params", "参数 content_base64 必须为字符串")
+
+    has_text_arg = content_text is not None
+    has_b64_arg = content_base64 is not None
+    if has_text_arg and has_b64_arg and (content_text != "" and content_base64.strip() != ""):
+        raise McpToolError("invalid_params", "参数 content_text 与 content_base64 必须二选一，不可同时传入")
+    if not has_text_arg and not has_b64_arg:
+        raise McpToolError("invalid_params", "必须传入 content_text 或 content_base64 之一（1B–10MB）")
+
+    if has_text_arg and (not has_b64_arg or content_base64.strip() == ""):
+        assert isinstance(content_text, str)
+        raw_bytes = content_text.encode("utf-8")
+        if len(raw_bytes) < 1:
+            raise McpToolError("empty_file", "不支持上传 0 字节空文件，文件内容至少需要 1 字节")
+        if len(raw_bytes) > MAX_MCP_FILE_BYTES:
+            raise McpToolError("file_too_large", "文件内容体积超过 10MB 上限")
+    else:
+        assert isinstance(content_base64, str)
+        compact = re.sub(r"\s+", "", content_base64)
+        if not compact:
+            raise McpToolError("empty_file", "不支持上传 0 字节空文件，content_base64 不能为空")
+        max_b64_chars = ((MAX_MCP_FILE_BYTES + 2) // 3) * 4 + 16
+        if len(compact) > max_b64_chars:
+            raise McpToolError("file_too_large", "文件内容体积超过 10MB 上限")
+        try:
+            raw_bytes = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError):
+            raise McpToolError("invalid_base64", "参数 content_base64 不是合法的标准 Base64 编码")
+        if len(raw_bytes) < 1:
+            raise McpToolError("empty_file", "不支持上传 0 字节空文件，解码后的文件内容不能为空")
+        if len(raw_bytes) > MAX_MCP_FILE_BYTES:
+            raise McpToolError("file_too_large", "文件解码后体积超过 10MB 上限")
+
+    raw_to_cid = args.get("to_cid", "")
+    if raw_to_cid is not None and (isinstance(raw_to_cid, bool) or not isinstance(raw_to_cid, (str, int))):
+        raise McpToolError("invalid_params", "参数 to_cid 必须为字符串或整数")
+    raw_to_path = args.get("to_path", "")
+    if raw_to_path is not None and not isinstance(raw_to_path, str):
+        raise McpToolError("invalid_params", "参数 to_path 必须为字符串")
+
+    raw_create_dir = args.get("create_dir", False)
+    if not isinstance(raw_create_dir, bool):
+        raise McpToolError("invalid_params", "参数 create_dir 必须为布尔值")
+    raw_overwrite = args.get("overwrite", False)
+    if not isinstance(raw_overwrite, bool):
+        raise McpToolError("invalid_params", "参数 overwrite 必须为布尔值")
+    raw_dry_run = args.get("dry_run", False)
+    if not isinstance(raw_dry_run, bool):
+        raise McpToolError("invalid_params", "参数 dry_run 必须为布尔值")
+
+    return (
+        safe_file_name,
+        raw_bytes,
+        str(raw_to_cid if raw_to_cid is not None else "").strip(),
+        (raw_to_path or "").strip(),
+        raw_create_dir,
+        raw_overwrite,
+        raw_dry_run,
     )
 
 
@@ -1794,6 +2086,146 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
             source="MCP",
         )
 
+    elif tool_name == "tg115_mv_cloud_file":
+        file_ids_arg = _validate_optional_id_list(args, "file_ids")
+        source_paths_arg = _validate_optional_path_list(args, "source_paths")
+        raw_to_cid = args.get("to_cid", "")
+        if raw_to_cid is not None and (isinstance(raw_to_cid, bool) or not isinstance(raw_to_cid, (str, int))):
+            raise McpToolError("invalid_params", "参数 to_cid 必须为字符串或整数")
+        raw_to_path = args.get("to_path", "")
+        if raw_to_path is not None and not isinstance(raw_to_path, str):
+            raise McpToolError("invalid_params", "参数 to_path 必须为字符串")
+        raw_new_name = args.get("new_name", "")
+        if raw_new_name is not None and not isinstance(raw_new_name, str):
+            raise McpToolError("invalid_params", "参数 new_name 必须为字符串")
+        raw_create_dir = args.get("create_dir", False)
+        if not isinstance(raw_create_dir, bool):
+            raise McpToolError("invalid_params", "参数 create_dir 必须为布尔值")
+        raw_dry_run = args.get("dry_run", False)
+        if not isinstance(raw_dry_run, bool):
+            raise McpToolError("invalid_params", "参数 dry_run 必须为布尔值")
+
+        res = mv_cloud_files_payload(
+            file_ids=file_ids_arg,
+            source_paths=source_paths_arg,
+            to_cid=str(raw_to_cid if raw_to_cid is not None else "").strip(),
+            to_path=raw_to_path or "",
+            new_name=raw_new_name if raw_new_name is not None else "",
+            create_dir=raw_create_dir,
+            dry_run=raw_dry_run,
+        )
+        if not raw_dry_run:
+            action_label = {
+                "move": "移动网盘文件",
+                "rename": "重命名网盘文件",
+                "move_and_rename": "移动并重命名网盘文件",
+            }.get(res.get("action", ""), "移动/重命名网盘文件")
+            target_desc = res.get("target_path") or (f"cid={res.get('target_cid')}" if res.get("target_cid") else "")
+            if res.get("new_name"):
+                target_desc = f"{target_desc} -> {res['new_name']}" if target_desc else res["new_name"]
+            summary = f"{res.get('count', 0)} 项 → {target_desc}" if target_desc else f"{res.get('count', 0)} 项"
+            if res.get("partial"):
+                op_status = "warn"
+            elif res.get("ok"):
+                op_status = "ok"
+            else:
+                op_status = "error"
+            record_operation("MCP", action_label, summary, detail=res.get("error") or "", status=op_status)
+        payload = res
+
+    elif tool_name == "tg115_delete_cloud_files":
+        file_ids_arg = _validate_optional_id_list(args, "file_ids")
+        paths_arg = _validate_optional_path_list(args, "paths")
+        raw_dry_run = args.get("dry_run", False)
+        if not isinstance(raw_dry_run, bool):
+            raise McpToolError("invalid_params", "参数 dry_run 必须为布尔值")
+
+        allow_destructive = bool(mcp_cfg.get("allow_destructive", False))
+        if not raw_dry_run and not allow_destructive:
+            record_operation(
+                "MCP",
+                "拒绝删除网盘文件",
+                "请求删除 115 网盘文件，但 mcp.allow_destructive 未开启",
+                status="warn",
+            )
+            raise McpToolError(
+                "destructive_disabled",
+                "当前未开启破坏性操作权限（mcp.allow_destructive=false），已拒绝删除 115 网盘文件；"
+                "如需放行请在 Web 设置页显式开启 allow_destructive（也可先传 dry_run=true 预演目标清单）",
+            )
+
+        res = delete_cloud_files_payload(
+            file_ids=file_ids_arg,
+            paths=paths_arg,
+            dry_run=raw_dry_run,
+        )
+        if raw_dry_run:
+            res["allowed_to_execute"] = allow_destructive
+            res["allow_destructive_required"] = True
+            if not allow_destructive:
+                res["warning"] = (
+                    "⚠️ 当前未开启 mcp.allow_destructive，正式删除（dry_run=false）将被拦截；"
+                    "如需执行请在 Web 设置页显式开启 allow_destructive"
+                )
+        else:
+            record_operation(
+                "MCP",
+                "删除网盘文件",
+                f"移入 115 回收站共 {res.get('count', 0)} 项",
+                detail=res.get("error") or "",
+                status="ok" if res.get("ok") else "error",
+            )
+        payload = res
+
+    elif tool_name == "tg115_upload_cloud_file":
+        safe_file_name, raw_bytes, to_cid_arg, to_path_arg, create_dir_arg, overwrite_arg, dry_run_arg = (
+            _decode_mcp_cloud_upload_args(args)
+        )
+        allow_destructive = bool(mcp_cfg.get("allow_destructive", False))
+        if overwrite_arg and not dry_run_arg and not allow_destructive:
+            record_operation(
+                "MCP",
+                "拒绝强制覆盖上传",
+                f"文件 {safe_file_name} 请求 overwrite=true，但 mcp.allow_destructive 未开启",
+                status="warn",
+            )
+            raise McpToolError(
+                "destructive_disabled",
+                "当前未开启破坏性操作权限（mcp.allow_destructive=false），已拒绝 overwrite=true 强制覆盖上传；"
+                "如需放行请在 Web 设置页显式开启 allow_destructive（默认 overwrite=false 无需此权限）",
+            )
+
+        res = upload_cloud_file_payload(
+            file_name=safe_file_name,
+            content_bytes=raw_bytes,
+            to_cid=to_cid_arg,
+            to_path=to_path_arg,
+            create_dir=create_dir_arg,
+            overwrite=overwrite_arg,
+            dry_run=dry_run_arg,
+        )
+        if dry_run_arg and overwrite_arg:
+            res["allowed_to_execute"] = allow_destructive
+            res["allow_destructive_required"] = True
+            if not allow_destructive:
+                res["warning"] = (
+                    "⚠️ 危险操作：当前未开启 mcp.allow_destructive，正式覆盖上传（overwrite=true, dry_run=false）将被拦截；"
+                    "请在确认后果后于 Web 设置页开启 allow_destructive"
+                )
+        if not dry_run_arg:
+            action_label = "强制覆盖上传网盘文件" if overwrite_arg else "上传网盘文件"
+            dst_desc = res.get("target_path") or (f"cid={res.get('target_cid')}" if res.get("target_cid") else "")
+            mode_note = "秒传" if res.get("instant_upload") else "直传"
+            summary = f"{safe_file_name}（{res.get('size_bytes', 0)}B，{mode_note}）→ {dst_desc}"
+            if res.get("partial"):
+                op_status = "warn"
+            elif res.get("ok"):
+                op_status = "ok"
+            else:
+                op_status = "error"
+            record_operation("MCP", action_label, summary, detail=res.get("error") or "", status=op_status)
+        payload = res
+
     else:
         raise McpToolError("unknown_tool", f"未知 MCP 工具: {tool_name}")
 
@@ -1928,8 +2360,9 @@ async def _handle_single_rpc_message(
                 "Use tg115_parse_links / tg115_parse_file to dry-run links or uploaded files/archives "
                 "before calling tg115_submit_download / tg115_submit_file_download. "
                 "Use tg115_get_live_task and tg115_get_cloud_extract_progress to track live download and cloud extract progress. "
+                "Use tg115_mv_cloud_file, tg115_delete_cloud_files, and tg115_upload_cloud_file for official OpenAPI cloud file management (dry_run supported). "
                 "Cloud task clearing only permits safe record-only flags (0/1/2); "
-                "deleting cloud source files requires mcp.allow_destructive=true."
+                "deleting cloud source files, deleting cloud files, or uploading with overwrite=true requires mcp.allow_destructive=true."
             ),
         }
         return _jsonrpc_success(msg_id, result), negotiated
