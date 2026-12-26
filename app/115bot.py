@@ -12,7 +12,7 @@ import init
 from telegram.helpers import escape_markdown
 from app.handlers.menu_handler import build_help_text
 from app.core.config_store import has_valid_tg_config
-from app.core.scheduler import start_scheduler_in_thread
+from app.core.scheduler import shutdown_scheduler, start_scheduler
 from app.core.tg_bot_manager import (
     build_bot_request,
     get_bot_menu,
@@ -57,9 +57,9 @@ def main():
     if not is_115_ready:
         init.logger.warn("115 尚未授权或 Token 已失效，程序将继续启动以便通过 Web 控制台或 /auth 扫码授权。")
 
-    # 启动后台定时任务调度器
-    start_scheduler_in_thread()
-    init.logger.info("定时任务线程启动成功！")
+    # 启动后台定时任务调度器（BackgroundScheduler 幂等防重入）
+    start_scheduler()
+    init.logger.info("定时任务调度器启动成功！")
 
     # 若已配置有效的 Telegram bot_token，热启动 Telegram Bot 线程；否则纯 Web 模式待命
     if has_valid_tg_config():
@@ -102,7 +102,19 @@ def main():
         init.logger.info("程序已被用户终止（Ctrl+C）。")
     finally:
         tg_bot_manager.stop()
-        init.logger.info("程序已停止运行。")
+        try:
+            shutdown_scheduler(wait=True)
+        except Exception as sched_err:
+            if init.logger:
+                init.logger.warn(f"关闭定时任务调度器异常: {sched_err}")
+        try:
+            from app.handlers.download_handler import shutdown_download_executor
+            shutdown_download_executor()
+        except Exception as dl_err:
+            if init.logger:
+                init.logger.warn(f"关闭下载线程池异常: {dl_err}")
+        if init.logger:
+            init.logger.info("程序已停止运行。")
 
 
 if __name__ == '__main__':

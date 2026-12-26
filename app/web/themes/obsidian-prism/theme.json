@@ -1,0 +1,18 @@
+{
+  "id": "obsidian-prism",
+  "name": "Obsidian Prism",
+  "title": "Obsidian Prism · 暗曜棱镜",
+  "version": "1.0.0",
+  "author": "Telegram-115Bot Official",
+  "description": "暗曜棱镜指挥舱主题：极简暗曜灰阶、冰川青 1px 棱镜高光、三级指挥侧栏、全路径面包屑与原生 ⌘K 全局命令面板。",
+  "tags": ["official", "dark-first", "cockpit", "glacier-cyan", "cmd-k"],
+  "api_version": 1,
+  "modes": ["dark", "light", "system"],
+  "default_mode": "dark",
+  "preview": "preview.svg",
+  "default_options": {
+    "density": "comfortable",
+    "reduce_motion": false,
+    "sidebar_collapsed": false
+  }
+}

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="darkreader-lock" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ECF2EE" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="115Bot" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials" />
+    <title>Telegram-115Bot · Emerald Command</title>
+    <script>
+      (function () {
+        var key = 'app_theme_mode';
+        var stored = null;
+        try {
+          stored = localStorage.getItem(key);
+        } catch (e) {}
+
+        var mode = (stored === 'light' || stored === 'dark' || stored === 'system') ? stored : 'light';
+        var prefersDark = false;
+        try {
+          prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        } catch (e) {}
+        var isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+        var resolved = isDark ? 'dark' : 'light';
+
+        var root = document.documentElement;
+        root.dataset.theme = resolved;
+        root.classList.toggle('dark', isDark);
+        root.style.colorScheme = resolved;
+
+        var head = document.head;
+        if (!head) return;
+
+        var cs = head.querySelector('meta[name="color-scheme"]');
+        if (!cs) {
+          cs = document.createElement('meta');
+          cs.name = 'color-scheme';
+          head.appendChild(cs);
+        }
+        cs.content = resolved;
+
+        var tc = head.querySelector('meta[name="theme-color"]');
+        if (!tc) {
+          tc = document.createElement('meta');
+          tc.name = 'theme-color';
+          head.appendChild(tc);
+        }
+        tc.content = isDark ? '#0A100E' : '#ECF2EE';
+
+        var locks = head.querySelectorAll('meta[name="darkreader-lock"]');
+        if (locks.length === 0) {
+          var lock = document.createElement('meta');
+          lock.name = 'darkreader-lock';
+          head.appendChild(lock);
+        } else if (locks.length > 1) {
+          for (var i = 1; i < locks.length; i++) {
+            locks[i].remove();
+          }
+        }
+      })();
+    </script>
+    <style>
+      @keyframes em-spin {
+        to { transform: rotate(360deg); }
+      }
+      body {
+        margin: 0;
+      }
+      html[data-theme="light"] body {
+        background-color: #ECF2EE;
+        color: #0F172A;
+      }
+      html[data-theme="dark"] body {
+        background-color: #0A100E;
+        color: #ECFDF5;
+      }
+      .em-boot {
+        min-height: 100vh;
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        box-sizing: border-box;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      .em-boot-card {
+        border-radius: 16px;
+        padding: 28px 32px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        max-width: 340px;
+        width: 100%;
+        text-align: center;
+        box-sizing: border-box;
+      }
+      html[data-theme="light"] .em-boot-card {
+        background: #FFFFFF;
+        border: 1px solid #AFC5B8;
+        box-shadow: 0 4px 16px -6px rgba(15, 23, 42, 0.10);
+      }
+      html[data-theme="dark"] .em-boot-card {
+        background: #111B18;
+        border: 1px solid rgba(209, 250, 229, 0.16);
+      }
+      .em-boot-spinner {
+        width: 34px;
+        height: 34px;
+        border-radius: 9999px;
+        border: 3px solid rgba(5, 150, 105, 0.22);
+        border-top-color: #047857;
+        animation: em-spin 0.72s linear infinite;
+      }
+      html[data-theme="dark"] .em-boot-spinner {
+        border-color: rgba(16, 185, 129, 0.24);
+        border-top-color: #10B981;
+      }
+      .em-boot-title {
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .em-boot-sub {
+        font-size: 12px;
+        opacity: 0.78;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .em-boot-spinner {
+          animation-duration: 1.4s;
+        }
+      }
+    </style>
+  </head>
+  <body class="antialiased">
+    <div id="root">
+      <div class="em-boot">
+        <div class="em-boot-card">
+          <div class="em-boot-spinner" data-loading-spinner="true"></div>
+          <div class="em-boot-title">Emerald Command 翡翠工作台</div>
+          <div class="em-boot-sub">正在连接 Telegram-115Bot 控制台…</div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

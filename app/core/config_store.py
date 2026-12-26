@@ -9,6 +9,7 @@ Design goals:
   exporting/importing `config.yaml` or backing up `config/` externally always restores cleanly.
 """
 
+from contextlib import contextmanager
 import copy
 import os
 import secrets
@@ -16,14 +17,93 @@ import shutil
 import threading
 from typing import Dict, Optional, Tuple
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
 import yaml
 
 import init
 
 CONFIG_VERSION = 2
 DB_SCHEMA_VERSION = 2
+LEGACY_DB_SYNC_DONE_KEY = "legacy_db_settings_migrated_v2"
 
 _config_lock = threading.RLock()
+_thread_flock_state = threading.local()
+_last_loaded_config_version: int = 0
+
+
+@contextmanager
+def config_file_lock(config_file: Optional[str] = None):
+    """
+    进程内可重入 RLock + 跨进程 fcntl.flock 文件锁（<config_file>.lock，权限 0600）。
+    同线程嵌套重入时不重复打开 fd / flock，避免 POSIX 跨 fd 自死锁。
+    """
+    path = os.path.abspath(config_file or getattr(init, "CONFIG_FILE", "config/config.yaml"))
+    lock_path = f"{path}.lock"
+    with _config_lock:
+        depths = getattr(_thread_flock_state, "depths", None)
+        if depths is None:
+            depths = {}
+            _thread_flock_state.depths = depths
+
+        cur_depth = depths.get(lock_path, 0)
+        if cur_depth > 0:
+            depths[lock_path] = cur_depth + 1
+            try:
+                yield lock_path
+            finally:
+                depths[lock_path] -= 1
+                if depths[lock_path] <= 0:
+                    depths.pop(lock_path, None)
+            return
+
+        parent = os.path.dirname(lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            depths[lock_path] = 1
+            try:
+                yield lock_path
+            finally:
+                depths[lock_path] -= 1
+                if depths[lock_path] <= 0:
+                    depths.pop(lock_path, None)
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def get_last_loaded_config_version() -> int:
+    """Return the pre-migration `config_version` observed on the last disk load/save."""
+    with _config_lock:
+        return int(_last_loaded_config_version)
+
+
+def mark_legacy_db_settings_migrated() -> None:
+    """Stamp one-time migration marker in SQLite so legacy db.db never overwrites v2 config.yaml."""
+    try:
+        from app.utils.bot_settings import set_setting
+        set_setting(LEGACY_DB_SYNC_DONE_KEY, "1")
+    except Exception:
+        pass
 
 _PLACEHOLDER_VALUES = {
     "",
@@ -39,8 +119,6 @@ _PLACEHOLDER_VALUES = {
     "your_emby_server",
     "http://your_emby_server:8096",
     "your_api_key",
-    "your_aria2_rpc_secret",
-    "http://your_aria2_host",
     "your_web_password",
     "change_me_password",
     "changeme",
@@ -49,58 +127,80 @@ _PLACEHOLDER_VALUES = {
 }
 
 
+DEFAULT_CONFIG: Dict = {
+    "config_version": CONFIG_VERSION,
+    "db_schema_version": DB_SCHEMA_VERSION,
+    "log_level": "info",
+    "tg_enabled": True,
+    "bot_token": "",
+    "allowed_user": [],
+    "bot_name": "",
+    "tg_api_id": "",
+    "tg_api_hash": "",
+    "115_app_id": "",
+    "access_token": "",
+    "refresh_token": "",
+    "clean_policy": {
+        "switch": "on",
+        "less_than": "100M",
+    },
+    "msgs_merge_interval": 3000,
+    "default_save_path": "",
+    "category_folder": [],
+    "create_strm": False,
+    "mount_root": "/CloudNAS/115",
+    "strm_root": "/media/115",
+    "emby_server": "",
+    "api_key": "",
+    "retry_max_wait_hours": 24,
+    "auto_retry_enabled": False,
+    "panel_refresh_debounce_sec": 3,
+    "file_confirm_auto_timeout_sec": 30,
+    "web": {
+        "enabled": True,
+        "host": "0.0.0.0",
+        "port": 8115,
+        "docs_enabled": False,
+        "username": "admin",
+        "password": "",
+        "password_hash": "",
+        "session_secret": "",
+        "api_key": "",
+        "notify_tg_on_web_download": True,
+        "initialized": False,
+        "active_theme": "obsidian-prism",
+        "theme_mode": "system",
+        "theme_store_url": "",
+        "theme_options": {},
+    },
+    "mcp": {
+        "enabled": True,
+        "mode": "full",
+        "allow_destructive": False,
+        "mask_sensitive": False,
+        "token": "",
+    },
+}
+
+
 def build_default_config() -> Dict:
     """Return a clean v2 default configuration dictionary."""
-    return {
-        "config_version": CONFIG_VERSION,
-        "db_schema_version": DB_SCHEMA_VERSION,
-        "log_level": "info",
-        "tg_enabled": True,
-        "bot_token": "",
-        "allowed_user": [],
-        "bot_name": "",
-        "tg_api_id": "",
-        "tg_api_hash": "",
-        "115_app_id": "",
-        "access_token": "",
-        "refresh_token": "",
-        "clean_policy": {
-            "switch": "on",
-            "less_than": "400M",
-        },
-        "msgs_merge_interval": 3000,
-        "default_save_path": "",
-        "category_folder": [],
-        "create_strm": False,
-        "mount_root": "/CloudNAS/115",
-        "strm_root": "/media/115",
-        "emby_server": "",
-        "api_key": "",
-        "aria2": {
-            "enable": False,
-            "device_name": "",
-            "host": "",
-            "port": 6800,
-            "rpc_secret": "",
-            "dowload_path": "/Downloads",
-        },
-        "retry_max_wait_hours": 24,
-        "auto_retry_enabled": False,
-        "panel_refresh_debounce_sec": 3,
-        "file_confirm_auto_timeout_sec": 30,
-        "web": {
-            "enabled": True,
-            "host": "0.0.0.0",
-            "port": 8115,
-            "username": "admin",
-            "password": "",
-            "password_hash": "",
-            "session_secret": "",
-            "api_key": "",
-            "notify_tg_on_web_download": True,
-            "initialized": False,
-        },
-    }
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def _coerce_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    s = str(value).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def is_placeholder_value(value) -> bool:
@@ -140,19 +240,33 @@ def is_config_in_active_data_dir(config_file: Optional[str] = None) -> bool:
 
 
 def atomic_write_text(file_path: str, content: str) -> None:
-    """Atomically write UTF-8 text via same-directory temp file + fsync + os.replace()."""
+    """Atomically write UTF-8 text via same-directory 0o600 temp file + fsync + os.replace()."""
     abs_path = os.path.abspath(file_path)
     parent = os.path.dirname(abs_path)
     os.makedirs(parent, exist_ok=True)
     tmp_name = f".{os.path.basename(abs_path)}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     tmp_path = os.path.join(parent, tmp_name)
+    fd = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, abs_path)
+        try:
+            os.chmod(abs_path, 0o600)
+        except Exception:
+            pass
     except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
@@ -219,11 +333,97 @@ def migrate_config_dict(raw: Optional[Dict]) -> Tuple[Dict, bool]:
         merged["allowed_user"] = norm_users
         changed = True
 
+    # Silently drop legacy Aria2 block (removed in P3-02) without raising errors
+    if "aria2" in merged:
+        merged.pop("aria2", None)
+        changed = True
+
     # Ensure web dict structure
     web = merged.setdefault("web", {})
     if not isinstance(web, dict):
         web = copy.deepcopy(build_default_config()["web"])
         merged["web"] = web
+        changed = True
+
+    norm_docs_enabled = _coerce_bool(web.get("docs_enabled"), False)
+    if web.get("docs_enabled") is not norm_docs_enabled:
+        web["docs_enabled"] = norm_docs_enabled
+        changed = True
+
+    # Normalize theme plugin fields while preserving existing user values
+    raw_active_theme = str(web.get("active_theme") or "").strip()
+    if not raw_active_theme or raw_active_theme.lower() in ("builtin", "default"):
+        web["active_theme"] = "obsidian-prism"
+        changed = True
+    elif web.get("active_theme") != raw_active_theme:
+        web["active_theme"] = raw_active_theme
+        changed = True
+
+    raw_theme_mode = str(web.get("theme_mode") or "").strip().lower()
+    if raw_theme_mode not in ("system", "dark", "light"):
+        web["theme_mode"] = "system"
+        changed = True
+    elif web.get("theme_mode") != raw_theme_mode:
+        web["theme_mode"] = raw_theme_mode
+        changed = True
+
+    raw_store_url = web.get("theme_store_url")
+    if not isinstance(raw_store_url, str):
+        web["theme_store_url"] = ""
+        changed = True
+    elif raw_store_url != raw_store_url.strip():
+        web["theme_store_url"] = raw_store_url.strip()
+        changed = True
+
+    raw_theme_options = web.get("theme_options")
+    if not isinstance(raw_theme_options, dict):
+        web["theme_options"] = {}
+        changed = True
+    else:
+        cleaned_opts = {}
+        for tk, tv in raw_theme_options.items():
+            if isinstance(tk, str) and tk.strip() and isinstance(tv, dict):
+                cleaned_opts[tk.strip()] = copy.deepcopy(tv)
+        if cleaned_opts != raw_theme_options:
+            web["theme_options"] = cleaned_opts
+            changed = True
+
+    # Ensure & normalize MCP configuration block
+    mcp = merged.setdefault("mcp", {})
+    if not isinstance(mcp, dict):
+        mcp = copy.deepcopy(build_default_config()["mcp"])
+        merged["mcp"] = mcp
+        changed = True
+
+    norm_mcp_enabled = _coerce_bool(mcp.get("enabled"), True)
+    if mcp.get("enabled") is not norm_mcp_enabled:
+        mcp["enabled"] = norm_mcp_enabled
+        changed = True
+
+    raw_mcp_mode = str(mcp.get("mode") or "").strip().lower()
+    if raw_mcp_mode not in ("read_only", "full"):
+        mcp["mode"] = "full"
+        changed = True
+    elif mcp.get("mode") != raw_mcp_mode:
+        mcp["mode"] = raw_mcp_mode
+        changed = True
+
+    norm_mcp_destructive = _coerce_bool(mcp.get("allow_destructive"), False)
+    if mcp.get("allow_destructive") is not norm_mcp_destructive:
+        mcp["allow_destructive"] = norm_mcp_destructive
+        changed = True
+
+    norm_mcp_mask = _coerce_bool(mcp.get("mask_sensitive"), False)
+    if mcp.get("mask_sensitive") is not norm_mcp_mask:
+        mcp["mask_sensitive"] = norm_mcp_mask
+        changed = True
+
+    raw_mcp_token = mcp.get("token")
+    if not isinstance(raw_mcp_token, str):
+        mcp["token"] = ""
+        changed = True
+    elif raw_mcp_token != raw_mcp_token.strip():
+        mcp["token"] = raw_mcp_token.strip()
         changed = True
 
     # Auto-detect initialized status for existing configs / restored backups
@@ -268,17 +468,44 @@ def is_system_initialized(cfg: Optional[Dict] = None) -> bool:
     return False
 
 
-def sync_legacy_db_settings_into_config(cfg: Dict) -> bool:
+def sync_legacy_db_settings_into_config(
+    cfg: Dict,
+    *,
+    old_ver: Optional[int] = None,
+    force: bool = False,
+) -> bool:
     """
     One-time non-destructive migration of settings previously stored only in SQLite `bot_setting`
-    into `config.yaml` so `config.yaml` becomes the single complete portable carrier.
+    into `config.yaml` so `config.yaml` becomes the single source of truth.
+    Only executes when upgrading from `old_ver < CONFIG_VERSION` and the one-time migration marker
+    has not been recorded yet (unless `force=True`).
     """
     if not isinstance(cfg, dict):
         return False
     try:
-        from app.utils.bot_settings import get_setting, _parse_bool_flag, normalize_retry_cap_hours
+        from app.utils.bot_settings import get_setting, set_setting, _parse_bool_flag, normalize_retry_cap_hours
     except Exception:
         return False
+
+    if not force:
+        if str(get_setting(LEGACY_DB_SYNC_DONE_KEY) or "").strip() == "1":
+            return False
+        effective_old_ver = old_ver
+        if effective_old_ver is None:
+            with _config_lock:
+                if _last_loaded_config_version > 0:
+                    effective_old_ver = _last_loaded_config_version
+                else:
+                    try:
+                        effective_old_ver = int(cfg.get("config_version") or 1)
+                    except (TypeError, ValueError):
+                        effective_old_ver = 1
+        if effective_old_ver >= CONFIG_VERSION:
+            try:
+                set_setting(LEGACY_DB_SYNC_DONE_KEY, "1")
+            except Exception:
+                pass
+            return False
 
     changed = False
     web = cfg.setdefault("web", {})
@@ -337,6 +564,11 @@ def sync_legacy_db_settings_into_config(cfg: Dict) -> bool:
         except Exception:
             pass
 
+    try:
+        set_setting(LEGACY_DB_SYNC_DONE_KEY, "1")
+    except Exception:
+        pass
+
     return changed
 
 
@@ -345,27 +577,42 @@ def load_config_from_disk(config_file: Optional[str] = None) -> Dict:
     Load `config.yaml` if present and migrate to v2; if absent, return zero-config defaults
     without raising or creating a placeholder config file.
     """
+    global _last_loaded_config_version
     path = config_file or getattr(init, "CONFIG_FILE", "config/config.yaml")
     with _config_lock:
         if not os.path.exists(path):
             cfg = build_default_config()
+            _last_loaded_config_version = 0
             init.bot_config = cfg
             return cfg
 
-        with open(path, "r", encoding="utf-8") as f:
-            loaded = yaml.safe_load(f) or {}
-        if not isinstance(loaded, dict):
-            raise ValueError(f"配置文件格式无效（根节点必须为 YAML 映射）: {path}")
+        with config_file_lock(path):
+            if not os.path.exists(path):
+                cfg = build_default_config()
+                _last_loaded_config_version = 0
+                init.bot_config = cfg
+                return cfg
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = yaml.safe_load(f) or {}
+            if not isinstance(loaded, dict):
+                raise ValueError(f"配置文件格式无效（根节点必须为 YAML 映射）: {path}")
 
-        migrated, _ = migrate_config_dict(loaded)
-        init.bot_config = migrated
-        return migrated
+            try:
+                raw_ver = int(loaded.get("config_version") or 1) if loaded else 1
+            except (TypeError, ValueError):
+                raw_ver = 1
+
+            migrated, _ = migrate_config_dict(loaded)
+            _last_loaded_config_version = raw_ver
+            init.bot_config = migrated
+            return migrated
 
 
 def save_config_atomic(cfg: Optional[Dict] = None, config_file: Optional[str] = None) -> Dict:
-    """Atomically save configuration dict to `config.yaml` and update `init.bot_config`."""
+    """Atomically save configuration dict to `config.yaml` under `config_file_lock` and update `init.bot_config`."""
+    global _last_loaded_config_version
     path = config_file or getattr(init, "CONFIG_FILE", "config/config.yaml")
-    with _config_lock:
+    with config_file_lock(path):
         target = copy.deepcopy(cfg if isinstance(cfg, dict) else (getattr(init, "bot_config", None) or {}))
         migrated, _ = migrate_config_dict(target)
         header = (
@@ -379,17 +626,22 @@ def save_config_atomic(cfg: Optional[Dict] = None, config_file: Optional[str] = 
             default_flow_style=False,
         )
         atomic_write_text(path, header + body)
+        _last_loaded_config_version = CONFIG_VERSION
         init.bot_config = migrated
         return copy.deepcopy(migrated)
 
 
 def update_config_fields(mutator_fn, config_file: Optional[str] = None) -> Dict:
-    """Thread-safe read-modify-atomic-write helper for updating `init.bot_config`."""
+    """Thread-safe and process-safe read-modify-atomic-write helper for updating `init.bot_config`."""
+    path = config_file or getattr(init, "CONFIG_FILE", "config/config.yaml")
+    if is_config_in_active_data_dir(config_file):
+        with config_file_lock(path):
+            current = copy.deepcopy(getattr(init, "bot_config", None) or build_default_config())
+            mutator_fn(current)
+            return save_config_atomic(current, config_file=path)
     with _config_lock:
         current = copy.deepcopy(getattr(init, "bot_config", None) or build_default_config())
         mutator_fn(current)
-        if is_config_in_active_data_dir(config_file):
-            return save_config_atomic(current, config_file=config_file)
         migrated, _ = migrate_config_dict(current)
         init.bot_config = migrated
         return copy.deepcopy(migrated)
@@ -423,7 +675,8 @@ def export_config_yaml() -> str:
 def import_config_yaml(yaml_text: str, config_file: Optional[str] = None) -> Dict:
     """
     Validate uploaded `config.yaml`, migrate from older config versions if needed,
-    back up previous `config.yaml` to `tmp/config.yaml.bak`, and atomically persist.
+    back up previous `config.yaml` inside the CONFIG directory (`config.yaml.bak`, mode `0o600`),
+    and atomically persist.
     """
     if not yaml_text or not yaml_text.strip():
         raise ValueError("导入的配置文件内容为空")
@@ -449,12 +702,16 @@ def import_config_yaml(yaml_text: str, config_file: Optional[str] = None) -> Dic
     migrated.setdefault("web", {})["initialized"] = True
 
     path = config_file or getattr(init, "CONFIG_FILE", "config/config.yaml")
-    if os.path.exists(path):
-        temp_dir = getattr(init, "TEMP", None) or "tmp"
-        os.makedirs(temp_dir, exist_ok=True)
-        try:
-            shutil.copy2(path, os.path.join(temp_dir, "config.yaml.bak"))
-        except Exception:
-            pass
+    with config_file_lock(path):
+        if os.path.exists(path):
+            backup_dir = os.path.dirname(os.path.abspath(path)) or getattr(init, "CONFIG", "config")
+            os.makedirs(backup_dir, exist_ok=True)
+            backup_path = os.path.join(backup_dir, "config.yaml.bak")
+            try:
+                with open(path, "r", encoding="utf-8") as src_f:
+                    old_content = src_f.read()
+                atomic_write_text(backup_path, old_content)
+            except Exception:
+                pass
 
-    return save_config_atomic(migrated, config_file=path)
+        return save_config_atomic(migrated, config_file=path)

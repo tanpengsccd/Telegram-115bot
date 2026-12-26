@@ -48,30 +48,47 @@ def _ensure_module_paths():
 # 执行路径检查
 _ensure_module_paths()
 
-from app.core.open_115 import OpenAPI_115
+from app.core.open_115 import OpenAPI_115, RateLimitAPIError
+_REAL_OPENAPI_115_CLS = OpenAPI_115
 from app.utils.logger import Logger
 from app.utils.sqlitelib import *
 
 
-# 自动识别固定用户数据目录（DATA_DIR 环境变量优先；否则容器内使用 /config，本地使用 config）
+# 自动识别固定用户数据目录（优先显式环境变量 DATA_DIR / TEMP_DIR / APP_DIR，再回落 /.dockerenv）
 def _resolve_runtime_paths():
     env_data_dir = (os.environ.get("DATA_DIR") or "").strip()
+    env_temp_dir = (os.environ.get("TEMP_DIR") or "").strip()
+    env_app_dir = (os.environ.get("APP_DIR") or "").strip()
     in_docker = os.path.exists("/.dockerenv")
+
     if env_data_dir:
         config_dir = env_data_dir
-        temp_dir = (os.environ.get("TEMP_DIR") or "").strip() or ("/tmp" if in_docker else "tmp")
-        app_dir = "/app" if in_docker and os.path.isdir("/app/images") else "app"
-        is_debug = not in_docker
     elif in_docker:
         config_dir = "/config"
-        temp_dir = "/tmp"
-        app_dir = "/app"
-        is_debug = False
     else:
         config_dir = "config"
+
+    if env_temp_dir:
+        temp_dir = env_temp_dir
+    elif in_docker:
+        temp_dir = "/tmp"
+    else:
         temp_dir = "tmp"
+
+    if env_app_dir:
+        app_dir = env_app_dir
+    elif in_docker:
+        app_dir = "/srv/app/app" if os.path.isdir("/srv/app/app") else "/app"
+    else:
         app_dir = "app"
+
+    env_debug = (os.environ.get("DEBUG_MODE") or "").strip().lower()
+    if env_debug in ("1", "true", "yes", "on"):
         is_debug = True
+    elif env_debug in ("0", "false", "no", "off"):
+        is_debug = False
+    else:
+        is_debug = not (in_docker or bool(env_data_dir and env_app_dir))
     return is_debug, config_dir, temp_dir, app_dir
 
 
@@ -88,9 +105,6 @@ openapi_115 = None
 
 # Tg 用户客户端
 tg_user_client: Optional[TelegramClient] = None
-
-# aria2 客户端
-aria2_client = None
 
 # 用户消息收集缓冲区（用于合并短时间内的多条链接消息）
 pending_messages_buffer = {}
@@ -132,18 +146,26 @@ def create_logger():
     logger.info("Logger init success!")
 
 
-def load_yaml_config():
+def load_yaml_config(strict: bool = False):
     """
     读取并迁移配置文件；若 config.yaml 尚不存在，则以零配置默认值启动（进入 Web 初始化向导）。
+    strict=True 时解析失败直接抛异常并保持原内存 bot_config 不变（不降级清零）。
     """
     global bot_config, CONFIG_FILE
+    previous_config = bot_config
     try:
         from app.core.config_store import load_config_from_disk
         bot_config = load_config_from_disk(CONFIG_FILE)
+        return bot_config
     except Exception as e:
+        bot_config = previous_config
+        if strict:
+            raise
         print(f"配置文件[{CONFIG_FILE}]格式有误，请检查: {e}")
-        from app.core.config_store import build_default_config
-        bot_config = build_default_config()
+        if not isinstance(bot_config, dict) or not bot_config:
+            from app.core.config_store import build_default_config
+            bot_config = build_default_config()
+        return bot_config
 
 
 def get_bot_token():
@@ -154,10 +176,21 @@ def get_bot_token():
 
 def create_tmp():
     os.makedirs(CONFIG, exist_ok=True)
+    abs_temp = os.path.abspath(TEMP)
+    real_temp = os.path.realpath(abs_temp)
+    is_system_tmp = abs_temp in ("/tmp", "/var/tmp") or real_temp in ("/tmp", "/var/tmp", "/private/tmp")
     if not os.path.exists(TEMP):
-        os.makedirs(TEMP, mode=0o777, exist_ok=True)
+        if is_system_tmp:
+            os.makedirs(TEMP, exist_ok=True)
+        else:
+            os.makedirs(TEMP, mode=0o750, exist_ok=True)
+            try:
+                os.chmod(TEMP, 0o750)
+            except Exception:
+                pass
+    elif not is_system_tmp:
         try:
-            os.chmod(TEMP, 0o777)
+            os.chmod(TEMP, 0o750)
         except Exception:
             pass
 
@@ -194,26 +227,52 @@ def initialize_tg_usr_client():
     
 def initialize_115open():
     """
-    初始化115开放API客户端
+    初始化115开放API客户端（先在局部构造并校验，失败绝不将现役 openapi_115 置 None）
     :return: bool - 初始化是否成功
     """
     global openapi_115, logger
+    previous_client = openapi_115
+    has_active_real_client = (
+        isinstance(previous_client, _REAL_OPENAPI_115_CLS)
+        and bool(getattr(previous_client, "access_token", ""))
+        and bool(getattr(previous_client, "refresh_token", ""))
+    )
     try:
-        openapi_115 = OpenAPI_115()
+        candidate = OpenAPI_115()
         # 检查是否成功获取到token
-        if openapi_115.access_token and openapi_115.refresh_token:
-            user_info = openapi_115.get_user_info()
-            if not isinstance(user_info, dict) or 'user_name' not in user_info:
-                logger.error("115 OpenAPI客户端初始化失败: 无法获取用户信息（Token可能已失效，请发送 /auth 重新授权）")
+        if candidate.access_token and candidate.refresh_token:
+            try:
+                user_info = candidate.get_user_info()
+            except RateLimitAPIError as e:
+                openapi_115 = candidate
+                if logger:
+                    logger.warn(f"115 OpenAPI 启动校验触发访问上限，保留已加载 Token 客户端待稍后恢复: {e}")
+                return True
+            except Exception as e:
+                if not has_active_real_client:
+                    openapi_115 = candidate
+                if logger:
+                    logger.warn(f"115 OpenAPI 启动校验遇临时异常，保留已加载 Token 客户端待后续自动恢复: {e}")
                 return False
-            logger.info("115 OpenAPI客户端初始化成功")
+            if not isinstance(user_info, dict) or 'user_name' not in user_info:
+                if logger:
+                    logger.error("115 OpenAPI客户端初始化失败: 无法获取用户信息（Token可能已失效，请发送 /auth 重新授权）")
+                if not has_active_real_client:
+                    openapi_115 = candidate
+                return False
+            openapi_115 = candidate
+            if logger:
+                logger.info("115 OpenAPI客户端初始化成功")
             return True
         else:
-            logger.error("115 OpenAPI客户端初始化失败: 无法获取有效的token")
+            if logger:
+                logger.error("115 OpenAPI客户端初始化失败: 无法获取有效的token")
+            if previous_client is None:
+                openapi_115 = candidate
             return False
     except Exception as e:
-        logger.error(f"115 OpenAPI客户端初始化失败: {e}")
-        openapi_115 = None
+        if logger:
+            logger.error(f"115 OpenAPI客户端初始化失败: {e}")
         return False
 
 
@@ -287,44 +346,25 @@ def create_tg_session_file():
     
     return True
 
-def init_aria2():
-    from app.utils.aria2 import create_aria2_client
-    global bot_config, aria2_client
-    if not bot_config.get('aria2', {}).get('enable', False):
-        logger.info("Aria2功能未启用，跳过Aria2客户端初始化。")
-        aria2_client = None
-        return
-    aria2_client = create_aria2_client(
-        host=bot_config.get('aria2').get('host', ''),
-        port=bot_config.get('aria2').get('port', ''),
-        secret=bot_config.get('aria2').get('rpc_secret', '')
-    )
-    if aria2_client:
-        logger.info("Aria2客户端初始化完毕！")
-    else:
-        aria2_client = None
-
 def init_db():
+    from app.core.batch_task_manager import initialize_batch_task_tables, migrate_legacy_offline_tasks
+    from app.core.config_store import (
+        DB_SCHEMA_VERSION,
+        get_last_loaded_config_version,
+        is_config_in_active_data_dir,
+        mark_legacy_db_settings_migrated,
+        save_config_atomic,
+        sync_legacy_db_settings_into_config,
+    )
+    from app.utils.operation_log import ensure_operation_log_table
+    from app.utils.sqlitelib import configure_db_journal_mode, set_db_user_version
+
+    # 从环境变量读取 RESET_SQL，默认为 False
+    reset_sql = os.environ.get('RESET_SQL', 'false').lower() in ('true', '1', 'yes')
+
+    # 单连接完成建表、journal_mode 与 schema version，彻底消除嵌套子连接
     with SqlLiteLib() as sqlite:
-        # 创建表（如果不存在）
-        # create_table_query = '''
-        # CREATE TABLE IF NOT EXISTS subscribe (
-        #     id INTEGER PRIMARY KEY AUTOINCREMENT,
-        #     actor_name TEXT, -- 演员名称
-        #     actor_id TEXT, -- 演员ID
-        #     number TEXT, -- 相关编号
-        #     pub_date DATETIME, -- 发布时间
-        #     title TEXT, -- 标题
-        #     post_url TEXT, -- 封面URL
-        #     is_download TINYINT DEFAULT 0, -- 是否下载, 0或1, 默认0
-        #     score REAL,
-        #     magnet TEXT,
-        #     sub_user INTEGER,
-        #     pub_url TEXT,
-        #     created_at DATETIME DEFAULT CURRENT_TIMESTAMP -- 创建时间，默认当前时间
-        # );
-        # '''
-        # sqlite.execute_sql(create_table_query)
+        configure_db_journal_mode("DELETE", sqlite_conn=sqlite)
         create_table_query = '''
         CREATE TABLE IF NOT EXISTS offline_task (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -339,47 +379,48 @@ def init_db():
         '''
         sqlite.execute_sql(create_table_query)
 
-        # 批量任务管理表
-        from app.core.batch_task_manager import initialize_batch_task_tables
-        from app.core.config_store import (
-            DB_SCHEMA_VERSION,
-            is_config_in_active_data_dir,
-            save_config_atomic,
-            sync_legacy_db_settings_into_config,
-        )
-        from app.utils.sqlitelib import set_db_user_version
+        # 复用同一 sqlite 连接初始化批量任务表，不在连接内嵌套打开新连接
+        initialize_batch_task_tables(reset_sql=reset_sql, sqlite=sqlite, run_migration=False)
+        ensure_operation_log_table(sqlite, db_path=DB_FILE)
+        set_db_user_version(DB_SCHEMA_VERSION, sqlite_conn=sqlite)
 
-        # 从环境变量读取 RESET_SQL，默认为 False
-        reset_sql = os.environ.get('RESET_SQL', 'false').lower() in ('true', '1', 'yes')
-        initialize_batch_task_tables(reset_sql=reset_sql)
-        from app.utils.operation_log import ensure_operation_log_table
-        ensure_operation_log_table(sqlite)
-        set_db_user_version(DB_SCHEMA_VERSION)
+    # 关闭初始化连接后再执行旧数据迁移与配置同步，杜绝连接嵌套与锁竞争
+    try:
+        migrated = migrate_legacy_offline_tasks()
+        if migrated and logger:
+            logger.info(f"📦 已将 {migrated} 条旧版 /rl 重试记录迁移到统一任务队列")
+    except Exception as e:
+        if logger:
+            logger.warn(f"迁移旧版重试记录失败: {e}")
 
-        # 旧版本升级：自动把旧 SQLite bot_setting 一次性同步进 config.yaml
-        if os.path.exists(CONFIG_FILE) and is_config_in_active_data_dir():
-            if sync_legacy_db_settings_into_config(bot_config):
-                save_config_atomic(bot_config)
+    # 仅在旧版本（old_ver < CONFIG_VERSION）且迁移标记未完成时执行一次同步，确立 config.yaml 为单真源
+    if os.path.exists(CONFIG_FILE) and is_config_in_active_data_dir():
+        old_ver = get_last_loaded_config_version()
+        if sync_legacy_db_settings_into_config(bot_config, old_ver=old_ver):
+            save_config_atomic(bot_config)
+    elif is_config_in_active_data_dir():
+        mark_legacy_db_settings_migrated()
 
+    if logger:
         logger.info(f"init DataBase success (schema v{DB_SCHEMA_VERSION}).")
         
 
 def init_log():
+    create_tmp()
     create_logger()
 
 
 def init():
     """
     初始化应用程序
-    注意：load_model() 已经在模块导入时调用，这里不再重复调用
+    注意：确保 create_tmp() 先于 create_logger() 执行，避免日志目录权限/不存在问题。
     """
     global bot_config, logger
     load_yaml_config()
-    create_logger()
     create_tmp()
+    create_logger()
     init_db()
     initialize_tg_usr_client()
-    init_aria2()
 
 if __name__ == "__main__":
     load_yaml_config()

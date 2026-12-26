@@ -1,0 +1,1568 @@
+# -*- coding: utf-8 -*-
+"""
+Zero-dependency native stateless Streamable HTTP MCP Server for Telegram-115Bot (`POST /mcp`).
+
+Protocol compatibility:
+- MCP Streamable HTTP (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) over JSON-RPC 2.0.
+- Completely stateless HTTP (no SSE hold-open state):
+  - `POST /mcp` handles JSON-RPC requests & batches; notifications return `202 Accepted`.
+  - `GET /mcp` returns `405 Method Not Allowed` (`Allow: POST, OPTIONS, DELETE`).
+  - `DELETE /mcp` & `OPTIONS /mcp` return `204 No Content`.
+  - `GET/HEAD /mcp/icon.svg` serves a public 64x64 Glacier Cyan cloud-download SVG icon.
+- Auth uses independent `mcp.token` if set, otherwise falls back to `web.api_key` (constant-time comparison).
+- Supports `mcp.mode` (`read_only` -> 9 tools, `full` -> 15 tools), `mcp.allow_destructive`,
+  and `mcp.mask_sensitive` (personal privacy redaction across all MCP tool outputs).
+"""
+
+import asyncio
+import copy
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.parse
+from collections import deque
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, Request, Response
+
+import init
+from app.core.config_store import is_system_initialized, update_config_fields
+from app.core.open_115 import RateLimitAPIError
+from app.core.tg_bot_manager import tg_bot_manager
+from app.handlers.download_handler import get_default_save_path, get_user_last_save_path
+from app.handlers.menu_handler import BOT_VERSION
+from app.utils.operation_log import list_recent_operations, record_operation
+from app.web.auth import extract_client_ip, get_api_key
+from app.web.config import VALID_MCP_MODES, get_mcp_config, get_web_config
+from app.web.services import (
+    clear_cloud_tasks_payload,
+    delete_cloud_task_payload,
+    delete_group_payload,
+    get_categories_list,
+    get_cloud_tasks_payload,
+    get_effective_user_id,
+    get_group_detail_payload,
+    get_log_file_path,
+    get_status_payload,
+    list_unified_tasks_payload,
+    parse_raw_text_payload,
+    retry_group_payload,
+    submit_download_payload,
+)
+from app.web.themes import (
+    ThemeNotFoundError,
+    ThemeProtectionError,
+    activate_theme_payload,
+    get_runtime_theme_payload,
+    list_themes_payload,
+)
+
+SUPPORTED_PROTOCOL_VERSIONS = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+]
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+MAX_MCP_BODY_BYTES = 2 * 1024 * 1024
+MAX_MCP_BATCH_SIZE = 20
+MIN_CUSTOM_MCP_TOKEN_LENGTH = 24
+
+# Per-IP sliding-window brute-force limiter for `/mcp` auth failures
+MCP_AUTH_RL_WINDOW_SECONDS = 300
+MCP_AUTH_RL_MAX_FAILURES = 5
+MCP_AUTH_RL_LOCKOUT_SECONDS = 120
+_MCP_AUTH_RL_MAX_BUCKETS = 2048
+
+_mcp_auth_rl_lock = threading.Lock()
+_mcp_auth_rl_state: Dict[str, Dict[str, Any]] = {}
+
+
+def _prune_mcp_auth_rl_locked(now: float) -> None:
+    cutoff = now - MCP_AUTH_RL_WINDOW_SECONDS
+    stale = []
+    for ip, entry in _mcp_auth_rl_state.items():
+        fails = [ts for ts in entry.get("failures", []) if ts >= cutoff]
+        entry["failures"] = fails
+        if not fails and float(entry.get("locked_until", 0.0)) <= now:
+            stale.append(ip)
+    for ip in stale:
+        _mcp_auth_rl_state.pop(ip, None)
+    while len(_mcp_auth_rl_state) > _MCP_AUTH_RL_MAX_BUCKETS:
+        _mcp_auth_rl_state.pop(next(iter(_mcp_auth_rl_state)), None)
+
+
+def check_mcp_auth_rate_limit(client_ip: str) -> Optional[int]:
+    """Return remaining lockout seconds for `client_ip` on `/mcp`, or None if allowed."""
+    key = str(client_ip or "unknown").strip() or "unknown"
+    now = time.monotonic()
+    with _mcp_auth_rl_lock:
+        entry = _mcp_auth_rl_state.get(key)
+        if not entry:
+            return None
+        locked_until = float(entry.get("locked_until", 0.0))
+        if locked_until > now:
+            return max(1, int(locked_until - now + 0.999))
+        return None
+
+
+def record_mcp_auth_failure(client_ip: str) -> Optional[int]:
+    """Record a failed `/mcp` auth attempt for `client_ip`; returns lockout seconds when triggered."""
+    key = str(client_ip or "unknown").strip() or "unknown"
+    now = time.monotonic()
+    cutoff = now - MCP_AUTH_RL_WINDOW_SECONDS
+    with _mcp_auth_rl_lock:
+        _prune_mcp_auth_rl_locked(now)
+        entry = _mcp_auth_rl_state.setdefault(key, {"failures": [], "locked_until": 0.0})
+        fails = [ts for ts in entry.get("failures", []) if ts >= cutoff]
+        fails.append(now)
+        entry["failures"] = fails
+        if len(fails) >= MCP_AUTH_RL_MAX_FAILURES:
+            entry["locked_until"] = now + MCP_AUTH_RL_LOCKOUT_SECONDS
+            return MCP_AUTH_RL_LOCKOUT_SECONDS
+        return None
+
+
+def clear_mcp_auth_failures(client_ip: str) -> None:
+    key = str(client_ip or "unknown").strip() or "unknown"
+    with _mcp_auth_rl_lock:
+        _mcp_auth_rl_state.pop(key, None)
+
+
+def reset_mcp_auth_rate_limiter() -> None:
+    """Clear all in-memory `/mcp` auth rate-limit buckets (for unit tests)."""
+    with _mcp_auth_rl_lock:
+        _mcp_auth_rl_state.clear()
+
+
+def validate_custom_mcp_token(token: Any) -> str:
+    """Validate optional custom MCP token: empty means reuse Web API key; non-empty requires >= 24 chars."""
+    tok = str(token or "").strip()
+    if tok and len(tok) < MIN_CUSTOM_MCP_TOKEN_LENGTH:
+        raise ValueError(
+            f"自定义 MCP Token 长度不能少于 {MIN_CUSTOM_MCP_TOKEN_LENGTH} 个字符（留空表示回退复用 Web API Key）"
+        )
+    return tok
+
+
+def _build_mcp_cors_headers(request: Optional[Request]) -> Dict[str, str]:
+    """
+    Build CORS response headers for `/mcp` strictly from `web.cors_origins` whitelist.
+    Never emits `Access-Control-Allow-Origin: *` when `web.cors_origins` is unconfigured.
+    """
+    raw_origins = get_web_config().get("cors_origins") or []
+    allowed = [str(o).strip() for o in raw_origins if str(o).strip()]
+    if not allowed:
+        return {}
+
+    req_origin = (request.headers.get("Origin") or "").strip() if request is not None else ""
+    base_headers = {
+        "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": (
+            "Authorization, X-API-Key, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id"
+        ),
+        "Access-Control-Expose-Headers": "MCP-Protocol-Version",
+        "Access-Control-Max-Age": "86400",
+    }
+
+    if "*" in allowed:
+        return {"Access-Control-Allow-Origin": "*", **base_headers}
+    if req_origin and req_origin in allowed:
+        return {"Access-Control-Allow-Origin": req_origin, "Vary": "Origin", **base_headers}
+    return {"Vary": "Origin"}
+
+# Crisp 64x64 Glacier Cyan cloud-download SVG icon served publicly at /mcp/icon.svg
+MCP_SERVER_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">'
+    "<defs>"
+    '<linearGradient id="tg115-bg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#09131F"/>'
+    '<stop offset="55%" stop-color="#0B2A3C"/>'
+    '<stop offset="100%" stop-color="#0891B2"/>'
+    "</linearGradient>"
+    '<linearGradient id="tg115-cyan" x1="16" y1="16" x2="48" y2="50" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#67E8F9"/>'
+    '<stop offset="100%" stop-color="#22D3EE"/>'
+    "</linearGradient>"
+    "</defs>"
+    '<rect x="4" y="4" width="56" height="56" rx="15" fill="url(#tg115-bg)"/>'
+    '<rect x="5" y="5" width="54" height="54" rx="14" stroke="#22D3EE" stroke-opacity="0.45" stroke-width="1.5"/>'
+    '<path d="M21 38H19.5C15.36 38 12 34.86 12 30.9C12 27.26 14.84 24.24 18.5 23.86'
+    'C19.86 18.78 24.52 15 30.1 15C36.68 15 42 20.18 42.16 26.64'
+    'C46.02 27.18 49 30.42 49 34.34C49 38.58 45.5 42 41.2 42H39" '
+    'stroke="url(#tg115-cyan)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>'
+    '<path d="M32 27V47" stroke="#ECFEFF" stroke-width="3.4" stroke-linecap="round"/>'
+    '<path d="M24.5 40.5L32 48L39.5 40.5" stroke="#ECFEFF" stroke-width="3.4" '
+    'stroke-linecap="round" stroke-linejoin="round"/>'
+    "</svg>"
+)
+
+mcp_router = APIRouter()
+
+
+class McpToolError(Exception):
+    """Structured tool error returned as MCP `isError: True` with Chinese diagnostic message."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ── Tool Registry (9 Read-Only + 6 Read-Write = 15 Core Tools) ───────────────
+
+MCP_TOOLS: List[Dict[str, Any]] = [
+    # ── Read-Only Tools (9) ──
+    {
+        "name": "tg115_get_overview",
+        "title": "获取系统总览与配额状态",
+        "description": (
+            "获取 115 账号授权与空间容量、离线下载配额与重置倒计时、Telegram Bot 状态、"
+            "清理策略（clean_policy）、任务队列计数汇总及当前激活皮肤（绝不包含任何密钥或 Token）。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force_refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否绕过内存缓存强制向 115 刷新账号与配额信息",
+                }
+            },
+        },
+    },
+    {
+        "name": "tg115_list_task_groups",
+        "title": "查询本地任务队列与任务组",
+        "description": "按状态筛选列出实时进行中任务与持久化离线任务组队列，支持 all / active / retry / done / dead。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["all", "active", "retry", "done", "dead"],
+                    "default": "all",
+                    "description": "队列状态筛选：all(全部) | active(进行中) | retry(待重试) | done(已完成) | dead(已失败/死任务)",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 30,
+                    "description": "返回最大条数（1-100，默认 30）",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_get_task_group",
+        "title": "查看任务组详情与磁力明细",
+        "description": "根据 group_id 查询指定持久化任务组的保存目录、状态统计与逐条磁力链接明细。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["group_id"],
+            "properties": {
+                "group_id": {"type": "string", "description": "任务组 ID"},
+            },
+        },
+    },
+    {
+        "name": "tg115_list_cloud_tasks",
+        "title": "分页查看 115 官方云端离线任务",
+        "description": "分页查询 115 官方网盘云端离线下载任务列表、进度百分比与 info_hash。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1,
+                    "description": "页码（从 1 开始）",
+                },
+                "force_refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否绕过缓存强制向 115 刷新该页云端任务",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_parse_links",
+        "title": "干跑解析文本中的下载链接",
+        "description": "从原始文本中无副作用提取 magnet / ed2k / thunder / torrent 链接清单与推荐子目录名，不提交下载。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["raw_text"],
+            "properties": {
+                "raw_text": {"type": "string", "description": "待解析的原始文本内容"},
+            },
+        },
+    },
+    {
+        "name": "tg115_list_categories",
+        "title": "列出分类下载目录与默认路径",
+        "description": "返回已配置的 115 分类下载目录（category_folder）以及当前默认保存路径与记忆路径。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "tg115_list_themes",
+        "title": "列出已安装的 Web 皮肤列表",
+        "description": "列出所有官方预置皮肤与外部安装皮肤、激活状态与外观模式设置。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "tg115_list_operation_logs",
+        "title": "查询近期操作审计日志",
+        "description": "按时间倒序查询近期来自 Web / API / TG / MCP 的统一操作审计记录。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 30,
+                    "description": "返回条数上限（1-200，默认 30）",
+                }
+            },
+        },
+    },
+    {
+        "name": "tg115_get_recent_logs",
+        "title": "读取尾部脱敏运行日志",
+        "description": (
+            "读取服务端 115bot.log 尾部日志并支持关键词过滤（1-500 行）；"
+            "无论脱敏开关是否开启，均强制打码 Token、API Key、密码等敏感凭据。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 100,
+                    "description": "返回尾部行数（1-500，默认 100）",
+                },
+                "keyword": {
+                    "type": "string",
+                    "default": "",
+                    "description": "可选关键词筛选（忽略大小写）",
+                },
+            },
+        },
+    },
+    # ── Read-Write Tools (6, visible & callable only in `full` mode) ──
+    {
+        "name": "tg115_submit_download",
+        "title": "提交 115 离线下载任务",
+        "description": "提交单条或多条 magnet / ed2k / thunder / torrent 链接或包含链接的文本至 115 离线下载队列。",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "raw_text": {"type": "string", "description": "包含链接与可选标题行的原始文本"},
+                "links": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "显式传入的下载链接列表",
+                },
+                "save_path": {"type": "string", "description": "115 保存目录（省略时使用默认目录）"},
+                "custom_folder_name": {"type": "string", "description": "批量任务子文件夹名称（可选）"},
+                "notify_tg": {"type": "boolean", "description": "完成后是否推送汇总到 Telegram（省略时跟随全局设置）"},
+                "remember_path": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "是否记住本次保存目录为默认目录",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_retry_task_group",
+        "title": "手动立即重试失败任务组",
+        "description": "对指定任务组中的失败/待重试磁力项立即触发一次重新提交。",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["group_id"],
+            "properties": {
+                "group_id": {"type": "string", "description": "要重试的任务组 ID"},
+            },
+        },
+    },
+    {
+        "name": "tg115_delete_task_group",
+        "title": "删除本地任务组记录",
+        "description": "仅删除本地 SQLite 中的任务组追踪记录，不会删除 115 网盘中已下载的文件。",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["group_id"],
+            "properties": {
+                "group_id": {"type": "string", "description": "要删除记录的任务组 ID"},
+            },
+        },
+    },
+    {
+        "name": "tg115_clear_cloud_tasks",
+        "title": "清空 115 云端离线任务记录",
+        "description": (
+            "清空 115 官方云端离线任务记录。仅允许安全标记：0=已完成记录, 1=全部记录, 2=失败任务"
+            "（均不删除网盘源文件；传入 4/5 等危险标记将被强制拦截）。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["flag"],
+            "properties": {
+                "flag": {
+                    "type": "integer",
+                    "enum": [0, 1, 2],
+                    "description": "0=已完成任务记录, 1=全部任务记录, 2=失败任务",
+                }
+            },
+        },
+    },
+    {
+        "name": "tg115_delete_cloud_task",
+        "title": "删除单条 115 云端离线任务",
+        "description": (
+            "根据 info_hash 删除单条 115 云端离线任务。默认仅删任务记录（delete_source=false）；"
+            "同时删除网盘源文件（delete_source=true）需在设置页显式开启 mcp.allow_destructive。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["info_hash"],
+            "properties": {
+                "info_hash": {"type": "string", "description": "115 云端任务 info_hash"},
+                "delete_source": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否同时删除 115 网盘源文件（需开启 allow_destructive）",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_activate_theme",
+        "title": "切换 Web 控制台激活皮肤",
+        "description": "将 Web 控制台激活皮肤切换为指定的官方或已安装 theme_id 并原子落盘。",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["theme_id"],
+            "properties": {
+                "theme_id": {"type": "string", "description": "目标皮肤 ID（如 obsidian-prism 或 emerald-command）"},
+            },
+        },
+    },
+]
+
+_MCP_TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in MCP_TOOLS}
+
+_TASK_STATUS_FILTER_MAP = {
+    "all": "all",
+    "active": "run",
+    "retry": "retry",
+    "done": "done",
+    "dead": "fail",
+}
+
+
+# ── Redaction & Privacy Masking ──────────────────────────────────────────────
+
+_SECRET_KEYS_PATTERN = (
+    r"bot_token|access_token|refresh_token|api_key|web_api_key|x-api-key|"
+    r"password_hash|password|passwd|pwd|rpc_secret|session_secret|"
+    r"tg_api_hash|mcp_token|token|code_verifier|tg115_session"
+)
+_SECRET_JSON_RE = re.compile(
+    rf"""(["'](?:{_SECRET_KEYS_PATTERN})["']\s*:\s*)"""
+    r"""(?:"[^"]*"|'[^']*'|[^\s,}\]]+)""",
+    re.IGNORECASE,
+)
+_SECRET_KV_RE = re.compile(
+    rf"""(\b(?:{_SECRET_KEYS_PATTERN})\s*(?:=|:)\s*)"""
+    r"""(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
+    re.IGNORECASE,
+)
+_SECRET_CN_RE = re.compile(
+    r'((?:初始密码|登录密码|密码|密钥)\s*[:：]\s*)([^\s（()）,，;；"\']+)'
+)
+_BEARER_RE = re.compile(r'(\bBearer\s+)([^\s"\',;}\]]+)', re.IGNORECASE)
+_BASIC_AUTH_RE = re.compile(
+    r'(\bAuthorization\s*["\']?\s*[:=]\s*["\']?\s*Basic\s+)([^\s"\',;}\]]+)',
+    re.IGNORECASE,
+)
+_T115_TOKEN_RE = re.compile(r'\bt115_(?:mcp_)?[A-Za-z0-9_-]{4,}\b')
+_PBKDF2_RE = re.compile(r'pbkdf2_sha256\$[^\s"\',;}\]]+')
+_TG_BOT_TOKEN_RE = re.compile(r'\b\d{6,12}:[A-Za-z0-9_-]{16,}\b')
+
+_MAGNET_LINK_RE = re.compile(r'magnet:\?[^\s\'"<>)}\]]+', re.IGNORECASE)
+_ED2K_LINK_RE = re.compile(r'ed2k://[^\s\'"<>)}\]]+', re.IGNORECASE)
+_THUNDER_LINK_RE = re.compile(r'thunder://[^\s\'"<>)}\]]+', re.IGNORECASE)
+_HTTP_URL_RE = re.compile(r'https?://[^\s\'"<>)\]}]+', re.IGNORECASE)
+_INFO_HASH_RE = re.compile(
+    r'(["\']?\binfo_hash["\']?\s*(?:=|:)\s*["\']?)[0-9a-fA-F]{16,64}(["\']?)',
+    re.IGNORECASE,
+)
+_UID_KV_RE = re.compile(
+    r'(["\']?\b(?:user_id|chat_id|allowed_user|uid|user)["\']?\s*(?:=|:)\s*)'
+    r'(?:\[[^\]]*\]|["\']-?\d+["\']|-?\d+)',
+    re.IGNORECASE,
+)
+_USERNAME_KV_RE = re.compile(
+    r'(["\']?\b(?:user_name|username)["\']?\s*(?:=|:)\s*)'
+    r'(?:"[^"]*"|\'[^\']*\'|[^\s,;}\]]+)',
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+_AT_HANDLE_RE = re.compile(r'@[A-Za-z0-9_]{4,}')
+_IPV4_RE = re.compile(
+    r'\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b'
+)
+_CN_ACCOUNT_RE = re.compile(r'(账号|用户)「[^」]+」')
+_QUOTED_UNIX_PATH_RE = re.compile(
+    r"""(?P<q>["'])/(?!api/|mcp(?:\b|/)|__themes/|docs\b|redoc\b|openapi\.json\b)"""
+    r"""[^"'/\r\n\[]+(?:/[^"'\r\n\[]+)*(?P=q)"""
+)
+_PATH_SEG_CHAR = r'[^\s/\'"<>()（）\[\]【】{},，;；:：=→]'
+_UNIX_PATH_RE = re.compile(
+    rf'(?<![A-Za-z0-9_.:/])/(?!api/|mcp(?:\b|/)|__themes/|docs\b|redoc\b|openapi\.json\b)'
+    rf'{_PATH_SEG_CHAR}+(?: {_PATH_SEG_CHAR}+)*(?:/{_PATH_SEG_CHAR}+(?: {_PATH_SEG_CHAR}+)*)*'
+)
+_MEDIA_FILENAME_RE = re.compile(
+    r'[^\s/\\\'"<>()\[\]{},，;；:]+\.(?:mp4|mkv|avi|mov|wmv|flv|ts|m2ts|rmvb|iso|srt|ass|ssa|sub|mp3|flac|zip|rar|7z|tar|gz|torrent|txt|csv|xlsx|xlsm|xls|html|htm|nfo)\b',
+    re.IGNORECASE,
+)
+
+
+def redact_log_secrets(line: str) -> str:
+    """Always redact secrets/tokens/passwords from log text regardless of `mask_sensitive`."""
+    s = str(line or "")
+    s = _BEARER_RE.sub(r"\1[REDACTED]", s)
+    s = _BASIC_AUTH_RE.sub(r"\1[REDACTED]", s)
+    s = _T115_TOKEN_RE.sub("[REDACTED_TOKEN]", s)
+    s = _PBKDF2_RE.sub("[REDACTED_HASH]", s)
+    s = _TG_BOT_TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", s)
+    s = _SECRET_JSON_RE.sub(r'\1"[REDACTED]"', s)
+    s = _SECRET_KV_RE.sub(r"\1[REDACTED]", s)
+    s = _SECRET_CN_RE.sub(r"\1[REDACTED]", s)
+    return s
+
+
+def redact_log_privacy(line: str) -> str:
+    """Additional privacy redaction (paths, filenames, links, URLs, IPs, handles, hashes, user IDs) when `mask_sensitive=True`."""
+    s = redact_log_secrets(line)
+    s = _MAGNET_LINK_RE.sub("magnet:?[MASKED]", s)
+    s = _ED2K_LINK_RE.sub("ed2k://[MASKED]", s)
+    s = _THUNDER_LINK_RE.sub("thunder://[MASKED]", s)
+    s = _HTTP_URL_RE.sub("[MASKED_URL]", s)
+    s = _INFO_HASH_RE.sub(r"\1[MASKED_HASH]\2", s)
+    s = _UID_KV_RE.sub(r"\1[MASKED_UID]", s)
+    s = _USERNAME_KV_RE.sub(r"\1[MASKED_USER]", s)
+    s = _CN_ACCOUNT_RE.sub(r"\1「[MASKED]」", s)
+    s = _EMAIL_RE.sub("[MASKED_EMAIL]", s)
+    s = _AT_HANDLE_RE.sub("@[MASKED_HANDLE]", s)
+    s = _IPV4_RE.sub("[MASKED_IP]", s)
+    s = _QUOTED_UNIX_PATH_RE.sub(lambda m: f"{m.group('q')}/[MASKED_PATH]{m.group('q')}", s)
+    s = _UNIX_PATH_RE.sub("/[MASKED_PATH]", s)
+    s = _MEDIA_FILENAME_RE.sub("[MASKED_FILE]", s)
+    return s
+
+
+def _mask_non_empty(value: Any, placeholder: str) -> Any:
+    if value is None:
+        return None
+    s = str(value).strip()
+    return placeholder if s else value
+
+
+def _mask_path(value: Any) -> Any:
+    if value is None:
+        return None
+    s = str(value).strip()
+    return "/[MASKED_PATH]" if s else value
+
+
+def _mask_link(value: Any) -> Any:
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return value
+    low = s.lower()
+    if low.startswith("magnet:"):
+        return "magnet:?xt=urn:btih:[MASKED]"
+    if low.startswith("ed2k://"):
+        return "ed2k://[MASKED]"
+    if low.startswith("thunder://"):
+        return "thunder://[MASKED]"
+    return "[MASKED_LINK]"
+
+
+def _mask_theme_meta_fields(meta: Any) -> None:
+    if not isinstance(meta, dict):
+        return
+    if meta.get("repo_url"):
+        meta["repo_url"] = "[MASKED_URL]"
+    opts = meta.get("options")
+    if isinstance(opts, dict) and opts:
+        meta["options"] = {"_masked": True}
+
+
+def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply privacy masking to an MCP tool's structured payload when `mcp.mask_sensitive` is True."""
+    masked = copy.deepcopy(payload)
+
+    if tool_name == "tg115_get_overview":
+        acc = masked.get("account")
+        if isinstance(acc, dict):
+            if acc.get("user_name") is not None:
+                acc["user_name"] = _mask_non_empty(acc["user_name"], "[MASKED_USER]")
+            if acc.get("user_id") is not None:
+                acc["user_id"] = "[MASKED_UID]"
+        tg = masked.get("tg_bot")
+        if isinstance(tg, dict):
+            if tg.get("bot_username"):
+                tg["bot_username"] = "@[MASKED_BOT]"
+            if tg.get("last_error"):
+                tg["last_error"] = redact_log_privacy(str(tg["last_error"]))
+        if masked.get("error"):
+            masked["error"] = redact_log_privacy(str(masked["error"]))
+        masked["default_save_path"] = _mask_path(masked.get("default_save_path"))
+        masked["remembered_save_path"] = _mask_path(masked.get("remembered_save_path"))
+
+    elif tool_name == "tg115_list_task_groups":
+        for item in masked.get("tasks") or []:
+            if isinstance(item, dict):
+                item["title"] = _mask_non_empty(item.get("title"), "[MASKED_TASK]")
+                item["save_path"] = _mask_path(item.get("save_path"))
+                if item.get("stage"):
+                    item["stage"] = redact_log_privacy(str(item["stage"]))
+
+    elif tool_name == "tg115_get_task_group":
+        masked["display_name"] = _mask_non_empty(masked.get("display_name"), "[MASKED_GROUP]")
+        masked["save_path"] = _mask_path(masked.get("save_path"))
+        for item in masked.get("items") or []:
+            if isinstance(item, dict):
+                item["name"] = _mask_non_empty(item.get("name"), "[MASKED_ITEM]")
+                item["magnet"] = _mask_link(item.get("magnet"))
+
+    elif tool_name == "tg115_list_cloud_tasks":
+        if masked.get("error"):
+            masked["error"] = redact_log_privacy(str(masked["error"]))
+        for item in masked.get("tasks") or []:
+            if isinstance(item, dict):
+                item["name"] = _mask_non_empty(item.get("name"), "[MASKED_CLOUD_TASK]")
+                item["url"] = _mask_link(item.get("url"))
+
+    elif tool_name == "tg115_parse_links":
+        masked["suggested_folder_name"] = _mask_non_empty(
+            masked.get("suggested_folder_name"), "[MASKED_FOLDER]"
+        )
+        for item in masked.get("links") or []:
+            if isinstance(item, dict):
+                item["link"] = _mask_link(item.get("link"))
+                item["display_name"] = _mask_non_empty(item.get("display_name"), "[MASKED_LINK_NAME]")
+
+    elif tool_name == "tg115_list_categories":
+        masked["default_save_path"] = _mask_path(masked.get("default_save_path"))
+        masked["remembered_save_path"] = _mask_path(masked.get("remembered_save_path"))
+        for cat in masked.get("categories") or []:
+            if isinstance(cat, dict):
+                for pm in cat.get("path_map") or []:
+                    if isinstance(pm, dict):
+                        pm["path"] = _mask_path(pm.get("path"))
+
+    elif tool_name == "tg115_list_themes":
+        if masked.get("store_url"):
+            masked["store_url"] = "[MASKED_URL]"
+        for theme in masked.get("themes") or []:
+            _mask_theme_meta_fields(theme)
+
+    elif tool_name == "tg115_activate_theme":
+        _mask_theme_meta_fields(masked.get("theme_meta"))
+
+    elif tool_name == "tg115_list_operation_logs":
+        for item in masked.get("items") or []:
+            if isinstance(item, dict):
+                item["summary"] = _mask_non_empty(item.get("summary"), "[MASKED_DETAIL]")
+                item["detail"] = _mask_non_empty(item.get("detail"), "[MASKED_DETAIL]")
+
+    elif tool_name == "tg115_get_recent_logs":
+        masked["log_path"] = _mask_path(masked.get("log_path"))
+
+    elif tool_name == "tg115_submit_download":
+        masked["save_path"] = _mask_path(masked.get("save_path"))
+        masked["target_display_path"] = _mask_path(masked.get("target_display_path"))
+        masked["custom_folder_name"] = _mask_non_empty(
+            masked.get("custom_folder_name"), "[MASKED_FOLDER]"
+        )
+
+    elif tool_name == "tg115_retry_task_group":
+        if masked.get("message"):
+            masked["message"] = redact_log_privacy(str(masked["message"]))
+
+    return masked
+
+
+# ── Token & Settings Management Helpers (for /api/v1/mcp/*) ──────────────────
+
+def _mask_token_for_display(token: str) -> str:
+    tok = str(token or "").strip()
+    if not tok:
+        return ""
+    if len(tok) <= 10:
+        return f"{tok[:2]}****{tok[-2:]}" if len(tok) >= 4 else "****"
+    prefix_len = 9 if tok.startswith("t115_mcp_") else 8
+    return f"{tok[:prefix_len]}****{tok[-4:]}"
+
+
+def get_effective_mcp_token(mcp_cfg: Optional[Dict] = None) -> Tuple[str, bool]:
+    """Return `(effective_token, using_web_api_key)` without mutating uninitialized config."""
+    if not is_system_initialized():
+        return "", True
+    cfg = mcp_cfg if isinstance(mcp_cfg, dict) else get_mcp_config()
+    custom = str(cfg.get("token") or "").strip()
+    if custom:
+        return custom, False
+    return str(get_api_key() or "").strip(), True
+
+
+def get_mcp_settings_payload() -> Dict[str, Any]:
+    """Build complete MCP settings & tool catalog summary for Web console (`/api/v1/mcp/settings`)."""
+    cfg = get_mcp_config()
+    mode = cfg["mode"]
+    effective_token, using_web_api_key = get_effective_mcp_token(cfg)
+    has_custom_token = not using_web_api_key
+
+    tools_summary: List[Dict[str, Any]] = []
+    read_only_count = 0
+    write_count = 0
+    exposed_count = 0
+
+    for tool in MCP_TOOLS:
+        is_ro = bool(tool["annotations"]["readOnlyHint"])
+        is_dest = bool(tool["annotations"]["destructiveHint"])
+        is_exposed = is_ro or (mode == "full")
+        if is_ro:
+            read_only_count += 1
+        else:
+            write_count += 1
+        if is_exposed:
+            exposed_count += 1
+        tools_summary.append({
+            "name": tool["name"],
+            "title": tool["title"],
+            "description": tool["description"],
+            "read_only": is_ro,
+            "destructive": is_dest,
+            "exposed": is_exposed,
+        })
+
+    return {
+        "enabled": bool(cfg["enabled"]),
+        "mode": mode,
+        "allow_destructive": bool(cfg["allow_destructive"]),
+        "mask_sensitive": bool(cfg["mask_sensitive"]),
+        "has_custom_token": has_custom_token,
+        "token_masked": _mask_token_for_display(effective_token),
+        "effective_token": effective_token,
+        "using_web_api_key": using_web_api_key,
+        "endpoint_path": "/mcp",
+        "icon_path": "/mcp/icon.svg",
+        "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+        "tool_counts": {
+            "total": len(MCP_TOOLS),
+            "read_only": read_only_count,
+            "write": write_count,
+            "exposed": exposed_count,
+        },
+        "tools": tools_summary,
+    }
+
+
+def update_mcp_settings_payload(
+    *,
+    enabled: Optional[bool] = None,
+    mode: Optional[str] = None,
+    allow_destructive: Optional[bool] = None,
+    mask_sensitive: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Validate and atomically update `mcp.*` settings in `config.yaml`."""
+    validated_mode: Optional[str] = None
+    if mode is not None:
+        if not isinstance(mode, str) or mode.strip().lower() not in VALID_MCP_MODES:
+            raise ValueError("mcp.mode 必须为 read_only 或 full")
+        validated_mode = mode.strip().lower()
+
+    def _mut(cfg: Dict) -> None:
+        mcp = cfg.setdefault("mcp", {})
+        if enabled is not None:
+            mcp["enabled"] = bool(enabled)
+        if validated_mode is not None:
+            mcp["mode"] = validated_mode
+        if allow_destructive is not None:
+            mcp["allow_destructive"] = bool(allow_destructive)
+        if mask_sensitive is not None:
+            mcp["mask_sensitive"] = bool(mask_sensitive)
+
+    if any(x is not None for x in (enabled, validated_mode, allow_destructive, mask_sensitive)):
+        update_config_fields(_mut)
+
+    return get_mcp_settings_payload()
+
+
+def rotate_mcp_token_payload(*, use_web_api_key: bool = False) -> Dict[str, Any]:
+    """Generate a new independent `t115_mcp_<40hex>` token, or clear it to reuse `web.api_key`."""
+    new_token = "" if use_web_api_key else f"t115_mcp_{secrets.token_hex(20)}"
+
+    def _mut(cfg: Dict) -> None:
+        cfg.setdefault("mcp", {})["token"] = new_token
+
+    update_config_fields(_mut)
+    return get_mcp_settings_payload()
+
+
+# ── Tool Execution Engine (Runs via `asyncio.to_thread`) ─────────────────────
+
+def _require_non_empty_str(args: Dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise McpToolError("invalid_params", f"参数 {key} 必须为非空字符串")
+    return val.strip()
+
+
+def _parse_int_arg(args: Dict[str, Any], key: str, default: int, *, min_val: int, max_val: int) -> int:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise McpToolError("invalid_params", f"参数 {key} 必须为整数")
+    return max(min_val, min(max_val, val))
+
+
+def _read_recent_logs_sanitized(lines: int, keyword: str, *, mask_sensitive: bool) -> Dict[str, Any]:
+    log_path = get_log_file_path()
+    if not os.path.exists(log_path):
+        return {
+            "exists": False,
+            "file_size": 0,
+            "lines": [],
+            "returned_count": 0,
+            "keyword": keyword,
+            "log_path": log_path,
+        }
+
+    file_size = os.path.getsize(log_path)
+    kw = (keyword or "").strip()
+    kw_lower = kw.lower()
+
+    # When keyword is given, inspect up to last 2000 lines, redact first (anti keyword-oracle), then filter
+    scan_cap = 2000 if kw else lines
+    buf: deque = deque(maxlen=scan_cap)
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            buf.append(raw_line.rstrip("\r\n"))
+
+    sanitized_all = [
+        redact_log_privacy(ln) if mask_sensitive else redact_log_secrets(ln)
+        for ln in buf
+    ]
+    if kw:
+        matched = [ln for ln in sanitized_all if kw_lower in ln.lower()]
+        final_lines = matched[-lines:]
+    else:
+        final_lines = sanitized_all[-lines:]
+
+    return {
+        "exists": True,
+        "file_size": file_size,
+        "lines": final_lines,
+        "returned_count": len(final_lines),
+        "keyword": kw,
+        "log_path": log_path,
+    }
+
+
+def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    mask_sensitive = bool(mcp_cfg.get("mask_sensitive", False))
+
+    if tool_name == "tg115_get_overview":
+        raw_force = args.get("force_refresh", False)
+        if not isinstance(raw_force, bool):
+            raise McpToolError("invalid_params", "参数 force_refresh 必须为布尔值")
+        force_refresh = raw_force
+        status_data = get_status_payload(force=force_refresh)
+        tg_status = tg_bot_manager.get_status()
+        tasks_data = list_unified_tasks_payload("all", limit=100)
+        theme_rt = get_runtime_theme_payload()
+        raw_cp = (getattr(init, "bot_config", None) or {}).get("clean_policy") or {}
+        clean_policy = {
+            "switch": str(raw_cp.get("switch", "on")),
+            "less_than": str(raw_cp.get("less_than", "100M")),
+        }
+        payload: Dict[str, Any] = {
+            "version": status_data.get("version"),
+            "server_time": status_data.get("server_time"),
+            "updated_at": status_data.get("updated_at"),
+            "updated_text": status_data.get("updated_text"),
+            "cached": status_data.get("cached"),
+            "authorized": status_data.get("authorized"),
+            "can_qr_auth": status_data.get("can_qr_auth"),
+            "account": status_data.get("account"),
+            "storage": status_data.get("storage"),
+            "quota": status_data.get("quota"),
+            "tg_bot": tg_status,
+            "clean_policy": clean_policy,
+            "default_save_path": status_data.get("default_save_path"),
+            "remembered_save_path": status_data.get("remembered_save_path"),
+            "auto_retry_enabled": status_data.get("auto_retry_enabled"),
+            "retry_max_wait_hours": status_data.get("retry_max_wait_hours"),
+            "retry_max_wait_label": status_data.get("retry_max_wait_label"),
+            "notify_tg_on_web_download": status_data.get("notify_tg_on_web_download"),
+            "docs_enabled": bool(status_data.get("docs_enabled", False)),
+            "task_queue_summary": tasks_data.get("counts"),
+            "active_theme": {
+                "active_theme": theme_rt.get("active_theme"),
+                "effective_theme": theme_rt.get("effective_theme"),
+                "theme_mode": theme_rt.get("theme_mode"),
+                "title": (theme_rt.get("theme_meta") or {}).get("title"),
+            },
+            "rate_limited": bool(status_data.get("rate_limited")),
+            "error_code": status_data.get("error_code"),
+            "error": status_data.get("error"),
+        }
+
+    elif tool_name == "tg115_list_task_groups":
+        status_arg = str(args.get("status") or "all").strip().lower()
+        if status_arg not in _TASK_STATUS_FILTER_MAP:
+            raise McpToolError(
+                "invalid_params",
+                "status 必须为 all、active、retry、done 或 dead 之一",
+            )
+        limit = _parse_int_arg(args, "limit", 30, min_val=1, max_val=100)
+        res = list_unified_tasks_payload(_TASK_STATUS_FILTER_MAP[status_arg], limit=limit)
+        counts = res.get("counts") or {}
+        payload = {
+            "status": status_arg,
+            "limit": limit,
+            "counts": {
+                "all": counts.get("all", 0),
+                "active": counts.get("run", 0),
+                "retry": counts.get("retry", 0),
+                "done": counts.get("done", 0),
+                "dead": counts.get("fail", 0),
+            },
+            "auto_retry_enabled": res.get("auto_retry_enabled"),
+            "retry_max_wait_hours": res.get("retry_max_wait_hours"),
+            "tasks": res.get("tasks") or [],
+        }
+
+    elif tool_name == "tg115_get_task_group":
+        group_id = _require_non_empty_str(args, "group_id")
+        detail = get_group_detail_payload(group_id, page=1, page_size=200, mode="all")
+        if not detail:
+            raise McpToolError("not_found", f"未找到任务组记录: {group_id}")
+        payload = detail
+
+    elif tool_name == "tg115_list_cloud_tasks":
+        page = _parse_int_arg(args, "page", 1, min_val=1, max_val=10000)
+        raw_force = args.get("force_refresh", False)
+        if not isinstance(raw_force, bool):
+            raise McpToolError("invalid_params", "参数 force_refresh 必须为布尔值")
+        force_refresh = raw_force
+        payload = get_cloud_tasks_payload(page=page, force=force_refresh)
+        if payload.get("rate_limited"):
+            raise RateLimitAPIError(
+                message=payload.get("error"),
+                code=payload.get("error_code"),
+            )
+
+    elif tool_name == "tg115_parse_links":
+        raw_text = args.get("raw_text")
+        if not isinstance(raw_text, str):
+            raise McpToolError("invalid_params", "参数 raw_text 必须为字符串")
+        payload = parse_raw_text_payload(raw_text)
+
+    elif tool_name == "tg115_list_categories":
+        uid = get_effective_user_id()
+        payload = {
+            "default_save_path": get_default_save_path(uid),
+            "remembered_save_path": get_user_last_save_path(uid),
+            "categories": get_categories_list(),
+        }
+
+    elif tool_name == "tg115_list_themes":
+        payload = list_themes_payload()
+
+    elif tool_name == "tg115_list_operation_logs":
+        limit = _parse_int_arg(args, "limit", 30, min_val=1, max_val=200)
+        items = list_recent_operations(limit=limit)
+        payload = {"count": len(items), "items": items}
+
+    elif tool_name == "tg115_get_recent_logs":
+        lines = _parse_int_arg(args, "lines", 100, min_val=1, max_val=500)
+        raw_kw = args.get("keyword")
+        if raw_kw is not None and not isinstance(raw_kw, str):
+            raise McpToolError("invalid_params", "参数 keyword 必须为字符串")
+        payload = _read_recent_logs_sanitized(lines, raw_kw or "", mask_sensitive=mask_sensitive)
+
+    elif tool_name == "tg115_submit_download":
+        raw_text = args.get("raw_text")
+        links = args.get("links")
+        if raw_text is not None and not isinstance(raw_text, str):
+            raise McpToolError("invalid_params", "参数 raw_text 必须为字符串")
+        if links is not None:
+            if not isinstance(links, list) or not all(isinstance(x, str) for x in links):
+                raise McpToolError("invalid_params", "参数 links 必须为字符串数组")
+        save_path = args.get("save_path")
+        if save_path is not None and not isinstance(save_path, str):
+            raise McpToolError("invalid_params", "参数 save_path 必须为字符串")
+        custom_folder_name = args.get("custom_folder_name")
+        if custom_folder_name is not None and not isinstance(custom_folder_name, str):
+            raise McpToolError("invalid_params", "参数 custom_folder_name 必须为字符串")
+        notify_tg = args.get("notify_tg")
+        if notify_tg is not None and not isinstance(notify_tg, bool):
+            raise McpToolError("invalid_params", "参数 notify_tg 必须为布尔值")
+        raw_remember = args.get("remember_path", True)
+        if not isinstance(raw_remember, bool):
+            raise McpToolError("invalid_params", "参数 remember_path 必须为布尔值")
+        remember_path = raw_remember
+
+        res = submit_download_payload(
+            links=links,
+            raw_text=raw_text,
+            save_path=save_path,
+            custom_folder_name=custom_folder_name,
+            notify_tg=notify_tg,
+            remember_path=remember_path,
+        )
+        record_operation(
+            "MCP",
+            "提交离线下载",
+            f"添加 {res['accepted_count']} 条链接 → {res['target_display_path']}",
+            status="ok",
+        )
+        payload = res
+
+    elif tool_name == "tg115_retry_task_group":
+        group_id = _require_non_empty_str(args, "group_id")
+        res = retry_group_payload(group_id)
+        record_operation(
+            "MCP",
+            "手动重试任务组",
+            f"任务组 {group_id}：{res.get('message') or ('成功' if res.get('ok') else '失败')}",
+            status="ok" if res.get("ok") else "warn",
+        )
+        payload = res
+
+    elif tool_name == "tg115_delete_task_group":
+        group_id = _require_non_empty_str(args, "group_id")
+        res = delete_group_payload(group_id)
+        record_operation("MCP", "删除任务记录", f"删除任务组 {group_id}", status="ok")
+        payload = res
+
+    elif tool_name == "tg115_clear_cloud_tasks":
+        flag = args.get("flag")
+        if isinstance(flag, bool) or not isinstance(flag, int) or flag not in (0, 1, 2):
+            raise McpToolError(
+                "invalid_flag",
+                "flag 仅允许 0(已完成记录)、1(全部记录) 或 2(失败任务)；严禁传入 4/5 等删除网盘源文件的危险标记",
+            )
+        res = clear_cloud_tasks_payload(flag)
+        label = {
+            0: "已完成任务记录（不删源文件）",
+            1: "全部任务记录（不删源文件）",
+            2: "失败任务",
+        }[flag]
+        record_operation(
+            "MCP",
+            "清空115云端任务",
+            f"清空云端{label}",
+            status="ok" if res.get("ok") else "error",
+        )
+        payload = res
+
+    elif tool_name == "tg115_delete_cloud_task":
+        info_hash = _require_non_empty_str(args, "info_hash")
+        raw_del_src = args.get("delete_source", False)
+        if not isinstance(raw_del_src, bool):
+            raise McpToolError("invalid_params", "参数 delete_source 必须为布尔值（true 或 false）")
+        del_src = raw_del_src
+        if del_src and not bool(mcp_cfg.get("allow_destructive", False)):
+            record_operation(
+                "MCP",
+                "拒绝删除云端源文件",
+                f"任务 {info_hash[:12]}... 请求 delete_source=true，但 mcp.allow_destructive 未开启",
+                status="warn",
+            )
+            raise McpToolError(
+                "destructive_disabled",
+                "当前未开启破坏性操作权限（mcp.allow_destructive=false），已拒绝同时删除 115 网盘源文件；"
+                "如需放行请在 Web 设置页显式开启 allow_destructive",
+            )
+        res = delete_cloud_task_payload(info_hash, del_src)
+        mode_text = "含源文件" if del_src else "仅删记录"
+        record_operation(
+            "MCP",
+            "删除115云端任务",
+            f"{info_hash[:12]}...（{mode_text}）",
+            status="ok" if res.get("ok") else "error",
+        )
+        payload = res
+
+    elif tool_name == "tg115_activate_theme":
+        theme_id = _require_non_empty_str(args, "theme_id")
+        res = activate_theme_payload(theme_id)
+        title = (res.get("theme_meta") or {}).get("title") or theme_id
+        record_operation(
+            "MCP",
+            "切换Web皮肤",
+            f"切换至皮肤「{title}」({res['active_theme']})",
+            status="ok",
+        )
+        payload = res
+
+    else:
+        raise McpToolError("unknown_tool", f"未知 MCP 工具: {tool_name}")
+
+    return _mask_tool_payload(tool_name, payload) if mask_sensitive else payload
+
+
+# ── JSON-RPC 2.0 Helpers & Request Handling ──────────────────────────────────
+
+def _jsonrpc_success(msg_id: Any, result: Any) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def _jsonrpc_error(msg_id: Any, code: int, message: str, data: Any = None) -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": msg_id, "error": err}
+
+
+def _extract_mcp_bearer_or_key(request: Request) -> str:
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header:
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    api_key_header = (request.headers.get("X-API-Key") or "").strip()
+    if api_key_header:
+        return api_key_header
+    return ""
+
+
+_VALID_FORWARDED_HOST_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$"
+)
+
+
+def _is_valid_forwarded_host(raw_host: str) -> bool:
+    if not raw_host or len(raw_host) > 255 or not _VALID_FORWARDED_HOST_RE.fullmatch(raw_host):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(f"https://{raw_host}")
+        if not parsed.hostname:
+            return False
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_request_origin(request: Request) -> str:
+    fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if fwd_proto in ("http", "https") and _is_valid_forwarded_host(fwd_host):
+        return f"{fwd_proto}://{fwd_host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _json_response(
+    payload: Any,
+    *,
+    status_code: int = 200,
+    protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+    cors_headers: Optional[Dict[str, str]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Response:
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "MCP-Protocol-Version": protocol_version,
+    }
+    if cors_headers:
+        headers.update(cors_headers)
+    if extra_headers:
+        headers.update(extra_headers)
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False),
+        status_code=status_code,
+        headers=headers,
+    )
+
+
+async def _handle_single_rpc_message(
+    msg: Any,
+    *,
+    request: Request,
+    mcp_cfg: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Process one JSON-RPC 2.0 message. Returns `(response_dict_or_None, negotiated_protocol_version)`."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        msg_id = msg.get("id") if isinstance(msg, dict) else None
+        return _jsonrpc_error(msg_id, -32600, "Invalid JSON-RPC 2.0 request"), None
+
+    method = msg["method"]
+    is_notification = ("id" not in msg) or method.startswith("notifications/")
+    if is_notification:
+        return None, None
+
+    msg_id = msg.get("id")
+    params = msg.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return _jsonrpc_error(msg_id, -32602, "JSON-RPC params must be an object"), None
+
+    if method == "initialize":
+        requested = str(params.get("protocolVersion") or "").strip()
+        negotiated = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        mask_sensitive = bool(mcp_cfg.get("mask_sensitive", False))
+        icon_src = "/mcp/icon.svg" if mask_sensitive else f"{_resolve_request_origin(request)}/mcp/icon.svg"
+        mode = mcp_cfg["mode"]
+        result = {
+            "protocolVersion": negotiated,
+            "capabilities": {
+                "tools": {"listChanged": False},
+            },
+            "serverInfo": {
+                "name": "telegram-115bot-mcp",
+                "title": "Telegram-115Bot MCP",
+                "version": BOT_VERSION,
+                "icons": [
+                    {
+                        "src": icon_src,
+                        "mimeType": "image/svg+xml",
+                        "sizes": ["any"],
+                    }
+                ],
+            },
+            "instructions": (
+                f"Connected to Telegram-115Bot MCP ({mode} mode). "
+                "Start with tg115_get_overview, tg115_list_task_groups, or tg115_list_cloud_tasks. "
+                "Use tg115_parse_links to dry-run links before calling tg115_submit_download. "
+                "Cloud task clearing only permits safe record-only flags (0/1/2); "
+                "deleting cloud source files requires mcp.allow_destructive=true."
+            ),
+        }
+        return _jsonrpc_success(msg_id, result), negotiated
+
+    if method == "ping":
+        return _jsonrpc_success(msg_id, {}), None
+
+    if method == "tools/list":
+        is_full = mcp_cfg["mode"] == "full"
+        visible = [
+            {
+                "name": t["name"],
+                "title": t["title"],
+                "description": t["description"],
+                "annotations": dict(t["annotations"]),
+                "inputSchema": t["inputSchema"],
+            }
+            for t in MCP_TOOLS
+            if is_full or t["annotations"]["readOnlyHint"]
+        ]
+        return _jsonrpc_success(msg_id, {"tools": visible}), None
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "").strip()
+        tool_def = _MCP_TOOLS_BY_NAME.get(tool_name)
+        if not tool_def:
+            return _jsonrpc_error(msg_id, -32602, f"Unknown tool: {tool_name}"), None
+
+        tool_args = params.get("arguments")
+        if tool_args is None:
+            tool_args = {}
+        elif not isinstance(tool_args, dict):
+            return _jsonrpc_error(msg_id, -32602, "Tool arguments must be a JSON object"), None
+
+        if (not tool_def["annotations"]["readOnlyHint"]) and mcp_cfg["mode"] != "full":
+            err_payload = {
+                "error": "read_only_mode",
+                "message": f"当前 MCP 处于只读模式（read_only），禁止调用写操作工具「{tool_name}」",
+            }
+            return _jsonrpc_success(
+                msg_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, indent=2)}],
+                    "structuredContent": err_payload,
+                    "isError": True,
+                },
+            ), None
+
+        try:
+            output = await asyncio.to_thread(_execute_tool_sync, tool_name, tool_args, mcp_cfg)
+            return _jsonrpc_success(
+                msg_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False, indent=2)}],
+                    "structuredContent": output,
+                    "isError": False,
+                },
+            ), None
+        except RateLimitAPIError as e:
+            err_payload = {"error": "rate_limited", "code": e.code, "message": str(e)}
+        except McpToolError as e:
+            err_payload = {"error": e.code, "message": e.message}
+        except (ThemeNotFoundError, ThemeProtectionError) as e:
+            err_payload = {"error": "theme_error", "message": str(e)}
+        except ValueError as e:
+            err_payload = {"error": "invalid_params", "message": str(e)}
+        except RuntimeError as e:
+            err_payload = {"error": "service_unavailable", "message": str(e)}
+        except Exception as e:
+            if init.logger:
+                init.logger.error(f"MCP 工具执行异常 ({tool_name}): {redact_log_secrets(str(e))}")
+            err_payload = {"error": "execution_failed", "message": "工具执行发生内部错误，请查看服务端日志"}
+
+        sanitizer = redact_log_privacy if bool(mcp_cfg.get("mask_sensitive", False)) else redact_log_secrets
+        if isinstance(err_payload.get("message"), str):
+            err_payload["message"] = sanitizer(err_payload["message"])
+
+        return _jsonrpc_success(
+            msg_id,
+            {
+                "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, indent=2)}],
+                "structuredContent": err_payload,
+                "isError": True,
+            },
+        ), None
+
+    return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}"), None
+
+
+# ── FastAPI HTTP Endpoints (`/mcp` & `/mcp/icon.svg`) ────────────────────────
+
+@mcp_router.api_route("/mcp/icon.svg", methods=["GET", "HEAD", "OPTIONS"], include_in_schema=False)
+async def mcp_icon_endpoint(request: Request):
+    method = request.method.upper()
+    cors_headers = _build_mcp_cors_headers(request)
+    if method == "OPTIONS":
+        return Response(status_code=204, headers=cors_headers)
+    headers = {
+        "Content-Type": "image/svg+xml; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+        "X-Content-Type-Options": "nosniff",
+        **cors_headers,
+    }
+    if method == "HEAD":
+        return Response(content=b"", status_code=200, headers=headers)
+    return Response(content=MCP_SERVER_ICON_SVG, status_code=200, headers=headers)
+
+
+@mcp_router.get("/mcp", include_in_schema=False)
+async def mcp_get_not_allowed(request: Request):
+    return _json_response(
+        _jsonrpc_error(None, -32000, "Stateless MCP endpoint: use POST for JSON-RPC messages"),
+        status_code=405,
+        cors_headers=_build_mcp_cors_headers(request),
+        extra_headers={"Allow": "POST, OPTIONS, DELETE"},
+    )
+
+
+@mcp_router.delete("/mcp", include_in_schema=False)
+async def mcp_delete_session(request: Request):
+    return Response(status_code=204, headers=_build_mcp_cors_headers(request))
+
+
+@mcp_router.options("/mcp", include_in_schema=False)
+async def mcp_options_cors(request: Request):
+    return Response(status_code=204, headers=_build_mcp_cors_headers(request))
+
+
+@mcp_router.post("/mcp", include_in_schema=False)
+async def mcp_post_rpc(request: Request):
+    req_proto = (request.headers.get("MCP-Protocol-Version") or "").strip()
+    protocol_version = req_proto if req_proto in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+    cors_headers = _build_mcp_cors_headers(request)
+
+    if not is_system_initialized():
+        return _json_response(
+            _jsonrpc_error(None, -32000, "System is not initialized"),
+            status_code=503,
+            protocol_version=protocol_version,
+            cors_headers=cors_headers,
+        )
+
+    mcp_cfg = get_mcp_config()
+    if not mcp_cfg.get("enabled", True):
+        return _json_response(
+            _jsonrpc_error(None, -32000, "MCP service is disabled"),
+            status_code=503,
+            protocol_version=protocol_version,
+            cors_headers=cors_headers,
+        )
+
+    client_ip = extract_client_ip(request)
+    retry_after = check_mcp_auth_rate_limit(client_ip)
+    if retry_after is not None:
+        return _json_response(
+            _jsonrpc_error(None, -32001, f"Too many authentication failures; retry after {retry_after}s"),
+            status_code=429,
+            protocol_version=protocol_version,
+            cors_headers=cors_headers,
+            extra_headers={"Retry-After": str(retry_after)},
+        )
+
+    provided_token = _extract_mcp_bearer_or_key(request)
+    expected_token, _ = await asyncio.to_thread(get_effective_mcp_token, mcp_cfg)
+    if not provided_token or not expected_token or not hmac.compare_digest(provided_token, expected_token):
+        locked_for = record_mcp_auth_failure(client_ip)
+        if locked_for is not None:
+            try:
+                record_operation(
+                    "MCP",
+                    "MCP 鉴权防爆破锁定",
+                    f"客户端 {client_ip} 连续 MCP 鉴权失败，已临时锁定 {locked_for} 秒",
+                    status="warn",
+                )
+            except Exception:
+                pass
+        return _json_response(
+            _jsonrpc_error(None, -32001, "Unauthorized: invalid or missing MCP token"),
+            status_code=401,
+            protocol_version=protocol_version,
+            cors_headers=cors_headers,
+            extra_headers={"WWW-Authenticate": 'Bearer realm="Telegram-115Bot MCP"'},
+        )
+
+    clear_mcp_auth_failures(client_ip)
+
+    # Enforce strict 2 MB body size cap before full buffering
+    content_length_raw = request.headers.get("Content-Length")
+    if content_length_raw is not None:
+        try:
+            if int(content_length_raw) > MAX_MCP_BODY_BYTES:
+                return _json_response(
+                    _jsonrpc_error(None, -32700, "Payload too large (max 2MB)"),
+                    status_code=413,
+                    protocol_version=protocol_version,
+                    cors_headers=cors_headers,
+                )
+        except ValueError:
+            pass
+
+    body_buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        body_buf.extend(chunk)
+        if len(body_buf) > MAX_MCP_BODY_BYTES:
+            return _json_response(
+                _jsonrpc_error(None, -32700, "Payload too large (max 2MB)"),
+                status_code=413,
+                protocol_version=protocol_version,
+                cors_headers=cors_headers,
+            )
+
+    if not body_buf:
+        return _json_response(
+            _jsonrpc_error(None, -32700, "Empty JSON-RPC body"),
+            status_code=400,
+            protocol_version=protocol_version,
+            cors_headers=cors_headers,
+        )
+
+    try:
+        payload = json.loads(body_buf.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _json_response(
+            _jsonrpc_error(None, -32700, "Parse error"),
+            status_code=400,
+            protocol_version=protocol_version,
+            cors_headers=cors_headers,
+        )
+
+    if isinstance(payload, list):
+        if len(payload) == 0:
+            return _json_response(
+                _jsonrpc_error(None, -32600, "Empty batch"),
+                status_code=400,
+                protocol_version=protocol_version,
+                cors_headers=cors_headers,
+            )
+        if len(payload) > MAX_MCP_BATCH_SIZE:
+            return _json_response(
+                _jsonrpc_error(None, -32600, f"Batch size exceeds maximum limit ({MAX_MCP_BATCH_SIZE})"),
+                status_code=400,
+                protocol_version=protocol_version,
+                cors_headers=cors_headers,
+            )
+        responses: List[Dict[str, Any]] = []
+        negotiated_ver = protocol_version
+        for item in payload:
+            resp_obj, item_ver = await _handle_single_rpc_message(
+                item, request=request, mcp_cfg=mcp_cfg
+            )
+            if item_ver:
+                negotiated_ver = item_ver
+            if resp_obj is not None:
+                responses.append(resp_obj)
+        if not responses:
+            return Response(
+                status_code=202,
+                headers={"MCP-Protocol-Version": negotiated_ver, **cors_headers},
+            )
+        return _json_response(
+            responses,
+            status_code=200,
+            protocol_version=negotiated_ver,
+            cors_headers=cors_headers,
+        )
+
+    resp_obj, negotiated_ver = await _handle_single_rpc_message(
+        payload, request=request, mcp_cfg=mcp_cfg
+    )
+    effective_ver = negotiated_ver or protocol_version
+    if resp_obj is None:
+        return Response(
+            status_code=202,
+            headers={"MCP-Protocol-Version": effective_ver, **cors_headers},
+        )
+    return _json_response(
+        resp_obj,
+        status_code=200,
+        protocol_version=effective_ver,
+        cors_headers=cors_headers,
+    )

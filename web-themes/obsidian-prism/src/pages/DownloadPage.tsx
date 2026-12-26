@@ -1,0 +1,771 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  Upload,
+  Link2,
+  CheckSquare,
+  Square,
+  Folder,
+  Send,
+  Loader2,
+  FileText,
+  Trash2,
+  SlidersHorizontal,
+  Check,
+  AlertTriangle,
+  QrCode,
+  KeyRound,
+  Info,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { motion } from 'motion/react'
+import {
+  api,
+  getCachedStatus,
+  setCachedStatus,
+  type CategoryFolder,
+  type ParsedLink,
+} from '@shared/api/client'
+import {
+  scrollToSettingAnchor,
+  type RouteTab,
+  type SettingsSection,
+  type TaskFilter,
+} from '@shared/hooks/useUrlRouter'
+import {
+  maskAccount,
+  maskLink,
+  maskPath,
+  maskResourceName,
+  maskText,
+  usePrivacyMode,
+} from '@shared/hooks/usePrivacyMode'
+import { CollapsiblePanel } from '@shared/components/CollapsiblePanel'
+import { ThemedCheckbox } from '@shared/components/ThemedCheckbox'
+
+interface Props {
+  onNavigate: (
+    tab: RouteTab,
+    section?: SettingsSection,
+    replace?: boolean,
+    taskFilter?: TaskFilter,
+  ) => void
+  onRequestQrAuth?: () => void
+}
+
+export default function DownloadPage({ onNavigate, onRequestQrAuth }: Props) {
+  const { privacyMode } = usePrivacyMode()
+  const cachedStatus = getCachedStatus()
+
+  const [authorized, setAuthorized] = useState<boolean | null>(
+    cachedStatus ? Boolean(cachedStatus.authorized) : null,
+  )
+  const [canQrAuth, setCanQrAuth] = useState<boolean>(
+    cachedStatus?.can_qr_auth !== false,
+  )
+  const [rawText, setRawText] = useState('')
+  const [parsedLinks, setParsedLinks] = useState<ParsedLink[]>([])
+  const [selectedIndexes, setSelectedIndexes] = useState<Set<number>>(new Set())
+  const [sourceLabel, setSourceLabel] = useState('')
+  const [folderName, setFolderName] = useState('')
+  const [suggestedFolderDetected, setSuggestedFolderDetected] = useState(false)
+  const [quotaWarning, setQuotaWarning] = useState<string | null>(null)
+  const [quotaSnapshot, setQuotaSnapshot] = useState<{
+    total: number
+    used: number
+    surplus: number
+  } | null>(null)
+
+  const [savePath, setSavePath] = useState(cachedStatus?.default_save_path || '')
+  const [categories, setCategories] = useState<CategoryFolder[]>(
+    cachedStatus?.categories || [],
+  )
+  const [notifyTg, setNotifyTg] = useState(
+    cachedStatus ? Boolean(cachedStatus.notify_tg_on_web_download) : true,
+  )
+  const [rememberPath, setRememberPath] = useState(true)
+
+  // Separated parsing states: parsing text never illuminates file dropzone
+  const [parsingFile, setParsingFile] = useState(false)
+  const [parsingText, setParsingText] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const userEditedPathRef = useRef(false)
+
+  useEffect(() => {
+    let active = true
+    api
+      .status()
+      .then((st) => {
+        if (!active) return
+        setCachedStatus(st)
+        setAuthorized(Boolean(st.authorized))
+        setCanQrAuth(st.can_qr_auth !== false)
+        // Only backfill default path when user hasn't manually edited or picked one
+        if (!userEditedPathRef.current && st.default_save_path) {
+          setSavePath(st.default_save_path)
+        }
+        setCategories(st.categories || [])
+        setNotifyTg(Boolean(st.notify_tg_on_web_download))
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const applyParsedResult = (
+    links: ParsedLink[],
+    suggestedFolder: string,
+    label: string,
+    warning?: string | null,
+    quota?: { total: number; used: number; surplus: number } | null,
+  ) => {
+    setParsedLinks(links)
+    setSelectedIndexes(new Set(links.map((l) => l.index)))
+    setSourceLabel(label)
+    setQuotaWarning(warning || null)
+    setQuotaSnapshot(quota || null)
+    if (suggestedFolder) {
+      setFolderName(suggestedFolder)
+      setSuggestedFolderDetected(true)
+    } else {
+      setSuggestedFolderDetected(false)
+    }
+  }
+
+  const handleFileSelected = async (file: File) => {
+    if (parsingFile) return
+    setParsingFile(true)
+    try {
+      const res = await api.parseFile(file)
+      if (!res.links || res.links.length === 0) {
+        toast.error(`${res.doc_kind || '文件'} 中未检测到有效下载链接`)
+        return
+      }
+      applyParsedResult(
+        res.links,
+        res.suggested_folder_name || '',
+        `${res.doc_kind || '文件'} · ${res.file_name || file.name}`,
+        res.quota_warning,
+        res.quota,
+      )
+      toast.success(`已识别 ${res.link_count} 个有效链接，确认勾选后即可投递`)
+    } catch (err: any) {
+      toast.error(err?.message || '文件解析失败')
+    } finally {
+      setParsingFile(false)
+    }
+  }
+
+  const handleParseText = async () => {
+    if (parsingText) return
+    if (!rawText.trim()) {
+      toast.error('请先粘贴包含链接的文本')
+      return
+    }
+    setParsingText(true)
+    try {
+      const res = await api.parseText(rawText)
+      if (!res.links || res.links.length === 0) {
+        toast.error('未从文本中识别到 magnet / ed2k / thunder / torrent 链接')
+        return
+      }
+      applyParsedResult(
+        res.links,
+        res.suggested_folder_name || '',
+        '文本解析',
+        res.quota_warning,
+        res.quota,
+      )
+      toast.success(`已识别 ${res.link_count} 个链接`)
+    } catch (err: any) {
+      toast.error(err?.message || '文本解析失败')
+    } finally {
+      setParsingText(false)
+    }
+  }
+
+  const toggleIndex = (idx: number) => {
+    setSelectedIndexes((prev) => {
+      const next = new Set(prev)
+      if (next.has(idx)) next.delete(idx)
+      else next.add(idx)
+      return next
+    })
+  }
+
+  const toggleAll = () => {
+    if (selectedIndexes.size === parsedLinks.length) {
+      setSelectedIndexes(new Set())
+    } else {
+      setSelectedIndexes(new Set(parsedLinks.map((l) => l.index)))
+    }
+  }
+
+  const clearParsed = () => {
+    setParsedLinks([])
+    setSelectedIndexes(new Set())
+    setSourceLabel('')
+    setFolderName('')
+    setSuggestedFolderDetected(false)
+    setQuotaWarning(null)
+    setQuotaSnapshot(null)
+  }
+
+  const handleSubmit = async () => {
+    if (submitting) return
+    const chosenLinks =
+      parsedLinks.length > 0
+        ? parsedLinks.filter((l) => selectedIndexes.has(l.index)).map((l) => l.link)
+        : undefined
+
+    if (parsedLinks.length > 0 && (!chosenLinks || chosenLinks.length === 0)) {
+      toast.error('请至少勾选 1 个有效链接')
+      return
+    }
+    if (parsedLinks.length === 0 && !rawText.trim()) {
+      toast.error('请粘贴链接或拖拽上传链接文件')
+      return
+    }
+
+    setSubmitting(true)
+    try {
+      const res = await api.submitDownload({
+        links: chosenLinks,
+        raw_text: parsedLinks.length === 0 ? rawText : undefined,
+        save_path: savePath.trim() || undefined,
+        custom_folder_name: folderName.trim() || undefined,
+        notify_tg: notifyTg,
+        remember_path: rememberPath,
+      })
+      toast.success(`已添加 ${res.accepted_count} 个任务至 ${maskPath(res.target_display_path, privacyMode)}`)
+      setRawText('')
+      clearParsed()
+      onNavigate('tasks')
+    } catch (err: any) {
+      toast.error(err?.message || '提交下载失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const flatFolders = categories.flatMap((cat) =>
+    (cat.path_map || []).map((pm) => {
+      const catLabel = privacyMode ? maskAccount(cat.display_name) : cat.display_name
+      const subLabel = privacyMode ? maskAccount(pm.name) : pm.name
+      return {
+        category: catLabel,
+        name: pm.name && pm.name !== cat.display_name ? subLabel : catLabel,
+        label: catLabel + (pm.name && pm.name !== cat.display_name ? ` / ${subLabel}` : ''),
+        path: pm.path,
+      }
+    }),
+  )
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+      className="space-y-6 max-w-[920px]"
+    >
+      <div>
+        <h1 className="text-xl sm:text-2xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+          添加离线下载
+        </h1>
+        <p className="text-xs mt-1 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+          拖拽链接文件或粘贴磁力 / ed2k / 迅雷 / 种子文本，自动识别分类目录并投递至 115 云端
+        </p>
+      </div>
+
+      {/* Prominent 115 Unauthorized Guard Banner */}
+      {authorized === false && (
+        <div
+          role="alert"
+          className="rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs leading-relaxed"
+          style={{
+            backgroundColor: 'var(--danger-soft)',
+            border: '1px solid var(--danger-border)',
+            color: 'var(--danger)',
+          }}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                115 账号尚未授权，暂时无法提交云端离线下载
+              </div>
+              <div style={{ color: 'var(--text-secondary)' }}>
+                {canQrAuth
+                  ? '请先完成手机 115 App 扫码授权，授权成功后即可立即投递下载任务。'
+                  : '当前尚未配置 115 开放平台 AppID，请先前往「核心凭证」填写 AppID 再扫码绑定。'}
+              </div>
+            </div>
+          </div>
+          {canQrAuth ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (onRequestQrAuth) {
+                  onRequestQrAuth()
+                } else {
+                  onNavigate('dashboard')
+                }
+              }}
+              className="prism-btn-secondary h-8 px-3.5 rounded-xl text-xs inline-flex items-center gap-1.5 shrink-0"
+            >
+              <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              前往 115 扫码授权
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onNavigate('settings', 'core')
+                scrollToSettingAnchor('app-id-115')
+              }}
+              className="prism-btn-secondary h-8 px-3.5 rounded-xl text-xs inline-flex items-center gap-1.5 shrink-0"
+            >
+              <KeyRound className="w-3.5 h-3.5" style={{ color: 'var(--warning)' }} />
+              前往配置 115 AppID
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* File Dropzone (guarded strictly by parsingFile) */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault()
+          if (!parsingFile) setDragOver(true)
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDragOver(false)
+          if (parsingFile) return
+          const f = e.dataTransfer.files?.[0]
+          if (f) void handleFileSelected(f)
+        }}
+        onClick={() => {
+          if (!parsingFile) fileInputRef.current?.click()
+        }}
+        role="button"
+        tabIndex={parsingFile ? -1 : 0}
+        aria-disabled={parsingFile}
+        onKeyDown={(e) => {
+          if (parsingFile) return
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            fileInputRef.current?.click()
+          }
+        }}
+        className={`rounded-2xl border-2 border-dashed p-6 sm:p-8 text-center transition-colors ${
+          parsingFile ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'
+        }`}
+        style={{
+          backgroundColor: dragOver ? 'var(--accent-soft)' : 'var(--bg-surface)',
+          borderColor: dragOver ? 'var(--accent)' : 'var(--border-control)',
+        }}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          disabled={parsingFile}
+          accept=".txt,.csv,.html,.htm,.xlsx,.xlsm,.xls,.torrent"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0]
+            if (f) void handleFileSelected(f)
+            e.target.value = ''
+          }}
+        />
+        <div className="flex flex-col items-center gap-2.5">
+          <div
+            className="w-12 h-12 rounded-2xl flex items-center justify-center"
+            style={{
+              backgroundColor: 'var(--accent-soft)',
+              color: 'var(--accent)',
+              border: '1px solid var(--accent-border)',
+            }}
+          >
+            {parsingFile ? (
+              <Loader2 data-loading-spinner="true" className="w-6 h-6 animate-spin" />
+            ) : (
+              <Upload className="w-5 h-5" />
+            )}
+          </div>
+          <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+            {parsingFile ? '正在解析上传的链接文件…' : '点击选择或将文件拖拽至此处'}
+          </div>
+          <div className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            支持 .txt · .csv · .html/.htm · .xlsx/.xlsm/.xls · .torrent，解析后支持逐条勾选预览
+          </div>
+        </div>
+      </div>
+
+      {/* Multi-line Link Input */}
+      <section className="prism-card prism-card-accent rounded-2xl space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label
+            htmlFor="download-raw-links"
+            className="text-sm font-semibold flex items-center gap-2"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            <Link2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+            粘贴磁力 / 批量链接文本
+          </label>
+          <button
+            type="button"
+            onClick={() => void handleParseText()}
+            disabled={parsingText || !rawText.trim() || privacyMode}
+            className="prism-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+          >
+            {parsingText && (
+              <Loader2
+                data-loading-spinner="true"
+                className="w-3.5 h-3.5 animate-spin shrink-0"
+                style={{ color: 'var(--accent)' }}
+              />
+            )}
+            <span>{parsingText ? '解析中…' : '智能识别预览'}</span>
+          </button>
+        </div>
+        <textarea
+          id="download-raw-links"
+          rows={5}
+          value={privacyMode ? (rawText.trim() ? maskText(rawText) : '') : rawText}
+          readOnly={privacyMode}
+          onChange={(e) => {
+            if (!privacyMode) setRawText(e.target.value)
+          }}
+          placeholder={
+            privacyMode
+              ? '隐私脱敏模式已开启：链接文本已隐藏并锁定编辑（关闭顶栏隐私开关后可输入）'
+              : '粘贴 magnet:? / ed2k:// / thunder:// / .torrent 链接\n支持多行混合粘贴，首尾非链接标题行会自动提取为子目录名'
+          }
+          className="prism-input p-3.5 text-base sm:text-xs font-mono leading-relaxed resize-y"
+        />
+        <p className="text-xs leading-relaxed flex items-start gap-1.5" style={{ color: 'var(--text-secondary)' }}>
+          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+          <span>
+            <strong>直投 vs. 预览：</strong>
+            粘贴后可直接点底部「提交离线下载」一键全量投递；若需挑拣特定链接或核对自动提取的子目录名，请先点右上角「智能识别预览」。
+          </span>
+        </p>
+      </section>
+
+      {/* Parsed Preview Selection */}
+      {parsedLinks.length > 0 && (
+        <section
+          className="prism-card rounded-2xl space-y-3.5"
+          style={{ borderColor: 'var(--accent-border)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+              <FileText className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              <span className="tabular-nums">已识别 {parsedLinks.length} 条链接</span>
+              <span className="text-xs font-normal" style={{ color: 'var(--text-secondary)' }}>
+                {privacyMode ? maskResourceName(sourceLabel) : sourceLabel}
+              </span>
+              {quotaSnapshot && (
+                <span
+                  className="text-xs font-normal px-2 py-0.5 rounded-full tabular-nums"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-control)',
+                  }}
+                >
+                  剩余离线配额 {quotaSnapshot.surplus} / {quotaSnapshot.total}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleAll}
+                className="prism-btn-secondary h-8 px-2.5 rounded-lg text-xs tabular-nums"
+              >
+                {selectedIndexes.size === parsedLinks.length ? '取消全选' : '全选'} ({selectedIndexes.size}/{parsedLinks.length})
+              </button>
+              <button
+                type="button"
+                data-touch-target="true"
+                onClick={clearParsed}
+                className="h-8 w-8 rounded-lg inline-flex items-center justify-center cursor-pointer transition-transform active:scale-[0.95]"
+                style={{ color: 'var(--danger)' }}
+                title="清空预览"
+                aria-label="清空解析预览"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Quota / Rate-limit warning from ParseResult */}
+          {quotaWarning && (
+            <div
+              role="alert"
+              className="rounded-xl px-3.5 py-2.5 text-xs leading-relaxed flex items-start gap-2"
+              style={{
+                backgroundColor: 'var(--warning-soft)',
+                border: '1px solid var(--warning-border)',
+                color: 'var(--warning)',
+              }}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span style={{ color: 'var(--text-primary)' }}>{quotaWarning}</span>
+            </div>
+          )}
+
+          {/* Direct Main-Area Subfolder Editor when suggested_folder_name is detected */}
+          {(suggestedFolderDetected || folderName.trim()) && (
+            <div
+              className="rounded-xl p-3 space-y-1.5"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <label
+                htmlFor="download-inline-subfolder"
+                className="block text-xs font-medium"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                本次批量下载子目录名{suggestedFolderDetected ? '（已从文本/文件名自动识别，可直接编辑）' : ''}
+              </label>
+              <input
+                id="download-inline-subfolder"
+                type="text"
+                value={privacyMode ? maskResourceName(folderName) : folderName}
+                readOnly={privacyMode}
+                onChange={(e) => {
+                  if (!privacyMode) setFolderName(e.target.value)
+                }}
+                placeholder={privacyMode ? '••••••（隐私脱敏模式已锁定）' : '留空则直接放入目标目录'}
+                className="prism-input h-9 px-3 text-base sm:text-xs"
+              />
+            </div>
+          )}
+
+          <div
+            className="max-h-64 overflow-y-auto rounded-xl divide-y"
+            style={{
+              backgroundColor: 'var(--bg-subtle)',
+              border: '1px solid var(--border-subtle)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            {parsedLinks.map((item) => {
+              const checked = selectedIndexes.has(item.index)
+              return (
+                <div
+                  key={item.index}
+                  role="checkbox"
+                  aria-checked={checked}
+                  tabIndex={0}
+                  onClick={() => toggleIndex(item.index)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      toggleIndex(item.index)
+                    }
+                  }}
+                  className="flex items-start gap-3 p-3 cursor-pointer transition-colors prism-row-hover"
+                  style={{
+                    backgroundColor: checked ? 'var(--accent-soft)' : 'transparent',
+                    opacity: checked ? 1 : 0.62,
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {checked ? (
+                    <CheckSquare className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+                  ) : (
+                    <Square className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--text-muted)' }} />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="text-xs font-medium uppercase px-1.5 py-0.2 rounded shrink-0"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--text-secondary)',
+                          border: '1px solid var(--border-control)',
+                        }}
+                      >
+                        {item.kind}
+                      </span>
+                      <span className="text-xs font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                        {privacyMode ? maskResourceName(item.display_name) : item.display_name}
+                      </span>
+                    </div>
+                    <div className="text-xs font-mono truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      {privacyMode ? maskLink(item.link) : item.link}
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Target Directory Radio Cards */}
+      <section className="prism-card rounded-2xl space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+            <Folder className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+            目标保存目录
+          </h2>
+          {folderName.trim() && (
+            <span
+              className="text-xs font-mono px-2.5 py-0.5 rounded-full truncate max-w-[280px]"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent)',
+                border: '1px solid var(--accent-border)',
+              }}
+            >
+              子目录：{privacyMode ? maskResourceName(folderName.trim()) : folderName.trim()}
+            </span>
+          )}
+        </div>
+
+        {flatFolders.length > 0 && (
+          <div
+            role="radiogroup"
+            aria-label="选择分类目录"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"
+          >
+            {flatFolders.map((f) => {
+              const active = savePath === f.path
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => {
+                    userEditedPathRef.current = true
+                    setSavePath(f.path)
+                  }}
+                  className="text-left rounded-xl px-3.5 py-3 cursor-pointer transition-[background-color,border-color,transform] duration-150 active:scale-[0.98] flex items-start justify-between gap-2"
+                  style={{
+                    backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                    border: `1px solid ${active ? 'var(--accent-border)' : 'var(--border-control)'}`,
+                  }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                      {f.label}
+                    </div>
+                    <div className="text-xs font-mono truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                      {privacyMode ? maskPath(f.path) : f.path}
+                    </div>
+                  </div>
+                  {active && <Check className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />}
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <label htmlFor="download-save-path" className="block text-xs" style={{ color: 'var(--text-secondary)' }}>
+            自定义 115 保存路径（默认带入上次记忆路径{privacyMode ? ' · 隐私模式下已脱敏并锁定编辑' : ''}）
+          </label>
+          <input
+            id="download-save-path"
+            type="text"
+            value={privacyMode ? maskPath(savePath) : savePath}
+            readOnly={privacyMode}
+            onChange={(e) => {
+              if (!privacyMode) {
+                userEditedPathRef.current = true
+                setSavePath(e.target.value)
+              }
+            }}
+            placeholder={privacyMode ? '/•••/•••（隐私脱敏模式已锁定）' : '/影视/电影/外语电影'}
+            className="prism-input h-10 px-3.5 text-base sm:text-sm font-mono"
+          />
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            目录命名规则：以 <code>/</code> 开头填写 115 网盘路径（不存在时自动创建）；若批量文本首尾包含非链接标题行，系统会自动提取为子目录名。
+          </p>
+        </div>
+      </section>
+
+      {/* Collapsible Advanced Options (Progressive Disclosure defaultOpen=false) */}
+      <CollapsiblePanel
+        title="高级投递选项"
+        summary={`子目录名：${
+          folderName.trim()
+            ? privacyMode
+              ? maskResourceName(folderName.trim())
+              : folderName.trim()
+            : '自动'
+        } · 记住路径：${rememberPath ? '是' : '否'} · TG 通知：${notifyTg ? '开' : '关'}`}
+        icon={<SlidersHorizontal className="w-4 h-4" />}
+        defaultOpen={false}
+      >
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <label htmlFor="download-subfolder" className="block text-xs" style={{ color: 'var(--text-secondary)' }}>
+              批量下载子文件夹名（留空则自动生成或沿用标题行）
+            </label>
+            <input
+              id="download-subfolder"
+              type="text"
+              value={privacyMode ? maskResourceName(folderName) : folderName}
+              readOnly={privacyMode}
+              onChange={(e) => {
+                if (!privacyMode) setFolderName(e.target.value)
+              }}
+              placeholder={privacyMode ? '••••••（隐私脱敏模式已锁定）' : '例如：2026-4K合集'}
+              className="prism-input h-10 px-3.5 text-base sm:text-sm"
+            />
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-6">
+            <ThemedCheckbox
+              checked={rememberPath}
+              onChange={setRememberPath}
+              label="将本次保存目录记住为默认目录"
+            />
+            <ThemedCheckbox
+              checked={notifyTg}
+              onChange={setNotifyTg}
+              label="下载完成后同步推送汇总到 Telegram"
+            />
+          </div>
+        </div>
+      </CollapsiblePanel>
+
+      {/* Primary Submit Bar */}
+      <div className="flex justify-end">
+        <button
+          type="button"
+          onClick={() => void handleSubmit()}
+          disabled={submitting || authorized === false}
+          className="prism-btn-primary w-full sm:w-auto min-w-[176px] h-11 px-7 rounded-xl text-sm inline-flex items-center justify-center gap-2 disabled:opacity-55"
+        >
+          {submitting ? (
+            <>
+              <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin shrink-0" />
+              <span>投递中…</span>
+            </>
+          ) : (
+            <>
+              <Send className="w-4 h-4 shrink-0" />
+              <span>
+                {parsedLinks.length > 0 ? `开始下载已选 (${selectedIndexes.size})` : '提交离线下载'}
+              </span>
+            </>
+          )}
+        </button>
+      </div>
+    </motion.div>
+  )
+}

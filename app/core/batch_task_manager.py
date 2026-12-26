@@ -6,6 +6,7 @@
 """
 
 import init
+import sqlite3
 import uuid
 import time
 from datetime import datetime, timedelta
@@ -13,19 +14,22 @@ from app.utils.sqlitelib import SqlLiteLib
 from typing import List, Dict, Optional
 
 
-def initialize_batch_task_tables(reset_sql=False):
+def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] = None, run_migration: bool = True):
     """
     初始化批量任务相关数据库表
 
     Args:
         reset_sql: 是否重置数据库表（默认False，仅当需要清空数据时设为True）
+        sqlite: 可选复用的 SqlLiteLib 连接（避免 init_db 内部嵌套打开子连接）
+        run_migration: 是否在建表后执行旧版 offline_task 迁移（默认 True）
     """
-    with SqlLiteLib() as sqlite:
+    def _init_tables(conn: SqlLiteLib) -> None:
         # 只有在 reset_sql=True 时才删除旧表
         if reset_sql:
-            sqlite.execute_sql("DROP TABLE IF EXISTS batch_task_group")
-            sqlite.execute_sql("DROP TABLE IF EXISTS batch_task_item")
-            init.logger.info("🗑️ 已清理旧的批量任务数据库表（RESET_SQL=True）")
+            conn.execute_sql("DROP TABLE IF EXISTS batch_task_group")
+            conn.execute_sql("DROP TABLE IF EXISTS batch_task_item")
+            if getattr(init, "logger", None):
+                init.logger.info("🗑️ 已清理旧的批量任务数据库表（RESET_SQL=True）")
 
         # 批量任务组表（使用整数时间戳，记录原始消息ID以便后台重试完成后引用）
         create_group_table = """
@@ -44,17 +48,17 @@ def initialize_batch_task_tables(reset_sql=False):
             updated_at INTEGER NOT NULL
         )
         """
-        sqlite.execute_sql(create_group_table)
+        conn.execute_sql(create_group_table)
 
         # 兼容旧库：若缺少 chat_id / origin_message_id 字段则自动迁移补列
         existing_cols = {
-            row.get("name") for row in (sqlite.query_all("PRAGMA table_info(batch_task_group)") or [])
+            row.get("name") for row in (conn.query_all("PRAGMA table_info(batch_task_group)") or [])
             if isinstance(row, dict)
         }
         if "chat_id" not in existing_cols:
-            sqlite.execute_sql("ALTER TABLE batch_task_group ADD COLUMN chat_id INTEGER")
+            conn.execute_sql("ALTER TABLE batch_task_group ADD COLUMN chat_id INTEGER")
         if "origin_message_id" not in existing_cols:
-            sqlite.execute_sql("ALTER TABLE batch_task_group ADD COLUMN origin_message_id INTEGER")
+            conn.execute_sql("ALTER TABLE batch_task_group ADD COLUMN origin_message_id INTEGER")
 
         # 批量任务项表（使用整数时间戳）
         create_item_table = """
@@ -72,32 +76,47 @@ def initialize_batch_task_tables(reset_sql=False):
             created_at INTEGER NOT NULL
         )
         """
-        sqlite.execute_sql(create_item_table)
+        conn.execute_sql(create_item_table)
 
         # 兼容旧库：补充「本轮等待时长」字段（用于 2 倍指数退避重试）
         item_cols = {
-            row.get("name") for row in (sqlite.query_all("PRAGMA table_info(batch_task_item)") or [])
+            row.get("name") for row in (conn.query_all("PRAGMA table_info(batch_task_item)") or [])
             if isinstance(row, dict)
         }
         if "current_wait" not in item_cols:
-            sqlite.execute_sql("ALTER TABLE batch_task_item ADD COLUMN current_wait INTEGER")
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN current_wait INTEGER")
+
+        # 幂等创建热路径查询索引（按 group_id 查明细 + 按 status/next_retry_at 扫描到期重试任务）
+        conn.execute_sql("CREATE INDEX IF NOT EXISTS idx_bti_group_id ON batch_task_item(group_id)")
+        conn.execute_sql(
+            "CREATE INDEX IF NOT EXISTS idx_bti_status_next_retry ON batch_task_item(status, next_retry_at)"
+        )
 
         # 面板可配置项存储表（如重试最长等待上限）
         from app.utils.bot_settings import ensure_settings_table
-        ensure_settings_table(sqlite)
+        ensure_settings_table(conn)
 
-        if reset_sql:
-            init.logger.info("✅ 批量任务数据库表已重置（使用时间戳格式）")
-        else:
-            init.logger.info("✅ 批量任务数据库表初始化完成（使用时间戳格式）")
+        if getattr(init, "logger", None):
+            if reset_sql:
+                init.logger.info("✅ 批量任务数据库表已重置（使用时间戳格式）")
+            else:
+                init.logger.info("✅ 批量任务数据库表初始化完成（使用时间戳格式）")
 
-    # 将旧版 /rl 重试列表（offline_task）迁移到统一任务组
-    try:
-        migrated = migrate_legacy_offline_tasks()
-        if migrated:
-            init.logger.info(f"📦 已将 {migrated} 条旧版 /rl 重试记录迁移到统一任务队列")
-    except Exception as e:
-        init.logger.warn(f"迁移旧版重试记录失败: {e}")
+    if sqlite is not None:
+        _init_tables(sqlite)
+    else:
+        with SqlLiteLib() as own_sqlite:
+            _init_tables(own_sqlite)
+
+    # 将旧版 /rl 重试列表（offline_task）迁移到统一任务组（独立连接，避免嵌套）
+    if run_migration:
+        try:
+            migrated = migrate_legacy_offline_tasks()
+            if migrated and getattr(init, "logger", None):
+                init.logger.info(f"📦 已将 {migrated} 条旧版 /rl 重试记录迁移到统一任务队列")
+        except Exception as e:
+            if getattr(init, "logger", None):
+                init.logger.warn(f"迁移旧版重试记录失败: {e}")
 
 
 def generate_batch_folder_name(task_count: int) -> str:
@@ -139,52 +158,73 @@ def create_batch_task_group(
     Returns:
         group_id: 任务组唯一标识
     """
-    group_id = str(uuid.uuid4())[:8]  # 使用8位UUID作为标识
     current_timestamp = int(time.time())
     created_timestamp = int(created_at) if created_at else current_timestamp
-
+    sql = """
+    INSERT INTO batch_task_group
+    (group_id, folder_name, save_path, total_count, status, chat_id, origin_message_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+    """
+    group_id = ""
+    max_attempts = 5
     with SqlLiteLib() as sqlite:
-        sql = """
-        INSERT INTO batch_task_group
-        (group_id, folder_name, save_path, total_count, status, chat_id, origin_message_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
-        """
-        sqlite.execute_sql(
-            sql,
-            (group_id, folder_name or "", save_path, total_count, chat_id, origin_message_id, created_timestamp, current_timestamp),
-        )
+        for attempt in range(max_attempts):
+            candidate_id = uuid.uuid4().hex[:12]  # 12位 hex 降低碰撞概率，完全兼容存量 8 位历史 ID
+            try:
+                sqlite.execute_strict(
+                    sql,
+                    (
+                        candidate_id,
+                        folder_name or "",
+                        save_path,
+                        total_count,
+                        chat_id,
+                        origin_message_id,
+                        created_timestamp,
+                        current_timestamp,
+                    ),
+                )
+                group_id = candidate_id
+                break
+            except sqlite3.IntegrityError:
+                if attempt >= max_attempts - 1:
+                    raise
 
-    init.logger.info(f"📦 创建批量任务组: {group_id}, 文件夹: {folder_name}, 任务数: {total_count}")
+    if getattr(init, "logger", None):
+        init.logger.info(f"📦 创建批量任务组: {group_id}, 文件夹: {folder_name}, 任务数: {total_count}")
     return group_id
 
 
 def save_batch_task_items(group_id: str, links: List[Dict]) -> None:
     """
-    保存批量任务项
+    保存批量任务项（单连接单事务原子写入，不吞异常）
 
     Args:
         group_id: 任务组ID
         links: 链接列表，格式: [{"link": "magnet:...", "type": DownloadUrlType}, ...]
     """
+    from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
+
     current_timestamp = int(time.time())
-    with SqlLiteLib() as sqlite:
-        for link_info in links:
-            magnet = link_info.get("link", "")
-            if not magnet:
-                continue
+    rows = []
+    for link_info in (links or []):
+        magnet = (link_info.get("link", "") if isinstance(link_info, dict) else "") or ""
+        if not magnet:
+            continue
+        rows.append((group_id, magnet, BASE_RETRY_WAIT_SECONDS, current_timestamp, current_timestamp))
 
-            # 对话内首次尝试的等待时长作为后续翻倍的基数
-            from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
-            next_retry_timestamp = current_timestamp
+    if rows:
+        sql = """
+        INSERT INTO batch_task_item
+        (group_id, magnet, status, retry_count, current_wait, next_retry_at, created_at)
+        VALUES (?, ?, 'pending', 0, ?, ?, ?)
+        """
+        with SqlLiteLib() as sqlite:
+            with sqlite.transaction():
+                sqlite.executemany_strict(sql, rows)
 
-            sql = """
-            INSERT INTO batch_task_item
-            (group_id, magnet, status, retry_count, current_wait, next_retry_at, created_at)
-            VALUES (?, ?, 'pending', 0, ?, ?, ?)
-            """
-            sqlite.execute_sql(sql, (group_id, magnet, BASE_RETRY_WAIT_SECONDS, next_retry_timestamp, current_timestamp))
-
-    init.logger.info(f"💾 已保存 {len(links)} 个批量任务项到组 {group_id}")
+    if getattr(init, "logger", None):
+        init.logger.info(f"💾 已保存 {len(rows)} 个批量任务项到组 {group_id}")
 
 
 def update_task_item_status(magnet: str, group_id: str, status: str, resource_name: Optional[str] = None) -> None:
@@ -231,50 +271,63 @@ def update_task_item_status(magnet: str, group_id: str, status: str, resource_na
 
 def update_task_group_counts(group_id: str) -> None:
     """
-    更新批量任务组的成功/失败计数
+    更新批量任务组的成功/失败计数（单连接单事务原子更新；查询失败或 total_count <= 0 时绝不误标 completed）
 
     Args:
         group_id: 任务组ID
     """
     with SqlLiteLib() as sqlite:
-        # 统计成功和失败任务数
-        success_sql = """
-        SELECT COUNT(*) FROM batch_task_item
-        WHERE group_id = ? AND status = 'success'
-        """
-        success_count = sqlite.query_one(success_sql, (group_id,)) or 0
+        with sqlite.transaction():
+            total_raw = sqlite.query_one_strict(
+                "SELECT total_count FROM batch_task_group WHERE group_id = ?",
+                (group_id,),
+            )
+            if total_raw is None:
+                return
+            total_count = int(total_raw)
 
-        failed_sql = """
-        SELECT COUNT(*) FROM batch_task_item
-        WHERE group_id = ? AND (status = 'failed' OR status = 'dead')
-        """
-        failed_count = sqlite.query_one(failed_sql, (group_id,)) or 0
+            success_raw = sqlite.query_one_strict(
+                "SELECT COUNT(*) FROM batch_task_item WHERE group_id = ? AND status = 'success'",
+                (group_id,),
+            )
+            failed_raw = sqlite.query_one_strict(
+                "SELECT COUNT(*) FROM batch_task_item WHERE group_id = ? AND (status = 'failed' OR status = 'dead')",
+                (group_id,),
+            )
+            if success_raw is None or failed_raw is None:
+                return
+            success_count = int(success_raw)
+            failed_count = int(failed_raw)
 
-        # 更新任务组统计
-        current_timestamp = int(time.time())
-        update_sql = """
-        UPDATE batch_task_group
-        SET success_count = ?, failed_count = ?, updated_at = ?
-        WHERE group_id = ?
-        """
-        sqlite.execute_sql(update_sql, (success_count, failed_count, current_timestamp, group_id))
+            current_timestamp = int(time.time())
+            new_status = None
+            if total_count > 0 and (success_count + failed_count >= total_count):
+                new_status = "completed" if failed_count == 0 else "partial"
 
-        # 检查是否所有任务都已完成
-        total_sql = "SELECT total_count FROM batch_task_group WHERE group_id = ?"
-        total_count = sqlite.query_one(total_sql, (group_id,)) or 0
-
-        if success_count + failed_count >= total_count:
-            # 所有任务都已处理完成
-            if failed_count == 0:
-                # 全部成功
-                status_sql = "UPDATE batch_task_group SET status = 'completed' WHERE group_id = ?"
-                sqlite.execute_sql(status_sql, (group_id,))
-                init.logger.info(f"✅ 批量任务组 {group_id} 已全部完成")
+            if new_status is not None:
+                sqlite.execute_strict(
+                    """
+                    UPDATE batch_task_group
+                    SET success_count = ?, failed_count = ?, status = ?, updated_at = ?
+                    WHERE group_id = ?
+                    """,
+                    (success_count, failed_count, new_status, current_timestamp, group_id),
+                )
             else:
-                # 有失败任务，标记为部分完成
-                status_sql = "UPDATE batch_task_group SET status = 'partial' WHERE group_id = ?"
-                sqlite.execute_sql(status_sql, (group_id,))
-                init.logger.info(f"⚠️ 批量任务组 {group_id} 部分完成 (成功:{success_count}, 失败:{failed_count})")
+                sqlite.execute_strict(
+                    """
+                    UPDATE batch_task_group
+                    SET success_count = ?, failed_count = ?, updated_at = ?
+                    WHERE group_id = ?
+                    """,
+                    (success_count, failed_count, current_timestamp, group_id),
+                )
+
+    if getattr(init, "logger", None):
+        if new_status == "completed":
+            init.logger.info(f"✅ 批量任务组 {group_id} 已全部完成")
+        elif new_status == "partial":
+            init.logger.info(f"⚠️ 批量任务组 {group_id} 部分完成 (成功:{success_count}, 失败:{failed_count})")
 
 
 def calculate_next_retry_time(retry_count: int) -> int:
@@ -337,7 +390,7 @@ def defer_retry_attempt(item_id: int, delay_seconds: int) -> None:
         )
 
 
-def mark_pending_items_failed(group_id: str) -> int:
+def mark_pending_items_failed(group_id: str, defer_seconds: int = 0) -> int:
     """对话内跟踪结束后仍处于 pending 的项（提交失败/查询异常）转入待重试。"""
     from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
     with SqlLiteLib() as sqlite:
@@ -346,13 +399,14 @@ def mark_pending_items_failed(group_id: str) -> int:
             (group_id,),
         ) or 0
         if count:
+            next_at = int(time.time()) + max(0, int(defer_seconds or 0))
             sqlite.execute_sql(
                 """
                 UPDATE batch_task_item
                 SET status = 'failed', current_wait = COALESCE(current_wait, ?), next_retry_at = ?
                 WHERE group_id = ? AND status = 'pending'
                 """,
-                (BASE_RETRY_WAIT_SECONDS, int(time.time()), group_id),
+                (BASE_RETRY_WAIT_SECONDS, next_at, group_id),
             )
     if count:
         update_task_group_counts(group_id)
@@ -536,11 +590,13 @@ def get_batch_task_items(group_id: str) -> List[Dict]:
 
 
 def delete_batch_task_group(group_id: str) -> bool:
-    """删除指定批量任务组及其任务项记录（不删除已下载网盘文件）"""
+    """删除指定批量任务组及其任务项记录（单连接单事务原子删除，不删除已下载网盘文件）"""
     with SqlLiteLib() as sqlite:
-        sqlite.execute_sql("DELETE FROM batch_task_item WHERE group_id = ?", (group_id,))
-        sqlite.execute_sql("DELETE FROM batch_task_group WHERE group_id = ?", (group_id,))
-    init.logger.info(f"🗑 已删除批量任务组记录: {group_id}")
+        with sqlite.transaction():
+            sqlite.execute_strict("DELETE FROM batch_task_item WHERE group_id = ?", (group_id,))
+            sqlite.execute_strict("DELETE FROM batch_task_group WHERE group_id = ?", (group_id,))
+    if getattr(init, "logger", None):
+        init.logger.info(f"🗑 已删除批量任务组记录: {group_id}")
     return True
 
 

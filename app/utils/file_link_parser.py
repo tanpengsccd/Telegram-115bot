@@ -7,7 +7,9 @@ import html as html_lib
 import io
 import os
 import re
+import stat
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -40,17 +42,29 @@ ED2K_STRICT_RE = re.compile(
 )
 THUNDER_STRICT_RE = re.compile(r"^thunder://[a-zA-Z0-9=+/]+$", re.IGNORECASE)
 TORRENT_URL_STRICT_RE = re.compile(
-    r"^https?://[^\s\"'<>]+?\.torrent(?:\?[^\s\"'<>]*)?$",
+    r"^https?://[^\s\"'<>?]+\.torrent(?:\?[^\s\"'<>]*)?$",
     re.IGNORECASE,
 )
 
 # Inline extraction patterns for free text / CSV cells / HTML content
+# Note: .torrent URLs are extracted by the linear-time _extract_torrent_urls_linear() scanner to prevent O(n^2) ReDoS.
 LINK_SEARCH_PATTERNS = (
     ("ed2k", re.compile(r"ed2k://\|file\|[^\|]+\|[0-9]+\|[a-fA-F0-9]{32}\|/?", re.IGNORECASE)),
     ("magnet", re.compile(r"magnet:\?xt=urn:btih:(?:[a-fA-F0-9]{40}|[a-zA-Z2-7]{32})(?:[&\?][^\s\"'<>\]\)]*)?", re.IGNORECASE)),
     ("thunder", re.compile(r"thunder://[a-zA-Z0-9=+/]+", re.IGNORECASE)),
-    ("torrent", re.compile(r"https?://[^\s\"'<>\]\)]+?\.torrent(?:\?[^\s\"'<>\]\)]*)?", re.IGNORECASE)),
 )
+
+_ASCII_LOWER_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_TORRENT_TOKEN_SPLIT_RE = re.compile(r"""[\s"'<>\]\)]+""")
+_TORRENT_INVALID_CHARS_RE = re.compile(r"""[\s"'<>]""")
+
+XLSX_MAX_SINGLE_MEMBER_BYTES = 10 * 1024 * 1024  # 10MB per XML member
+XLSX_MAX_TOTAL_BYTES = 20 * 1024 * 1024          # 20MB cumulative per workbook
+XLSX_MAX_RELS_FILES = 100
+XLSX_MAX_SHEET_FILES = 100
+XLSX_STREAM_CHUNK_BYTES = 64 * 1024
+PREVIEW_BASE_MAX_UTF8_BYTES = 180
+PREVIEW_FILENAME_MAX_UTF8_BYTES = 240
 
 HTML_LINK_ATTRS = ("href", "src", "data-href", "data-url", "data-magnet", "data-link", "data-torrent", "value")
 
@@ -99,18 +113,95 @@ def _clean_extracted_url(url: str) -> str:
     return cleaned.strip()
 
 
+def _is_strict_torrent_url(s: str) -> bool:
+    """Linear-time O(n) strict validator for http(s)://...torrent[?query] URLs."""
+    if not s or _TORRENT_INVALID_CHARS_RE.search(s):
+        return False
+    low = s.translate(_ASCII_LOWER_TABLE)
+    if low.startswith("https://"):
+        scheme_end = 8
+    elif low.startswith("http://"):
+        scheme_end = 7
+    else:
+        return False
+    if ".torrent" not in low:
+        return False
+    # Validate authority (reject nested/empty schemes like "http://http://.../.torrent")
+    rest = low[scheme_end:]
+    slash_pos = rest.find("/")
+    q_pos = rest.find("?")
+    auth_end = len(rest)
+    if slash_pos != -1 and slash_pos < auth_end:
+        auth_end = slash_pos
+    if q_pos != -1 and q_pos < auth_end:
+        auth_end = q_pos
+    authority = rest[:auth_end]
+    if not authority or authority.startswith("."):
+        return False
+    if ":" in authority:
+        host, port = authority.rsplit(":", 1)
+        if not host or not port.isdigit():
+            return False
+    if low.endswith(".torrent") and len(low) > scheme_end + 8:
+        return True
+    return ".torrent?" in low[scheme_end + 1:]
+
+
+def _extract_torrent_urls_linear(text: str) -> List[str]:
+    """Linear-time O(n) extractor for http(s)://...torrent[?query] URLs, immune to O(n^2) ReDoS."""
+    results: List[str] = []
+    for tok in _TORRENT_TOKEN_SPLIT_RE.split(text):
+        if not tok:
+            continue
+        tok_low = tok.translate(_ASCII_LOWER_TABLE)
+        if ".torrent" not in tok_low or ("http://" not in tok_low and "https://" not in tok_low):
+            continue
+        n = len(tok)
+        search_from = 0
+        while search_from < n:
+            t_idx = tok_low.find(".torrent", search_from)
+            if t_idx == -1:
+                break
+            h1 = tok_low.rfind("http://", search_from, t_idx)
+            h2 = tok_low.rfind("https://", search_from, t_idx)
+            if h1 == -1 and h2 == -1:
+                search_from = t_idx + 8
+                continue
+            if h2 > h1:
+                start = h2
+                scheme_len = 8
+            else:
+                start = h1
+                scheme_len = 7
+            if start + scheme_len >= t_idx:
+                search_from = t_idx + 8
+                continue
+            end = t_idx + 8
+            if end < n and tok[end] == "?":
+                q_end = n
+                for sep in (",http://", ",https://", ";http://", ";https://"):
+                    sep_pos = tok_low.find(sep, end + 1)
+                    if sep_pos != -1 and sep_pos < q_end:
+                        q_end = sep_pos
+                end = q_end
+            results.append(tok[start:end])
+            search_from = end
+    return results
+
+
 def classify_link(link: str) -> Optional[str]:
     """Return canonical kind ('magnet'|'ed2k'|'thunder'|'torrent') if valid, else None."""
     s = _clean_extracted_url(link)
     if not s:
         return None
-    if MAGNET_STRICT_RE.match(s):
+    low = s.translate(_ASCII_LOWER_TABLE)
+    if low.startswith("magnet:") and MAGNET_STRICT_RE.match(s):
         return "magnet"
-    if ED2K_STRICT_RE.match(s):
+    if low.startswith("ed2k://") and ED2K_STRICT_RE.match(s):
         return "ed2k"
-    if THUNDER_STRICT_RE.match(s):
+    if low.startswith("thunder://") and THUNDER_STRICT_RE.match(s):
         return "thunder"
-    if TORRENT_URL_STRICT_RE.match(s):
+    if _is_strict_torrent_url(s):
         return "torrent"
     return None
 
@@ -132,16 +223,38 @@ def extract_links_from_text_chunk(text: str) -> List[Tuple[str, str]]:
     if not unescaped:
         return []
 
+    # Cheap O(n) substring gate before invoking any regex / tokenizer
+    unescaped_low = unescaped.translate(_ASCII_LOWER_TABLE)
+    has_ed2k = "ed2k://" in unescaped_low
+    has_magnet = "magnet:" in unescaped_low
+    has_thunder = "thunder://" in unescaped_low
+    has_torrent = ".torrent" in unescaped_low and ("http://" in unescaped_low or "https://" in unescaped_low)
+    if not (has_ed2k or has_magnet or has_thunder or has_torrent):
+        return []
+
     whole_kind = classify_link(unescaped)
     if whole_kind:
         return [(whole_kind, _clean_extracted_url(unescaped))]
 
     found: List[Tuple[str, str]] = []
+    kind_enabled = {
+        "ed2k": has_ed2k,
+        "magnet": has_magnet,
+        "thunder": has_thunder,
+    }
     for kind, pattern in LINK_SEARCH_PATTERNS:
+        if not kind_enabled.get(kind, False):
+            continue
         for match in pattern.findall(unescaped):
             cleaned = _clean_extracted_url(match)
             if classify_link(cleaned) == kind:
                 found.append((kind, cleaned))
+
+    if has_torrent:
+        for match in _extract_torrent_urls_linear(unescaped):
+            cleaned = _clean_extracted_url(match)
+            if classify_link(cleaned) == "torrent":
+                found.append(("torrent", cleaned))
 
     if not found:
         for frag in unescaped.split():
@@ -298,11 +411,62 @@ def _natural_sheet_sort_key(name: str):
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
 
 
+def _read_xlsx_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    max_single: int = XLSX_MAX_SINGLE_MEMBER_BYTES,
+    remain_total: int = XLSX_MAX_TOTAL_BYTES,
+) -> Tuple[Optional[bytes], int, bool]:
+    """
+    Safely stream-read an OOXML ZIP member with strict anti-Zip-Bomb guardrails.
+
+    Returns:
+        (member_bytes_or_None, actual_bytes_read, total_budget_exceeded)
+    """
+    if remain_total <= 0:
+        return None, 0, True
+    try:
+        info = zf.getinfo(name)
+    except KeyError:
+        return None, 0, False
+
+    if info.is_dir():
+        return None, 0, False
+
+    # Reject symlinks stored inside OOXML ZIP container
+    unix_mode = info.external_attr >> 16
+    if unix_mode and stat.S_ISLNK(unix_mode):
+        return None, 0, False
+
+    # Reject declared oversize members before decompressing a single byte
+    if info.file_size > max_single or info.file_size > remain_total:
+        return None, 0, False
+
+    buf = bytearray()
+    member_read = 0
+    try:
+        with zf.open(info, "r") as stream:
+            while True:
+                chunk = stream.read(XLSX_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                member_read += len(chunk)
+                if member_read > remain_total:
+                    return None, member_read, True
+                if member_read > max_single:
+                    return None, member_read, False
+                buf.extend(chunk)
+    except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, OSError):
+        return None, member_read, False
+
+    return bytes(buf), member_read, False
+
+
 def extract_links_from_xlsx_bytes(raw_bytes: bytes) -> Tuple[List[Tuple[str, str]], str]:
     """
     Zero-dependency parser for Excel OOXML (.xlsx / .xlsm):
     Reads shared strings, worksheet cell values, inline strings, HYPERLINK() formulas,
-    and external worksheet hyperlink relationships (.rels).
+    and external worksheet hyperlink relationships (.rels) with strict ZIP-bomb bounds.
     """
     raw_pairs: List[Tuple[str, str]] = []
     if not raw_bytes:
@@ -321,44 +485,76 @@ def extract_links_from_xlsx_bytes(raw_bytes: bytes) -> Tuple[List[Tuple[str, str
 
     with zf:
         names = zf.namelist()
+        remain_total = XLSX_MAX_TOTAL_BYTES
+        total_exceeded = False
 
         # 1. Shared strings table
         shared_strings: List[str] = []
-        if "xl/sharedStrings.xml" in names:
-            try:
-                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-                for si in root:
-                    if _local_xml_tag(si.tag) != "si":
-                        continue
-                    parts = [elem.text for elem in si.iter() if _local_xml_tag(elem.tag) == "t" and elem.text]
-                    shared_strings.append("".join(parts))
-            except ET.ParseError:
-                pass
+        if "xl/sharedStrings.xml" in names and not total_exceeded and remain_total > 0:
+            xml_bytes, read_len, total_exceeded = _read_xlsx_member_bounded(
+                zf,
+                "xl/sharedStrings.xml",
+                max_single=XLSX_MAX_SINGLE_MEMBER_BYTES,
+                remain_total=remain_total,
+            )
+            remain_total = max(0, remain_total - read_len)
+            if xml_bytes:
+                try:
+                    root = ET.fromstring(xml_bytes)
+                    for si in root:
+                        if _local_xml_tag(si.tag) != "si":
+                            continue
+                        parts = [elem.text for elem in si.iter() if _local_xml_tag(elem.tag) == "t" and elem.text]
+                        shared_strings.append("".join(parts))
+                except (ET.ParseError, ValueError):
+                    pass
 
         # 2. Worksheet external hyperlinks (_rels/sheet*.xml.rels) — catches display-text hyperlinks
         rels_files = sorted(
             [n for n in names if n.startswith("xl/worksheets/_rels/") and n.endswith(".rels")],
             key=_natural_sheet_sort_key,
-        )
+        )[:XLSX_MAX_RELS_FILES]
         for rel_name in rels_files:
+            if total_exceeded or remain_total <= 0:
+                break
+            xml_bytes, read_len, total_exceeded = _read_xlsx_member_bounded(
+                zf,
+                rel_name,
+                max_single=XLSX_MAX_SINGLE_MEMBER_BYTES,
+                remain_total=remain_total,
+            )
+            remain_total = max(0, remain_total - read_len)
+            if not xml_bytes:
+                continue
             try:
-                root = ET.fromstring(zf.read(rel_name))
+                root = ET.fromstring(xml_bytes)
                 for rel in root:
                     target = rel.attrib.get("Target") or ""
                     if target:
                         raw_pairs.extend(extract_links_from_text_chunk(target))
-            except ET.ParseError:
+            except (ET.ParseError, ValueError):
                 pass
 
         # 3. Worksheet cells (shared strings, inlineStr, str values, and HYPERLINK formulas)
         sheet_files = sorted(
             [n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n, re.IGNORECASE)],
             key=_natural_sheet_sort_key,
-        )
+        )[:XLSX_MAX_SHEET_FILES]
         for sheet_name in sheet_files:
+            if total_exceeded or remain_total <= 0:
+                break
+            xml_bytes, read_len, total_exceeded = _read_xlsx_member_bounded(
+                zf,
+                sheet_name,
+                max_single=XLSX_MAX_SINGLE_MEMBER_BYTES,
+                remain_total=remain_total,
+            )
+            remain_total = max(0, remain_total - read_len)
+            if not xml_bytes:
+                continue
             try:
-                root = ET.fromstring(zf.read(sheet_name))
-            except ET.ParseError:
+                root = ET.fromstring(xml_bytes)
+            except (ET.ParseError, ValueError):
                 continue
             for elem in root.iter():
                 if _local_xml_tag(elem.tag) != "c":
@@ -508,15 +704,30 @@ def parse_document_links(
     return pairs, first_line, "TXT"
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate string to at most `max_bytes` UTF-8 bytes without splitting any multibyte character."""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def build_preview_txt_filename(base_name: str, link_count: int, time_str: str) -> str:
     """
     Build preview TXT filename matching `[原文件名+数量V+时间].txt`:
     e.g. `电影合集+12V+20261125_0310.txt`.
+    Safely truncates base_name by UTF-8 byte length (<= 180 bytes) without splitting multibyte chars,
+    keeping total filename safely below the POSIX 255-byte NAME_MAX limit.
     """
     clean_base = re.sub(r'[\\/:*?"<>|\r\n]+', "-", (base_name or "links").strip()).strip(" .")
     if not clean_base:
         clean_base = "links"
-    # Keep filename within a comfortable length for Telegram/OS
-    if len(clean_base) > 80:
-        clean_base = clean_base[:80].rstrip(" .-")
-    return f"{clean_base}+{link_count}V+{time_str}.txt"
+    suffix = f"+{link_count}V+{time_str}.txt"
+    suffix_bytes = len(suffix.encode("utf-8"))
+    max_base_bytes = max(1, min(PREVIEW_BASE_MAX_UTF8_BYTES, PREVIEW_FILENAME_MAX_UTF8_BYTES - suffix_bytes))
+    clean_base = _truncate_utf8_bytes(clean_base, max_base_bytes).rstrip(" .-")
+    if not clean_base:
+        clean_base = "links"
+    return f"{clean_base}{suffix}"

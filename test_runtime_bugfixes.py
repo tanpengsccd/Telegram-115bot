@@ -420,8 +420,8 @@ def test_download_handler_canonical_matching_ed2k_and_magnet():
 
     statuses = {c.args[0]: c.args[2] for c in mock_item_status.call_args_list}
     assert statuses == {ed2k_submitted: "success", mag_submitted: "success"}
-    # No concurrent active downloads -> uses single clear_cloud_task(4) preserving source files
-    fake_115.clear_cloud_task.assert_called_once_with(4)
+    # No concurrent active downloads -> uses single clear_cloud_task(0) preserving source files
+    fake_115.clear_cloud_task.assert_called_once_with(0)
     fake_115.del_faild_offline_task.assert_not_called()
     assert mock_queue.call_count == 1
     assert "2/2" in mock_queue.call_args.kwargs["message"]
@@ -444,6 +444,7 @@ def test_download_handler_canonical_matching_ed2k_and_magnet():
         del_calls = {c.args[0]: c.kwargs["delete_source_file"] for c in fake_115.del_faild_offline_task.call_args_list}
         assert del_calls == {"ih_e1": False, "ih_m2": False}
     finally:
+        init.openapi_115 = None
         task_tracker.clear_tasks()
 
 

@@ -48,7 +48,6 @@ from app.handlers.menu_handler import (
 from app.handlers.download_handler import (
     register_download_handlers,
     handle_txt_file,
-    handle_category_selection_global,
     extract_txt_created_time_str,
     extract_message_text_and_entity_links,
     DOWNLOAD_LINK_FILTER,
@@ -319,7 +318,13 @@ def test_handler_groups_and_bot_menu_without_sm():
     assert any(getattr(h, "callback", None) is handle_txt_file for h in app.handlers[-1])
 
     g0_callbacks = [getattr(h, "callback", None) for h in app.handlers[0]]
-    assert g0_callbacks.index(handle_panel_callback) < g0_callbacks.index(handle_category_selection_global)
+    assert handle_panel_callback in g0_callbacks
+    from telegram.ext import CallbackQueryHandler
+    assert all(
+        h.pattern is not None
+        for h in app.handlers[0]
+        if isinstance(h, CallbackQueryHandler)
+    )
 
 
 def test_forwarded_caption_and_entity_magnet_detection():
@@ -364,7 +369,7 @@ def test_unrecognized_message_fallback_always_responds():
 
     cases = [
         (MagicMock(message_id=1, text="/unknown_cmd", caption=None, document=None, photo=[]), "未识别的命令"),
-        (MagicMock(message_id=2, text=None, caption=None, document=MagicMock(file_name="data.zip", mime_type="application/zip"), photo=[]), "暂不支持处理该文件"),
+        (MagicMock(message_id=2, text=None, caption=None, document=MagicMock(file_name="report.pdf", mime_type="application/pdf"), photo=[]), "暂不支持处理该文件"),
         (MagicMock(message_id=3, text=None, caption="只有图片描述没有磁力", document=None, photo=[MagicMock()]), "未在配文中检测到"),
         (MagicMock(message_id=4, text="随便说句话", caption=None, document=None, photo=[]), "未能识别该消息内容"),
     ]
@@ -382,9 +387,10 @@ def test_unrecognized_message_fallback_always_responds():
         assert expected_substr in sent_text, f"Expected '{expected_substr}' in '{sent_text}'"
         assert bot.set_message_reaction.await_args.kwargs["reaction"] == [ReactionTypeEmoji(REACTION_ERROR)]
 
-    # Must skip .txt document (handled in group=-1) and active rename_data text (handled in group=1)
+    # Must skip .txt / .zip documents (handled in group=-1) and active rename_data text (handled in group=1)
     for skip_msg, udata in [
         (MagicMock(message_id=5, text=None, caption=None, document=MagicMock(file_name="a.txt", mime_type="text/plain"), photo=[]), {}),
+        (MagicMock(message_id=7, text=None, caption=None, document=MagicMock(file_name="data.zip", mime_type="application/zip"), photo=[]), {}),
         (MagicMock(message_id=6, text="新电影名", caption=None, document=None, photo=[]), {"rename_data": {"old": "x"}}),
     ]:
         bot = MagicMock()
@@ -453,26 +459,41 @@ def test_task_tracker_items_and_detail_pagination():
     assert "TXT批量下载" not in q_text
     assert any("TXT批量下载" in lbl and "第1次" in lbl for lbl in q_labels)
 
-    # Page 1 of 2 (15 items per page -> 18 items => 2 pages)
+    # 18 items now fit on 1 single collapsible page (dynamic budget pagination, no artificial 15-item split!)
     d1_text, d1_markup = build_task_detail_view(task_id, page=1, mode="all")
     d1_cbs = [btn.callback_data for row in d1_markup.inline_keyboard for btn in row]
-    assert "第 1/2 页" in d1_text
+    assert "共 18 条" in d1_text
+    assert "<blockquote expandable>" in d1_text and "</blockquote>" in d1_text
     assert "Item_1_Renamed.mp4" in d1_text
+    assert "Item_18.mp4" in d1_text
     assert "65%" in d1_text
     assert "提交超时" in d1_text
-    assert f"panel:td:{task_id}:2:all" in d1_cbs
+    assert f"panel:td:{task_id}:2:all" not in d1_cbs
     assert f"panel:td:{task_id}:1:failed" in d1_cbs
-
-    # Page 2 shows items 16..18
-    d2_text, _ = build_task_detail_view(task_id, page=2, mode="all")
-    assert "第 2/2 页" in d2_text
-    assert "Item_18.mp4" in d2_text
 
     # Failed-only filter shows only Item_3
     df_text, _ = build_task_detail_view(task_id, page=1, mode="failed")
     assert "仅失败项" in df_text
     assert "Item_3.mp4" in df_text
     assert "Item_1_Renamed.mp4" not in df_text
+
+    # Large batch (95 items) exceeds single-page budget -> dynamically paginates cleanly with <=4096 chars per page
+    big_items = [
+        {"index": i, "link": f"magnet:?xt=urn:btih:{i:040x}", "name": f"Big_Movie_Title_{i:03d}.mkv", "status": "pending", "percent": 0}
+        for i in range(1, 96)
+    ]
+    big_tid = "dl_test_95"
+    task_tracker.register_task(big_tid, "download", "大批量下载 (95条)", total=95, items=big_items)
+    b1_text, b1_markup = build_task_detail_view(big_tid, page=1, mode="all")
+    b1_cbs = [btn.callback_data for row in b1_markup.inline_keyboard for btn in row]
+    assert "第 1/" in b1_text
+    assert len(b1_text) <= 4096
+    assert "<blockquote expandable>" in b1_text
+    assert f"panel:td:{big_tid}:2:all" in b1_cbs
+
+    b2_text, _ = build_task_detail_view(big_tid, page=2, mode="all")
+    assert "第 2/" in b2_text
+    assert len(b2_text) <= 4096
 
     task_tracker.clear_tasks()
 
@@ -499,18 +520,19 @@ def test_cloud_tasks_manager_and_callbacks():
     cbs = [btn.callback_data for row in markup.inline_keyboard for btn in row]
     assert "MovieA.mkv" in text
     assert "MovieB.mkv" in text
-    assert "panel:cloud_item:1:1" in cbs
-    assert "panel:cloud_item:1:2" in cbs
+    assert "panel:cloud_item:1:1:hash_done_1" in cbs
+    assert "panel:cloud_item:1:2:hash_fail_2" in cbs
     assert "panel:cloud_edit:2" in cbs
-    assert "panel:cloud_clear:4:1" in cbs
+    assert "panel:cloud_clear:0:1" in cbs
+    assert "panel:cloud_clear:4:1" not in cbs
     assert "panel:cloud_clear:2:1" in cbs
     assert "panel:cloud_clear_ask:1:1" in cbs
 
-    item_text, item_markup = build_cloud_item_view(chat_id=100, page=1, idx_str="1")
+    item_text, item_markup = build_cloud_item_view(chat_id=100, page=1, idx_str="1", hash_prefix="hash_done_1")
     item_cbs = [btn.callback_data for row in item_markup.inline_keyboard for btn in row]
     assert "hash_done_1" in item_text
-    assert "panel:cloud_del:1:1:0" in item_cbs
-    assert "panel:cloud_del:1:1:1" in item_cbs
+    assert "panel:cloud_del:1:1:hash_done_1:0" in item_cbs
+    assert "panel:cloud_del:1:1:hash_done_1:1" in item_cbs
 
     bot = MagicMock()
     bot.send_message = AsyncMock(return_value=MagicMock(message_id=301))
@@ -533,28 +555,55 @@ def test_cloud_tasks_manager_and_callbacks():
     assert bot.send_message.await_count >= 2  # cloud list + bottom panel
 
     # 2. Click item #1 -> edits in place to item detail view
-    q = _run_cb("panel:cloud_item:1:1")
+    q = _run_cb("panel:cloud_item:1:1:hash_done_1")
     assert "MovieA.mkv" in q.edit_message_text.await_args.kwargs["text"]
 
     # 3. Delete record only -> del_faild_offline_task("hash_done_1", False)
-    q = _run_cb("panel:cloud_del:1:1:0")
+    q = _run_cb("panel:cloud_del:1:1:hash_done_1:0")
     fake_115.del_faild_offline_task.assert_called_with("hash_done_1", False)
     assert "仅移除记录" in q.edit_message_text.await_args.kwargs["text"]
 
     # 4. Delete with source file -> del_faild_offline_task("hash_done_1", True)
-    q = _run_cb("panel:cloud_del:1:1:1")
+    q = _run_cb("panel:cloud_del:1:1:hash_done_1:1")
     fake_115.del_faild_offline_task.assert_called_with("hash_done_1", True)
     assert "含源文件" in q.edit_message_text.await_args.kwargs["text"]
+
+    # 4b. Legacy idx-only or wrong-page/wrong-hash cloud_del MUST be rejected (anti-cross-page deletion)
+    fake_115.del_faild_offline_task.reset_mock()
+    for bad_del_cb in (
+        "panel:cloud_del:1:1:1",
+        "panel:cloud_del:2:1:hash_done_1:1",
+        "panel:cloud_del:1:1:wrong_hash_0000:1",
+    ):
+        q = _run_cb(bad_del_cb)
+        fake_115.del_faild_offline_task.assert_not_called()
+        assert "拒绝" in q.edit_message_text.await_args.kwargs["text"]
 
     # 5. Ask confirm clear all -> shows confirmation button panel:cloud_clear:1:1
     q = _run_cb("panel:cloud_clear_ask:1:1")
     confirm_cbs = [btn.callback_data for row in q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard for btn in row]
     assert "panel:cloud_clear:1:1" in confirm_cbs
 
-    # 6. Clear completed -> clear_cloud_task(4)
-    q = _run_cb("panel:cloud_clear:4:1")
-    fake_115.clear_cloud_task.assert_called_with(4)
-    assert "已清空 115 云端已完成任务" in q.edit_message_text.await_args.kwargs["text"]
+    # 6. Clear completed -> clear_cloud_task(0) (preserving source files)
+    q = _run_cb("panel:cloud_clear:0:1")
+    fake_115.clear_cloud_task.assert_called_with(0)
+    assert "已清空 115 云端已完成任务记录（不删源文件）" in q.edit_message_text.await_args.kwargs["text"]
+
+    # 7. Legacy / dangerous callbacks (panel:cloud_clear:4:1, 5:1, ask:4:1) MUST be blocked
+    #    and NEVER call clear_cloud_task(4) / clear_cloud_task(5)!
+    for dangerous_cb in ("panel:cloud_clear:4:1", "panel:cloud_clear:5:1", "panel:cloud_clear_ask:4:1", "panel:cloud_clear:abc:1"):
+        fake_115.clear_cloud_task.reset_mock()
+        q = _run_cb(dangerous_cb)
+        fake_115.clear_cloud_task.assert_not_called()
+        edited_text = q.edit_message_text.await_args.kwargs["text"]
+        assert "已过期" in edited_text or "不允许" in edited_text
+        refreshed_cbs = [
+            btn.callback_data
+            for row in q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+            for btn in row
+        ]
+        assert "panel:cloud_clear:0:1" in refreshed_cbs
+        assert "panel:cloud_clear:4:1" not in refreshed_cbs
 
 
 def test_message_queue_reply_to_origin_message():

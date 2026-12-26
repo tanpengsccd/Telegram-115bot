@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
+
+LOG_MAX_BYTES = 20 * 1024 * 1024  # 20 MB 单文件轮转上限
+LOG_BACKUP_COUNT = 3
 
 
 class Logger:
@@ -20,11 +24,17 @@ class Logger:
         ch.setLevel(level)
         self.logger.addHandler(ch)
 
-        # 运行日志独立存放于 tmp/115bot.log（不混入 config/ 持久用户数据目录，便于外部脚本备份）
+        # 运行日志独立存放于 tmp/115bot.log（追加轮转，保留最近 3 份 20MB 归档，不混入 config/）
         import init
         log_file = getattr(init, "LOG_FILE", None) or os.path.join(getattr(init, "TEMP", "tmp"), "115bot.log")
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
-        fs = logging.FileHandler(log_file, encoding="utf-8", mode='w')
+        fs = RotatingFileHandler(
+            log_file,
+            mode='a',
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
         fs.setLevel(level)
         fs.setFormatter(fmt)
         self.logger.addHandler(fs)

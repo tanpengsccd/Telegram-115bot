@@ -1,0 +1,707 @@
+@import "tailwindcss";
+@source "../../shared";
+@source "../src";
+
+/* Light-First Default — Botanical Alabaster & Precision Emerald */
+:root,
+html[data-theme="light"] {
+  --font-sans: 'Geist Variable', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* 4-Level Elevation Scale (Clear canvas-to-surface contrast) */
+  --bg-canvas: #ECF2EE;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #E6EFEA;
+  --bg-elevated: #FFFFFF;
+  --bg-glass: rgba(255, 255, 255, 0.94);
+  --bg-subbar: rgba(244, 249, 246, 0.95);
+
+  /* 3-Tier Botanical Hairlines & Interactive Control Borders (>= 3.1:1 on #FFF) */
+  --border-subtle: #CEDDD4;
+  --border-strong: #AFC5B8;
+  --border-control: #769082;
+
+  /* Typography — WCAG AA >= 4.5:1 across surface & subtle fills */
+  --text-primary: #0F172A;
+  --text-secondary: #3D4F47;
+  --text-muted: #4C6056;
+
+  /* Singular Emerald Accent — WCAG AA >= 4.5:1 on white & solid CTA */
+  --accent: #047857;
+  --accent-ink: #047857;
+  --accent-hover: #065F46;
+  --accent-soft: #ECFDF5;
+  --accent-tint: #D1FAE5;
+  --accent-border: #6EE7B7;
+  --accent-solid: #047857;
+  --accent-solid-hover: #065F46;
+  --accent-solid-fg: #FFFFFF;
+
+  /* Semantic Status Badges */
+  --success: #047857;
+  --success-soft: #ECFDF5;
+  --success-border: #6EE7B7;
+
+  --warning: #9A4107;
+  --warning-soft: #FEF3C7;
+  --warning-border: #F59E0B;
+  --warning-solid: #B45309;
+  --warning-solid-fg: #FFFFFF;
+
+  --danger: #BE123C;
+  --danger-soft: #FFF1F2;
+  --danger-border: #FDA4AF;
+  --danger-solid: #BE123C;
+  --danger-solid-fg: #FFFFFF;
+
+  --info: #0369A1;
+  --info-soft: #F0F9FF;
+  --info-border: #7DD3FC;
+
+  /* 100% Opaque Semantic Row Surfaces (Abnormal-Only Highlighting) */
+  --row-success: #FFFFFF;
+  --row-success-hover: #F2F7F4;
+  --row-danger: #FFF1F2;
+  --row-danger-hover: #FFE4E6;
+  --row-info: #F0F9FF;
+  --row-info-hover: #E0F2FE;
+  --row-warning: #FFFBEB;
+  --row-warning-hover: #FEF3C7;
+  --row-selected: #D1FAE5;
+  --row-neutral-hover: #F2F7F4;
+
+  --canvas-wash: radial-gradient(64% 38% at 50% 0%, rgba(16, 185, 129, 0.09) 0%, rgba(5, 150, 105, 0.025) 48%, transparent 100%);
+  --card-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --elevated-shadow: 0 6px 20px -6px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --elevated-bar-shadow: 0 -6px 20px -8px rgba(15, 23, 42, 0.16);
+  --floating-bar-shadow: 0 10px 28px -8px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.05);
+
+  /* Unified Sticky Offsets (Synchronized with lg 1024px Nav Breakpoint) */
+  --em-sticky-top: 64px;
+  --em-sticky-bottom: calc(64px + env(safe-area-inset-bottom));
+
+  /* Motion & Density Defaults (Compact Precision) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --space-card: 1.125rem;
+  --row-py: 0.5625rem;
+  --cell-px: 0.75rem;
+}
+
+/* Dark Emerald — Obsidian Pine Surface Scale (Never #000000) */
+html[data-theme="dark"] {
+  --bg-canvas: #0A100E;
+  --bg-surface: #111B18;
+  --bg-subtle: #172420;
+  --bg-elevated: #1B2B26;
+  --bg-glass: rgba(17, 27, 24, 0.94);
+  --bg-subbar: rgba(13, 21, 18, 0.95);
+
+  /* 3-Tier Dark Hairlines & Control Borders (>= 3.2:1) */
+  --border-subtle: rgba(209, 250, 229, 0.14);
+  --border-strong: rgba(209, 250, 229, 0.24);
+  --border-control: rgba(184, 218, 200, 0.42);
+
+  --text-primary: #ECFDF5;
+  --text-secondary: #BDD2C7;
+  --text-muted: #98B0A4;
+
+  --accent: #10B981;
+  --accent-ink: #6EE7B7;
+  --accent-hover: #34D399;
+  --accent-soft: #132C24;
+  --accent-tint: #17372D;
+  --accent-border: rgba(52, 211, 153, 0.40);
+  --accent-solid: #10B981;
+  --accent-solid-hover: #34D399;
+  --accent-solid-fg: #051610;
+
+  --success: #34D399;
+  --success-soft: rgba(16, 185, 129, 0.16);
+  --success-border: rgba(52, 211, 153, 0.36);
+
+  --warning: #FBBF24;
+  --warning-soft: rgba(245, 158, 11, 0.16);
+  --warning-border: rgba(251, 191, 36, 0.38);
+  --warning-solid: #FBBF24;
+  --warning-solid-fg: #09090B;
+
+  --danger: #FB7185;
+  --danger-soft: rgba(244, 63, 94, 0.18);
+  --danger-border: rgba(251, 113, 133, 0.42);
+  --danger-solid: #E11D48;
+  --danger-solid-fg: #FFFFFF;
+
+  --info: #38BDF8;
+  --info-soft: rgba(56, 189, 248, 0.16);
+  --info-border: rgba(56, 189, 248, 0.38);
+
+  /* 100% Opaque Dark Semantic Row Surfaces (Abnormal-Only Highlighting) */
+  --row-success: #111B18;
+  --row-success-hover: #172420;
+  --row-danger: #2A131A;
+  --row-danger-hover: #371822;
+  --row-info: #0F1D29;
+  --row-info-hover: #152838;
+  --row-warning: #281F0D;
+  --row-warning-hover: #342811;
+  --row-selected: #17372D;
+  --row-neutral-hover: #172420;
+
+  --canvas-wash: radial-gradient(64% 38% at 50% 0%, rgba(16, 185, 129, 0.12) 0%, rgba(16, 185, 129, 0.03) 48%, transparent 100%);
+  --card-shadow: 0 1px 0 rgba(209, 250, 229, 0.05) inset, 0 2px 8px -2px rgba(0, 0, 0, 0.36);
+  --elevated-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(209, 250, 229, 0.10);
+  --elevated-bar-shadow: 0 -8px 24px -8px rgba(0, 0, 0, 0.56);
+  --floating-bar-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(209, 250, 229, 0.12);
+}
+
+@media (min-width: 1024px) {
+  :root,
+  html[data-theme="light"],
+  html[data-theme="dark"] {
+    --em-sticky-top: 64px;
+    --em-sticky-bottom: 12px;
+  }
+}
+
+/* 3-Tier Workbench Density Scale */
+html[data-density="ultra-compact"] {
+  --space-card: 0.875rem;
+  --row-py: 0.375rem;
+  --cell-px: 0.625rem;
+}
+
+html[data-density="compact"] {
+  --space-card: 1.125rem;
+  --row-py: 0.5625rem;
+  --cell-px: 0.75rem;
+}
+
+html[data-density="comfortable"] {
+  --space-card: 1.375rem;
+  --row-py: 0.8125rem;
+  --cell-px: 0.875rem;
+}
+
+@layer base {
+  html {
+    scrollbar-gutter: stable;
+  }
+
+  html,
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  ::selection {
+    background-color: var(--accent-tint);
+    color: var(--text-primary);
+  }
+
+  input,
+  textarea,
+  select {
+    caret-color: var(--accent);
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}
+
+@layer components {
+  /* Ambient Canvas Backdrop */
+  .em-canvas {
+    background-color: var(--bg-canvas);
+    background-image: var(--canvas-wash);
+    background-repeat: no-repeat;
+  }
+
+  /* Precision Workbench Panel & Card */
+  .em-panel,
+  .em-card {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+    padding: var(--space-card);
+  }
+
+  /* Elevated Floating Surface */
+  .em-elevated {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--elevated-shadow);
+  }
+
+  /* Flat Table Container */
+  .em-table-shell {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+  }
+
+  .em-th {
+    background-color: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0.5rem var(--cell-px);
+    text-align: left;
+    white-space: nowrap;
+    border-bottom: 1px solid var(--border-strong);
+  }
+
+  /* Accessible Desktop Table Column Resize Handle */
+  .em-th-resizable {
+    position: relative;
+    padding-right: calc(var(--cell-px) + 4px);
+  }
+
+  .em-col-resize-handle {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 10px;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-right: 1px;
+    z-index: 5;
+  }
+
+  .em-col-resize-bar {
+    width: 2px;
+    height: 14px;
+    border-radius: 9999px;
+    background-color: var(--border-strong);
+    opacity: 0.65;
+    transition: background-color 140ms var(--ease-out), height 140ms var(--ease-out), opacity 140ms var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .em-col-resize-handle:hover .em-col-resize-bar {
+      height: 100%;
+      border-radius: 0;
+      background-color: var(--accent);
+      opacity: 1;
+    }
+  }
+
+  .em-col-resize-handle:focus-visible {
+    outline: none;
+  }
+
+  .em-col-resize-handle:focus-visible .em-col-resize-bar,
+  .em-col-resize-handle[data-resizing="true"] .em-col-resize-bar {
+    height: 100%;
+    border-radius: 0;
+    background-color: var(--accent);
+    opacity: 1;
+  }
+
+  .em-td {
+    padding: var(--row-py) var(--cell-px);
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: middle;
+  }
+
+  tbody tr:last-child .em-td {
+    border-bottom: none;
+  }
+
+  /* 100% Opaque Semantic Row Surfaces (Abnormal-Only Highlight + 3px Status Bar) */
+  .em-row {
+    background-color: var(--bg-surface);
+    transition: background-color 140ms var(--ease-out);
+  }
+
+  /* Completed rows stay neutral to keep attention anchored on anomalies */
+  html[data-row-tint="true"] .em-row-success {
+    background-color: var(--bg-surface);
+  }
+
+  html[data-row-tint="true"] .em-row-info {
+    background-color: var(--row-info);
+  }
+
+  html[data-row-tint="true"] .em-row-warning {
+    background-color: var(--row-warning);
+  }
+
+  html[data-row-tint="true"] .em-row-danger {
+    background-color: var(--row-danger);
+  }
+
+  .em-row-selected {
+    background-color: var(--row-selected) !important;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .em-row:hover,
+    html[data-row-tint="true"] .em-row-success:hover {
+      background-color: var(--row-neutral-hover);
+    }
+    html[data-row-tint="true"] .em-row-danger:hover {
+      background-color: var(--row-danger-hover);
+    }
+    html[data-row-tint="true"] .em-row-info:hover {
+      background-color: var(--row-info-hover);
+    }
+    html[data-row-tint="true"] .em-row-warning:hover {
+      background-color: var(--row-warning-hover);
+    }
+  }
+
+  /* Form Input Standard (High-contrast --border-control + Accessible :focus-visible ring) */
+  .em-input {
+    width: 100%;
+    border-radius: 0.625rem;
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-control);
+    color: var(--text-primary);
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+
+  .em-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .em-input:focus:not(:focus-visible) {
+    border-color: var(--accent);
+    background-color: var(--bg-surface);
+    outline: none;
+  }
+
+  .em-input:focus-visible {
+    border-color: var(--accent);
+    background-color: var(--bg-surface);
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Primary Solid Emerald Button */
+  .em-btn-primary {
+    background-color: var(--accent-solid);
+    color: var(--accent-solid-fg);
+    border: 1px solid transparent;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .em-btn-primary:hover:not(:disabled) {
+      background-color: var(--accent-solid-hover);
+    }
+  }
+
+  .em-btn-primary:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .em-btn-primary:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Secondary Precision Outline Button (--border-control >= 3.1:1) */
+  .em-btn-secondary {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-control);
+    color: var(--text-primary);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .em-btn-secondary:hover:not(:disabled) {
+      border-color: var(--accent);
+      background-color: var(--bg-subtle);
+    }
+  }
+
+  .em-btn-secondary:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .em-btn-secondary:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Semantic Danger Soft Action Button */
+  .em-btn-danger {
+    background-color: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+    color: var(--danger);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .em-btn-danger:hover:not(:disabled) {
+      border-color: var(--danger);
+      background-color: var(--row-danger-hover);
+    }
+  }
+
+  .em-btn-danger:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .em-btn-danger:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Ghost Subtle Icon/Inline Button */
+  .em-btn-ghost {
+    background-color: transparent;
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .em-btn-ghost:hover:not(:disabled) {
+      background-color: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+  }
+
+  .em-btn-ghost:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .em-btn-ghost:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Mobile Drawer Sheet Height Fallback (vh -> dvh) */
+  .em-drawer-sheet {
+    height: 86vh;
+    height: 86dvh;
+  }
+
+  @media (min-width: 640px) {
+    .em-drawer-sheet {
+      height: 100%;
+    }
+  }
+
+  /* Coarse-Pointer 44px Hit Area Enhancement for Segmented Controls & Compact Icon Bars */
+  @media (pointer: coarse) {
+    .em-coarse-touch button,
+    .em-coarse-target {
+      min-height: 44px;
+      min-width: 40px;
+    }
+  }
+}
+
+/* Tabular Numerals */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Command Palette Anchor Highlight */
+@keyframes settingAnchorFlash {
+  0% {
+    box-shadow: 0 0 0 0 var(--accent);
+    border-color: var(--accent);
+  }
+  30% {
+    box-shadow: 0 0 0 3px var(--accent-tint);
+    border-color: var(--accent);
+  }
+  100% {
+    box-shadow: var(--card-shadow);
+    border-color: var(--border-strong);
+  }
+}
+
+.setting-anchor-flash {
+  animation: settingAnchorFlash 2s var(--ease-out);
+}
+
+/* Reduced Motion Respect (Never freeze [data-loading-spinner] indicators) */
+@media (prefers-reduced-motion: reduce) {
+  *:not([data-loading-spinner]),
+  *:not([data-loading-spinner])::before,
+  *:not([data-loading-spinner])::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  [data-loading-spinner] {
+    animation-duration: 1.1s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
+html[data-reduce-motion="true"] *:not([data-loading-spinner]),
+html[data-reduce-motion="true"] *:not([data-loading-spinner])::before,
+html[data-reduce-motion="true"] *:not([data-loading-spinner])::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+html[data-reduce-motion="true"] [data-loading-spinner] {
+  animation-duration: 1.1s !important;
+  animation-iteration-count: infinite !important;
+}
+
+/* Mobile & Landscape Safe Area Utilities */
+.safe-px {
+  padding-left: max(0.875rem, env(safe-area-inset-left));
+  padding-right: max(0.875rem, env(safe-area-inset-right));
+}
+
+.safe-pb {
+  padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
+}
+
+.safe-content-pb {
+  padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+}
+
+@media (min-width: 1024px) {
+  .safe-content-pb {
+    padding-bottom: 2rem;
+  }
+}
+
+/* Short-landscape guards (<= 500px viewport height): unstick sub-bars & docks */
+@media (max-height: 500px) {
+  .em-settings-subbar,
+  .em-sticky-dock {
+    position: static !important;
+  }
+  .em-save-bar-clean {
+    display: none !important;
+  }
+}
+
+/* Short-landscape compression (<= 450px height, e.g. 844x390): compress mobile top/bottom bars to 44px */
+@media (max-height: 450px) {
+  :root,
+  html[data-theme="light"],
+  html[data-theme="dark"] {
+    --em-sticky-top: 52px;
+    --em-sticky-bottom: calc(52px + env(safe-area-inset-bottom));
+  }
+
+  .em-mobile-topbar {
+    height: 44px;
+  }
+
+  .em-mobile-topbar-inner {
+    height: 43px !important;
+  }
+
+  .em-mobile-brand {
+    min-height: 36px !important;
+    height: 36px;
+  }
+
+  .em-mobile-brand svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  .em-mobile-topbar-actions > button {
+    width: 36px !important;
+    height: 36px !important;
+    min-width: 36px !important;
+    min-height: 36px !important;
+    border-radius: 0.5rem !important;
+  }
+
+  .em-mobile-topbar-actions .em-coarse-touch button {
+    height: 30px !important;
+    min-height: 30px !important;
+    min-width: 32px !important;
+    padding-left: 0.5rem !important;
+    padding-right: 0.5rem !important;
+  }
+
+  .em-mobile-bottombar {
+    padding-bottom: env(safe-area-inset-bottom) !important;
+  }
+
+  .em-mobile-nav-btn {
+    min-height: 43px !important;
+    height: 43px;
+    gap: 0.125rem;
+  }
+
+  .em-mobile-nav-icon {
+    width: 16px !important;
+    height: 16px !important;
+  }
+
+  .em-main-workspace {
+    padding-top: 0.75rem !important;
+  }
+
+  .safe-content-pb {
+    padding-bottom: calc(3.75rem + env(safe-area-inset-bottom));
+  }
+}
+
+/* Landscape wide enough (>= 560px) & short height (<= 450px): place bottom-nav icon & label inline */
+@media (min-width: 560px) and (max-height: 450px) {
+  .em-mobile-nav-btn {
+    flex-direction: row !important;
+    gap: 0.375rem !important;
+  }
+}
+
+/* Preserve desktop (>= 1024px) sticky offsets & bottom spacing even on short windows */
+@media (min-width: 1024px) and (max-height: 450px) {
+  :root,
+  html[data-theme="light"],
+  html[data-theme="dark"] {
+    --em-sticky-top: 64px;
+    --em-sticky-bottom: 12px;
+  }
+
+  .safe-content-pb {
+    padding-bottom: 2rem;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

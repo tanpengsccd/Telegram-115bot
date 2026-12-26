@@ -1,0 +1,34 @@
+{
+  "name": "telegram-115bot-themes",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev:obsidian-prism": "vite --config obsidian-prism/vite.config.ts",
+    "typecheck:obsidian-prism": "tsc -p obsidian-prism/tsconfig.json --noEmit",
+    "build:obsidian-prism": "vite build --config obsidian-prism/vite.config.ts",
+    "dev:emerald": "vite --config emerald-command/vite.config.ts",
+    "typecheck:emerald": "tsc -p emerald-command/tsconfig.json --noEmit",
+    "build:emerald": "vite build --config emerald-command/vite.config.ts",
+    "build:all": "npm run build:obsidian-prism && npm run build:emerald"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.2.5",
+    "@fontsource-variable/jetbrains-mono": "^5.2.5",
+    "lucide-react": "^0.469.0",
+    "motion": "^12.4.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "sonner": "^2.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.4",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1"
+  }
+}

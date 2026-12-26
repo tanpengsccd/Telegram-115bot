@@ -1,310 +1,97 @@
-# Telegram-115Bot（增强版 · Telegram + Web 控制台 + REST API）
+# Telegram-115Bot
 
-一个基于 Python 的 115 网盘离线下载与管理工具，支持 **Telegram 机器人交互控制**、**手机/桌面自适应 Web 控制台（PWA）** 以及 **外部 REST API 调用**（FastAPI + React/Tailwind）。
-
-> 本项目 Fork 自上游仓库 [`qiqiandfei/Telegram-115bot`](https://github.com/qiqiandfei/Telegram-115bot)，共同祖先版本（`v3.2.13`）的原始说明文档见：[上游分叉基线 README (`a5a1808`)](https://github.com/qiqiandfei/Telegram-115bot/blob/a5a1808e5856023928d26bddb0ba9c5414208621/README.md)。
+基于 **115 开放平台** 的 Telegram 离线下载机器人、**插件化双皮肤 Web 控制台（PWA）** 与 **原生 Streamable HTTP MCP 服务端**。支持零配置向导启动、多格式链接/文档批量解析、自适应轮询与指数退避重试、全站敏感信息一键脱敏，以及 AI Agent（Claude / Cursor / Antigravity / Magpie）通过 MCP 直接管理 115 离线任务。
 
 ---
 
-## 核心特性与改动总结
+## Web 控制台双主题预览
 
-### 1. Telegram 控制面板与交互体验
-- **常驻底部唯一控制面板**：2 页布局，默认开启「对话极简模式」（除导出日志外仅保留最新一条结果消息）；短时间连发多个文件时支持 **3 秒防抖置底**（`panel_refresh_debounce_sec`），面板只重发一次不刷屏。
-- **表情状态反馈**：收到授权用户消息/文件后立即标记 `👀`，处理完成变为 `👌`，异常或无法识别标记 `😢`。
-- **统一任务队列（已合并重试列表）**：支持 `全部 / 进行中 / 待重试 / 已完成 / 已失败` 5 状态筛选，记录全部按钮化展示，点击查看逐条磁力明细、第 N 次尝试与下次重试时间，支持手动立即重试、单删与批量清空。
-- **115 官方云端任务管理**：支持 `/cloud_tasks` 或面板分页浏览、单条删除（仅删记录 / 含源文件删除）与一键清空已完成 / 失败 / 全部记录。
-- **精简聚焦**：移除电影订阅与爬虫相关命令及定时任务，专注离线下载、队列追踪与网盘管理。
+内置 **CFSM 风格独立 SPA 皮肤插件系统**，默认随仓提供两套风格迥异的官方皮肤（均支持浅色 / 深色 / 跟随系统三态、Dark Reader 按需锁、`⌘K` 全局命令面板、URL 刷新持久化与移动端 PWA），并支持从 GitHub URL、ZIP 包或远程商店热插拔扩展第三方皮肤（开发契约见 [THEME_DEVELOP.md](THEME_DEVELOP.md)）。
 
-### 2. 多格式文件解析与批量任务确认流
-- **多格式无 500KB 限制**：纯 Python 解析 `.txt`、`.csv`、`.html`、`.htm`、`.xlsx`、`.xlsm`、`.xls`、`.torrent`，自动识别 `magnet:` / `ed2k://` / `thunder://` / `.torrent` 链接并去重。
-- **多链接预览确认 + 一键默认目录**：文件匹配超过 1 条链接时先回传 `原文件名+数量V+时间.txt` 预览清单；直接提供 **「✅ 确认下载至默认文件夹」** 与 **「📂 确认并下载至其他文件夹」**（默认目录持久化至 SQLite）。
-- **30 秒超时自动确认 + 取消倒计时按钮**：若 `30` 秒（`file_confirm_auto_timeout_sec` 可配，设为 `0` 关闭）内未操作，自动开始下载到默认目录；点击 **「⏸ 取消30秒自动倒计时」** 仅取消倒计时，保留任务供后续手动决定。
-- **多文件并发确认隔离**：每个文件绑定独立 `confirm_id`，连续发送多个文件按任意顺序点选目录互不覆盖。
+### 1. Obsidian Prism · 暗曜棱镜（默认）
 
-### 3. 115 批量 API 优化、自适应轮询与自动重试
-- **ETA 自适应轮询 + 10 分钟无进度早停**：按剩余预计时间动态拉长轮询间隔，配合按需分页与第 1 页 3 秒共享缓存大幅降低 API 消耗。
-- **批量后处理提速**：`create_strm: false` 时跳过逐项目录查询；批量任务先立即发送引用原消息的完成汇总，再后台执行递归扁平垃圾清理、100 条分批删除、`clear_cloud_task(4)` 一步清云端记录与磁力备份 TXT 上传。
-- **自动重试开关（默认关闭）+ 2 倍指数退避**：可在 TG 面板第 2 页或 Web 设置页实时开关（开启时自动展示完整使用说明）；开启后每轮等待时间翻倍直到达到上限（24h / 2天 / 4天 / 8天 / 16天），成功或最终失败均引用原消息通知。
-- **稳定性增强**：修复 115 `code: 10008` 重复提交死循环、`ed2k`/Base32 磁力匹配差异、Token 过期降级不崩溃以及 Telegram `HTTPXRequest` 长连接防 502 问题。
+| 暗曜深色模式 | 冰川浅色模式 |
+| :---: | :---: |
+| ![Obsidian Prism 深色总览](docs/screenshots/obsidian-dashboard-dark.png) | ![Obsidian Prism 浅色总览](docs/screenshots/obsidian-dashboard-light.png) |
 
-### 4. 零配置启动、Web 管理端（手机/桌面 PWA）与外部 REST API
-- **零配置全屏初始化向导**：无需手写 `config.yaml`，直接启动即可访问 Web（`:8115`）通过 3 步向导完成管理员账号、115 AppID 扫码授权、可选 Telegram Bot 与初始目录配置；已有配置或恢复备份自动跳过向导。
-- **Web 全量可视化配置 & TG Bot 热启停**：115 AppID、TG Bot（支持开关与热启停，改 Token 无需重启容器）、分类目录增删改、清理策略、STRM/Emby、Aria2、重试与联动设置均可在 Web 可视化维护。
-- **单目录纯用户数据 + 版本化原子 `config.yaml`**：通过 `DATA_DIR`（或自动识别 Docker `/config`、本地 `config/`）固定持久目录，目录内 **100% 仅存放持久用户数据**（`config.yaml`、`db.db`、`115_tokens.json`、`user_session.session`），运行日志独立移至 `tmp/115bot.log`；所有写入采用原子替换 + SQLite 单文件事务模式，支持外部脚本随时热备份且可完整恢复；Web 端提供带 `config_version` / `db_schema_version` 的纯 `config.yaml` 一键导出与校验迁移导入。
-- **双模式运行 & REST API**：默认由 `app/115bot.py` 同进程运行（共享实时进度、115 限流器与 Token），也支持 `app/web_server.py` 独立纯 Web 模式；Web 登录采用 PBKDF2-SHA256 + `HttpOnly` Cookie，外部 API 支持 `X-API-Key` / `Authorization: Bearer`，自带 Swagger 文档（`/docs`）与 SSE 实时推送。
+### 2. Emerald Command · 翡翠工作台
+
+| 翡翠浅色双层工作台总览 | 115 云端任务高密度语义行表 |
+| :---: | :---: |
+| ![Emerald Command 浅色总览](docs/screenshots/emerald-dashboard-light.png) | ![Emerald Command 115 云端任务](docs/screenshots/emerald-cloud-tasks.png) |
 
 ---
 
-## 项目目录结构
+## 核心功能展示
 
-```text
-.
-├── app/
-│   ├── 115bot.py                 # 主入口（TG Bot + 内嵌 Web/API）
-│   ├── web_server.py             # 纯 Web + REST API 独立启动入口
-│   ├── init.py                   # 全局初始化、配置加载与数据库初始化
-│   ├── config.yaml.example       # 配置文件模板
-│   ├── core/                     # 115 OpenAPI、批量任务、自动重试、调度器
-│   ├── handlers/                 # Telegram 命令与回调处理器
-│   ├── utils/                    # 多格式链接解析、任务追踪、自适应轮询、设置与队列
-│   └── web/                      # FastAPI 后端、鉴权、115 扫码、SSE 与静态产物（static/）
-├── web-frontend/                 # React + Vite + Tailwind CSS + PWA 前端源码
-├── config/
-│   └── config.yaml.example       # 配置文件模板（复制为 config/config.yaml 使用）
-├── create_tg_session_file.py     # 大视频（>20MB）转存所需的 Telethon Session 生成脚本
-├── Dockerfile                    # 多阶段构建（Node 打包前端 + Python 后端）
-├── Dockerfile.base               # Python 3.13 + Playwright 基础镜像
-├── docker-compose.yaml           # Docker Compose 编排文件（映射 8115 端口）
-├── build.sh                      # 本地镜像构建脚本
-├── requirements.txt              # Python 依赖清单
-└── test_*.py                     # 自动化单元测试套件（9 组）
-```
+| 皮肤插件中心（热切 / 预览 / 安装扩展） | 全站敏感信息一键脱敏（防窥 / 防截屏泄密） |
+| :---: | :---: |
+| ![皮肤插件中心](docs/screenshots/obsidian-themes-center.png) | ![全站敏感信息脱敏模式](docs/screenshots/obsidian-privacy-mode.png) |
+
+| 原生 Streamable HTTP MCP 服务面板 | 移动端 PWA 响应式界面 |
+| :---: | :---: |
+| ![MCP 服务接入与权限面板](docs/screenshots/obsidian-mcp-settings.png) | <img src="docs/screenshots/obsidian-mobile-dark.png" alt="移动端响应式总览" width="320" /> |
+
+- **皮肤插件系统**：支持一键切换、新标签隔离预览（`/?theme_preview=<id>`）、GitHub URL / 本地 `.zip` 安装与卸载、单皮肤独立参数持久化，以及防自锁应急入口 `/?theme=obsidian-prism`。
+- **全站 + MCP 双层隐私保护**：顶栏 / `⌘K` 一键开启 Web「隐私脱敏」即时隐藏账号、UID、路径、文件名、磁力链接、审计详情与日志；MCP 服务端同步提供 `mask_sensitive` 脱敏开关。
+- **115 安全防误删护栏**：清空已完成离线记录严格使用官方 `flag=0`（保留源文件），底层硬锁拦截 `flag=4/5` 批量删源文件；批量下载完成后自动按阈值（默认 `100M`）清理广告小文件并上传磁力备份清单。
+- **原生 MCP 服务（`POST /mcp`）**：零新增依赖实现无状态 Streamable HTTP（兼容 `2025-11-25` ~ `2024-11-05`），暴露 **9 只读 + 6 读写共 15 个 `tg115_*` 工具**，支持 `read_only` / `full` 双档权限、独立 Bearer Token、高危删源文件独立锁与本地 Stdio 桥接（[scripts/mcp_stdio_bridge.py](scripts/mcp_stdio_bridge.py)）。
 
 ---
 
-## 完整使用流程
+## Telegram 机器人核心能力
 
-### 第一步：准备前置凭据
-
-1. **申请 115 开放平台 AppID（强烈推荐）**
-   - 前往 [115 开放平台](https://open.115.com/) 创建应用，审核通过后获取 `115_app_id`。
-   - 填写 `115_app_id` 后即可在 Telegram 或 Web 端直接扫码授权，无需手动抓取/维护 Token。
-2. **创建 Telegram 机器人（如仅使用纯 Web/API 模式可跳过）**
-   - 在 Telegram 中通过 `@BotFather` 创建机器人获取 `bot_token`。
-   - 通过 `@getidsbot` 获取你的数字用户 ID，填入 `allowed_user`（支持单个 ID 或列表 `[123456, 789012]`）。
+| 模块 | 核心功能 |
+| :--- | :--- |
+| **多格式链接与文档投递** | 直接发送/转发 `magnet:`、`.torrent`、`ed2k://`、`thunder://` 链接，或上传 `.txt` / `.csv` / `.html` / `.xlsx` / `.xls` / `.torrent` 文件自动提取去重；多链接自动回传确认清单并支持 30 秒倒计时一键下默认目录 |
+| **批量下载与智能重试** | 按 115 接口 115 条/批提交、ETA 自适应轮询 + 10 分钟停滞早停；后台 2 倍指数退避重试（上限 24h~16 天可调），自动生成磁力清单 `.txt`、按阈值清理垃圾文件、可选生成 `.strm` 并通知 Emby 扫库 |
+| **常驻底部控制面板** | 极简消息流 + 表情反馈 + 常驻内联面板：统一任务队列（按状态筛选、逐条明细、手动重试）、115 官方云端任务分页/单删/安全清空、扫码授权、配额与容量查询、实时日志导出 |
+| **大视频直传与混合运行** | 可选 Telethon 支持转发 >20MB 大视频直传 115；支持 TG + Web 混合运行或纯 Web/API/MCP 模式，Web 端改配置即原子写入 `config.yaml` 并热重启 TG Bot |
 
 ---
 
-### 第二步：零配置直接启动（无需手写 `config.yaml`）
+## 快速部署与 MCP 接入
 
-现在**无需手动复制或编辑 `config.yaml`**！直接按下面任意一种方式启动后，打开 `http://<服务器IP>:8115` 即可通过 **3 步可视化向导**完成全部初始化：
-1. **设置管理员账号与密码**（PBKDF2 哈希存入 `config/config.yaml`）；
-2. **填写 115 AppID 并直接扫码授权**（可跳过稍后配置）；
-3. **可选填写 Telegram Bot Token / 用户 ID 与初始下载目录** → 点击完成，系统自动原子写入 `config/config.yaml`、自动登录并热启动 TG Bot。
-
-> **迁移与备份说明**：
-> - 所有持久用户数据固定存放在 `config/`（Docker 中为 `/config`，亦可用环境变量 `DATA_DIR` 指定），日志独立放在 `tmp/115bot.log`，外部备份脚本（如 1Panel 定时备份 / `rsync` / `tar`）可随时热备份 `config/` 并完整恢复。
-> - 也可随时在 Web「设置 → 导入导出 / 安全 / 日志」一键导出或上传导入携带 `config_version` 与 `db_schema_version` 的完整 `config.yaml`。
-> - 如需传统方式手动预填配置，可参考 [config/config.yaml.example](config/config.yaml.example)。
-
----
-
-### 第三步：部署与启动（三种方式任选）
-
-#### 方式 1：本地 / tmux 联合启动（推荐，TG Bot + Web + API 同进程）
-1. 准备 Python 3.12+ / 3.13 虚拟环境并安装依赖：
-   ```bash
-   python3 -m venv .venv
-   .venv/bin/pip install -r requirements.txt
-   ```
-   > 若使用 `uv`：`uv venv && uv pip install -r requirements.txt`。
-   > 若精简版 Debian 缺少 `ensurepip`：先 `python3 -m venv --without-pip .venv`，再用 `get-pip.py` 安装 `pip`。
-2. 如服务器无法直连 Telegram，设置代理并将 115 域名加入 `NO_PROXY` 走直连：
-   ```bash
-   export HTTP_PROXY="http://127.0.0.1:<代理端口>"
-   export HTTPS_PROXY="http://127.0.0.1:<代理端口>"
-   export NO_PROXY="localhost,127.0.0.1,::1,proapi.115.com,passportapi.115.com,qrcodeapi.115.com"
-   ```
-3. 启动服务：
-   ```bash
-   .venv/bin/python app/115bot.py
-   ```
-
-#### 方式 2：纯 Web + REST API 独立启动（无需 Telegram）
-```bash
-.venv/bin/python app/web_server.py
-```
-
-#### 方式 3：Docker Compose 一键部署
-1. 修改 [docker-compose.yaml](docker-compose.yaml) 中的挂载卷路径（`config/`、`tmp/`、`media/`、`CloudNAS/`）与代理环境变量（如需）。
-2. 本地构建并启动（[Dockerfile](Dockerfile) 采用多阶段构建，自动打包 React 前端与 Python 后端）：
-   ```bash
-   bash build.sh
-   docker compose up -d
-   ```
-
----
-
-### 第四步：115 账号扫码授权
-
-启动后若尚未授权或 Token 已过期，程序不会崩溃退出，可通过任一端直接完成扫码授权：
-- **Telegram 端**：发送 `/auth`（或点击底部面板第 2 页「🔑 115 扫码授权」），用手机 115 App 扫码确认。
-- **Web 端**：访问 `http://<服务器IP>:8115` 登录，在「总览」页点击右上角 **「115 扫码授权」**，用 115 App 扫码确认，页面自动完成授权并刷新账号、配额与容量信息。
-
----
-
-### 第五步：日常使用流程
-
-#### A. Telegram 端使用流程
-
-1. **打开控制面板**：发送 `/start` 或 `/menu`，常驻底部主控面板即出现（支持翻页查看全部功能）。
-2. **直接发送/转发链接**：
-   - 发送单条或多条 `magnet:` / `ed2k://` / `thunder://` / `.torrent` 链接（支持纯文本、图片配文、超链接实体，短时间多条消息自动合并）。
-   - 多链接文本的首行/尾行非链接文字会自动提取为 115 子文件夹名。
-   - 若已记住默认目录则自动提交；否则弹出目录选择按钮。
-3. **发送多格式链接文件**：
-   - 直接发送 `.txt` / `.csv` / `.html` / `.htm` / `.xlsx` / `.xlsm` / `.xls` / `.torrent` 文件（无 500KB 限制）。
-   - 仅含 1 条链接时直接提交；超过 1 条链接时，机器人先回复 `原文件名+数量V+时间.txt` 清单供核对：
-     - **✅ 确认下载至默认文件夹**：一键开始下载到默认目录；
-     - **📂 确认并下载至其他文件夹**：弹出该文件专属的分类目录选择器（连发多个文件并发确认互不干扰）；
-     - **⏸ 取消30秒自动倒计时**：停止 30 秒自动下载倒计时，保留任务与手动按钮；
-     - **❌ 取消下载**：放弃本次提交。
-4. **队列追踪、云端清理与自动重试**：
-   - **📥 任务队列（`/tasks`）**：按状态筛选，点击任务按钮查看逐条磁力明细、第 N 次尝试、下次重试时间，可手动 **🔄 立即重试** 或删除记录。
-   - **☁️ 115云端任务（`/cloud_tasks`）**：分页浏览 115 官方任务，支持单条删除（仅删记录 / 含源文件）与批量清空。
-   - **🔁 自动重试开关（面板第 2 页）**：默认关闭，点击开启后自动推送完整使用说明；可在 **⏱ 重试上限** 调整最长等待时长。
-
-**Telegram 常用命令速查：**
-
-| 命令 | 说明 |
-|---|---|
-| `/start`、`/menu` | 打开并置底主控面板 |
-| `/status` | 查看 115 账号、VIP、离线配额与重置倒计时、网盘容量及下载目录 |
-| `/tasks` | 打开统一任务队列与逐条磁力明细 |
-| `/rl` | 直接打开任务队列「待重试」筛选视图 |
-| `/cloud_tasks` | 管理 115 官方云端离线任务 |
-| `/log` | 导出并发送最新运行日志文件（`115bot.log`） |
-| `/minimal` | 切换对话极简模式 |
-| `/reset_save_path` | 重置已记住的默认保存目录 |
-| `/auth` | 115 开放平台扫码授权 |
-| `/reload` | 热重载 `config/config.yaml` 配置 |
-| `/av <番号>` | 自动检索番号磁力并提交离线下载 |
-| `/sync` | 同步指定目录并创建 `.strm` 软链（⚠️ 见下方警告） |
-| `/help` | 查看完整命令与操作说明 |
-| `/q` | 取消当前交互会话 |
-
----
-
-#### B. Web 控制台使用流程（手机端 & 桌面端）
-
-1. **打开与安装 PWA**：
-   - 浏览器访问 `http://<服务器IP>:8115`（公网访问建议通过 1Panel / Nginx 反代配置 HTTPS）。
-   - 手机端（iOS Safari / Android Chrome）可点击「添加到主屏幕」，以独立 App 形态运行并自动适配底部 5-Tab 导航栏与安全区。
-   - 使用 `config.yaml` 中配置的 `web.username` / `web.password` 登录（未配置密码时从首次启动日志中获取随机初始密码）。
-2. **总览页**：查看 115 账号/VIP、离线配额进度条与重置倒计时、网盘剩余空间、已配置目录，支持弹窗扫码授权。
-3. **下载页**：
-   - 拖拽或点选上传 `.txt / .csv / .html / .htm / Excel / .torrent` 文件 → 系统解析后呈现**可勾选预览清单**，自由勾选所需链接；
-   - 或在文本框粘贴链接/批量文本（可点「先识别预览」核对或直接提交）；
-   - 选择保存目录（默认预选记忆目录）、填写可选子文件夹名、勾选「完成后同步推送汇总到 Telegram」→ 点击 **「开始下载」** 即入队并跳转队列页。
-4. **队列页（SSE 实时同步）**：
-   - 自动实时更新进度与状态，按 5 种状态筛选；
-   - 点击卡片查看逐条磁力明细（手机端为底部抽屉），支持只看未完成、手动立即重试、删除记录与清空已完成/已失败记录。
-5. **云端页**：分页管理 115 官方离线任务，支持单删（仅删记录 / 含源文件）与一键清空已完成 / 失败 / 全部记录。
-6. **设置页**：
-   - 切换**自动重试开关**（开启时直接展示完整使用说明）与最长等待上限；
-   - 开关 **Web/API 下载完成同步通知 TG**、重置默认目录、热重载配置；
-   - 查看/复制/重新生成 **API Key**、修改 Web 登录账号密码；
-   - 内置 **实时运行日志终端（SSE）** 与一键下载完整 `115bot.log`。
-
----
-
-#### C. 外部 REST API 调用流程
-
-- **Swagger 交互文档**：`http://<服务器IP>:8115/docs`（OpenAPI JSON 位于 `/openapi.json`）。
-- **鉴权方式**：请求头传入 `X-API-Key: <API_KEY>` 或 `Authorization: Bearer <API_KEY>`（在 Web「设置」页一键复制，支持随时重置）。
-
-**核心 API 端点一览：**
-
-| 方法与路径 | 用途 |
-|---|---|
-| `GET /api/v1/health` | 健康检查（免鉴权） |
-| `GET /api/v1/status` | 获取 115 账号、配额、容量、目录与系统状态 |
-| `POST /api/v1/115/qr/start` / `GET /api/v1/115/qr/{id}` | 启动与轮询 115 PKCE 扫码授权 |
-| `POST /api/v1/files/parse` | 上传多格式链接文件，仅解析返回链接清单（不提交） |
-| `POST /api/v1/files/submit` | 上传多格式链接文件，解析并直接入队下载 |
-| `POST /api/v1/downloads/parse-text` | 解析原始文本中的链接与建议文件夹名 |
-| `POST /api/v1/downloads/submit` | 提交链接列表或原始文本离线下载（返回 `tracker_id`） |
-| `GET /api/v1/tasks` | 查询统一任务队列（支持 `filter=all\|run\|retry\|done\|fail`） |
-| `GET /api/v1/tasks/live/{task_id}` | 查询进行中/近期任务的实时逐条进度 |
-| `GET /api/v1/tasks/groups/{group_id}` | 查询持久化任务组明细与分页 |
-| `POST /api/v1/tasks/groups/{group_id}/retry` | 手动立即重试指定任务组的失败项 |
-| `DELETE /api/v1/tasks/groups/{group_id}` | 删除任务组记录（不删网盘文件） |
-| `GET /api/v1/cloud/tasks?page=1` | 分页获取 115 官方云端离线任务 |
-| `DELETE /api/v1/cloud/tasks/{info_hash}?delete_source=false` | 删除单条 115 云端任务（可选同时删源文件） |
-| `POST /api/v1/cloud/tasks/clear` | 批量清空云端任务（`flag`: `1`全部 / `2`失败 / `4`已完成） |
-| `GET/PUT /api/v1/config` | 读取与可视化保存全量配置（原子落盘 + 热启停 TG Bot） |
-| `GET /api/v1/config/export` / `POST /api/v1/config/import` | 导出带版本号的完整 `config.yaml` / 上传校验迁移导入 |
-| `GET /api/v1/tg/status` / `POST /api/v1/tg/restart` | 查看 Telegram Bot 在线状态与热重启 |
-| `GET/PATCH /api/v1/settings` | 快捷切换自动重试开关、上限、TG 通知与默认目录 |
-| `GET /api/v1/logs` / `GET /api/v1/logs/download` | 获取最近日志或下载完整 `115bot.log` |
-| `GET /api/v1/events/stream` / `GET /api/v1/logs/stream` | SSE 实时任务进度流与实时日志流（支持 `?api_key=`） |
-
-**快速调用示例（`curl`）：**
+### 1. 启动服务（零配置 Web 向导）
 
 ```bash
-# 1. 查询账号状态与剩余配额
-curl -H "X-API-Key: <YOUR_API_KEY>" \
-  "http://127.0.0.1:8115/api/v1/status"
+# Docker Compose（推荐）
+docker compose up -d
 
-# 2. 提交磁力/ed2k 链接到默认目录（可选关闭 TG 通知）
-curl -X POST "http://127.0.0.1:8115/api/v1/downloads/submit" \
-  -H "X-API-Key: <YOUR_API_KEY>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "links": ["magnet:?xt=urn:btih:..."],
-    "custom_folder_name": "合集名称",
-    "notify_tg": true
-  }'
-
-# 3. 上传多格式文件并直接提交下载（支持 .txt/.csv/.html/.htm/.xlsx/.xls/.torrent）
-curl -X POST "http://127.0.0.1:8115/api/v1/files/submit" \
-  -H "X-API-Key: <YOUR_API_KEY>" \
-  -F "file=@/path/to/links.xlsx" \
-  -F "notify_tg=true"
-
-# 4. 查询待重试队列
-curl -H "X-API-Key: <YOUR_API_KEY>" \
-  "http://127.0.0.1:8115/api/v1/tasks?filter=retry"
+# 或宿主机直接运行（Python 3.10+）
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python app/115bot.py
 ```
 
----
+启动后访问 `http://<server-ip>:8115`，首次打开按 3 步 Web 向导完成管理员账号与 115 扫码授权即可（Swagger 文档位于 `/docs`）。
 
-## 进阶配置说明
+### 2. MCP 客户端一键接入
 
-### 1. Telegram 大视频转存（>20MB）
-Telegram Bot API 限制机器人只能直接下载 20MB 以内的文件；如需转发大于 20MB 的视频到 115 网盘，请配置 Telethon 用户客户端：
-1. 在 [Telegram Development Platform](https://my.telegram.org/auth) 申请 `tg_api_id` 与 `tg_api_hash`。
-2. 在 `config/config.yaml` 中填写 `bot_name`（注意字段名是 `bot_name`）、`tg_api_id`、`tg_api_hash`。
-3. 在 `create_tg_session_file.py` 中填入 `API_ID` 与 `API_HASH` 后执行：
-   ```bash
-   .venv/bin/python create_tg_session_file.py
-   ```
-   按提示输入手机号与验证码，将生成的 `user_session.session` 放入 `config/` 目录即可。
-> 不配置此步骤完全不影响离线下载、Web 端与 REST API 的正常使用。
+在 Web 控制台 **系统设置 → 核心凭证 → MCP 服务接入** 可一键复制含当前地址的配置：
 
-### 2. 重要安全提醒
-- ⚠️ **目录同步警告**：`/sync` 命令会**删除目标目录下的所有原有文件**（包括元数据），大规模同步亦可能触发 115 风控，请务必核对路径后谨慎使用。
-- ⚠️ **公网暴露 Web 端**：建议在 `config.yaml` 中设置高强度 `web.password`，并通过 1Panel / Nginx 反向代理启用 HTTPS。
+```json
+{
+  "mcpServers": {
+    "telegram-115bot": {
+      "type": "streamable-http",
+      "url": "https://panel.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_TOKEN>"
+      }
+    }
+  }
+}
+```
 
----
+### 3. 测试验证
 
-## 本地开发、前端重打包与测试
-
-### 1. 前端重新构建（仅修改 `web-frontend/` 源码时需要）
-仓库已包含编译好的静态文件于 `app/web/static/`，直接启动 Python 即可使用。修改前端后可通过 Docker 临时 Node 容器重新构建（无需宿主机安装 Node.js）：
 ```bash
-docker run --rm -v "$(pwd)/web-frontend:/work" -w /work node:22-alpine \
-  sh -c "npm install --no-audit --no-fund && npm run build"
-rm -rf app/web/static && mkdir -p app/web/static && cp -r web-frontend/dist/. app/web/static/
-```
-
-### 2. 运行全套单元测试（无需真实凭证与网络）
-```bash
-.venv/bin/python -m compileall -q app
-.venv/bin/python test_config_store_and_setup.py
-.venv/bin/python test_web_api.py
-.venv/bin/python test_file_link_parser_and_confirm.py
-.venv/bin/python test_batch_api_optimization.py
-.venv/bin/python test_runtime_bugfixes.py
-.venv/bin/python test_adaptive_polling_and_dedup.py
-.venv/bin/python test_panel_and_reactions.py
-.venv/bin/python test_startup_token_handling.py
-.venv/bin/python test_txt_handler.py
-.venv/bin/python test_unified_link_extraction.py
+.venv/bin/pytest -q --ignore=test_txt_handler.py && .venv/bin/python test_txt_handler.py
 ```
 
 ---
 
-## 许可证与免责声明
+## 文档与许可
 
-本项目基于 [MIT License](LICENSE) 开源，仅供个人学习与技术研究使用，请遵守相关法律法规与网盘服务条款，使用者需自行承担使用风险。
+- 第三方皮肤开发契约：[THEME_DEVELOP.md](THEME_DEVELOP.md)
+- 开源许可：[LICENSE](LICENSE)

@@ -69,14 +69,29 @@ def delete_setting(key: str) -> bool:
     return False
 
 
+def _escape_like_prefix(prefix: str) -> str:
+    """转义 SQLite LIKE 通配符（\\, %, _），防止按前缀删除时误匹配无关配置键。"""
+    escaped = str(prefix).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}%"
+
+
 def delete_settings_by_prefix(prefix: str) -> bool:
+    if not prefix:
+        return False
+    pattern = _escape_like_prefix(prefix)
     try:
         with SqlLiteLib() as sqlite:
             if not _settings_table_exists(sqlite):
                 return False
-            exists = sqlite.query_one("SELECT COUNT(*) FROM bot_setting WHERE key LIKE ?", (f"{prefix}%",)) or 0
+            exists = sqlite.query_one(
+                "SELECT COUNT(*) FROM bot_setting WHERE key LIKE ? ESCAPE '\\'",
+                (pattern,),
+            ) or 0
             if exists:
-                sqlite.execute_sql("DELETE FROM bot_setting WHERE key LIKE ?", (f"{prefix}%",))
+                sqlite.execute_sql(
+                    "DELETE FROM bot_setting WHERE key LIKE ? ESCAPE '\\'",
+                    (pattern,),
+                )
                 return True
     except Exception:
         pass
@@ -96,11 +111,14 @@ def normalize_retry_cap_hours(value) -> int:
 
 
 def get_retry_max_wait_hours() -> int:
+    """读取重试最长等待上限（以 config.yaml / init.bot_config 为单真源，兼容纯 DB 隔离单测）。"""
+    cfg = getattr(init, "bot_config", None)
+    if isinstance(cfg, dict) and RETRY_CAP_SETTING_KEY in cfg and cfg.get(RETRY_CAP_SETTING_KEY) is not None:
+        return normalize_retry_cap_hours(cfg.get(RETRY_CAP_SETTING_KEY))
     value = get_setting(RETRY_CAP_SETTING_KEY)
-    if value is None:
-        cfg = getattr(init, "bot_config", None) or {}
-        value = cfg.get(RETRY_CAP_SETTING_KEY, DEFAULT_RETRY_MAX_WAIT_HOURS) if isinstance(cfg, dict) else DEFAULT_RETRY_MAX_WAIT_HOURS
-    return normalize_retry_cap_hours(value)
+    if value is not None:
+        return normalize_retry_cap_hours(value)
+    return DEFAULT_RETRY_MAX_WAIT_HOURS
 
 
 def get_retry_max_wait_seconds() -> int:
@@ -157,14 +175,14 @@ def _parse_bool_flag(raw, default: bool = False) -> bool:
 
 
 def is_auto_retry_enabled() -> bool:
-    """Return whether background automatic retry is enabled (defaults to False)."""
+    """Return whether background automatic retry is enabled (config.yaml is single source of truth; defaults to False)."""
+    cfg = getattr(init, "bot_config", None)
+    if isinstance(cfg, dict) and AUTO_RETRY_SETTING_KEY in cfg and cfg.get(AUTO_RETRY_SETTING_KEY) is not None:
+        return _parse_bool_flag(cfg.get(AUTO_RETRY_SETTING_KEY), DEFAULT_AUTO_RETRY_ENABLED)
     value = get_setting(AUTO_RETRY_SETTING_KEY)
-    if value is None:
-        cfg = getattr(init, "bot_config", None) or {}
-        if isinstance(cfg, dict) and AUTO_RETRY_SETTING_KEY in cfg:
-            return _parse_bool_flag(cfg.get(AUTO_RETRY_SETTING_KEY), DEFAULT_AUTO_RETRY_ENABLED)
-        return DEFAULT_AUTO_RETRY_ENABLED
-    return _parse_bool_flag(value, DEFAULT_AUTO_RETRY_ENABLED)
+    if value is not None:
+        return _parse_bool_flag(value, DEFAULT_AUTO_RETRY_ENABLED)
+    return DEFAULT_AUTO_RETRY_ENABLED
 
 
 def set_auto_retry_enabled(enabled: bool) -> bool:

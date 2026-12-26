@@ -1,0 +1,17 @@
+{
+  "name": "Telegram-115Bot · Emerald Command",
+  "short_name": "115Bot",
+  "description": "115 离线下载与任务翡翠精密工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F4F7F5",
+  "theme_color": "#059669",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

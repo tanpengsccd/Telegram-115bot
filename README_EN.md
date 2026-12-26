@@ -286,5 +286,3 @@ This project is intended solely for educational and research purposes. Please co
 
 If this project has been helpful to you, please give it a ⭐!
 
-## Buy me a coffee~
-![Buy me a coffee](https://alist.qiqiandfei.fun:8843/d/Syncthing/yufei/%E4%B8%AA%E4%BA%BA/%E8%B5%9E%E8%B5%8F.png)

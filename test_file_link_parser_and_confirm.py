@@ -18,7 +18,7 @@ import init
 os.makedirs(os.path.join(ROOT_DIR, "tmp"), exist_ok=True)
 init.DB_FILE = os.path.join(ROOT_DIR, "tmp", "_test_file_link_parser.db")
 from telegram import ReplyParameters
-from telegram.ext import Application
+from telegram.ext import Application, CallbackQueryHandler
 from app.utils.file_link_parser import (
     is_supported_link_document,
     parse_document_links,
@@ -27,7 +27,6 @@ from app.utils.file_link_parser import (
 from app.handlers.download_handler import (
     handle_txt_file,
     handle_file_confirm_callback,
-    handle_category_selection_global,
     register_download_handlers,
     remember_user_last_save_path,
     clear_user_last_save_path,
@@ -406,11 +405,17 @@ def test_filters_handler_order_and_unrecognized_skip_for_csv_html():
         ))
         bot.send_message.assert_not_awaited()
 
-    # Handler registration order: fconfirm callback MUST precede catch-all handle_category_selection_global
+    # P0-02 / P2-10: fconfirm callback is registered, and ZERO catch-all CallbackQueryHandler(pattern=None) exists
     app = Application.builder().token("123456:TESTTOKEN").build()
     register_download_handlers(app)
-    g0_callbacks = [getattr(h, "callback", None) for h in app.handlers[0]]
-    assert g0_callbacks.index(handle_file_confirm_callback) < g0_callbacks.index(handle_category_selection_global)
+    g0_handlers = list(app.handlers[0])
+    g0_callbacks = [getattr(h, "callback", None) for h in g0_handlers]
+    assert handle_file_confirm_callback in g0_callbacks
+    catchall_cb_handlers = [
+        h for h in g0_handlers
+        if isinstance(h, CallbackQueryHandler) and getattr(h, "pattern", None) is None
+    ]
+    assert catchall_cb_handlers == []
 
     help_text = build_help_text()
     assert "500KB" not in help_text or "无 500KB 限制" in help_text
@@ -816,6 +821,139 @@ def test_confirm_30s_auto_timeout_and_stop_timer_button():
             os.remove(test_db)
 
 
+def test_xlsx_zip_bomb_symlink_and_sheet_caps():
+    """P0-11: .xlsx/.xlsm parser must stream-read with single/total caps, skip symlinks, cap sheets/rels, never call zf.read()."""
+    import io
+    import stat
+    import zipfile
+    from app.utils.file_link_parser import (
+        XLSX_MAX_RELS_FILES,
+        XLSX_MAX_SHEET_FILES,
+        extract_links_from_xlsx_bytes,
+    )
+
+    m_ok = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+    m_sym = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    m_over100 = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    m_sheet2 = "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc"
+    m_sheet3 = "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd"
+
+    # 1) Single XML > 10MB (highly compressed zeros) + symlink sheet + >100 sheets/rels -> bounded & safe, zero zf.read() calls!
+    buf1 = io.BytesIO()
+    with zipfile.ZipFile(buf1, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{m_ok}</t></is></c></row></sheetData></worksheet>',
+        )
+        # 11MB single XML bomb (compresses to ~11KB!)
+        huge_xml = b'<worksheet><sheetData><!-- ' + (b"0" * (11 * 1024 * 1024)) + b' --></sheetData></worksheet>'
+        zf.writestr("xl/worksheets/sheet2.xml", huge_xml)
+
+        # Symlink disguised as sheet3.xml
+        sym_info = zipfile.ZipInfo("xl/worksheets/sheet3.xml")
+        sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(sym_info, f'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{m_sym}</t></is></c></row></sheetData></worksheet>')
+
+        # Create 105 sheets and 105 rels to test 100-file cap (natural sort places sheet105 > 100)
+        for i in range(4, XLSX_MAX_SHEET_FILES + 6):
+            zf.writestr(
+                f"xl/worksheets/sheet{i}.xml",
+                f'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{m_over100 if i > 100 else "noop"}</t></is></c></row></sheetData></worksheet>',
+            )
+        for i in range(1, XLSX_MAX_RELS_FILES + 6):
+            target = f"https://example.com/over{i}.torrent" if i > 100 else "https://example.com/ignored"
+            zf.writestr(
+                f"xl/worksheets/_rels/sheet{i}.xml.rels",
+                f'<Relationships><Relationship Id="r1" Target="{target}"/></Relationships>',
+            )
+
+    xlsx_bomb1 = buf1.getvalue()
+    assert len(xlsx_bomb1) < 200_000  # tiny compressed archive!
+
+    with patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("zf.read() must NEVER be called!")):
+        pairs1, _ = extract_links_from_xlsx_bytes(xlsx_bomb1)
+
+    urls1 = [u for _, u in pairs1]
+    assert m_ok in urls1
+    assert m_sym not in urls1
+    assert m_over100 not in urls1
+    assert not any("over101.torrent" in u or "over105.torrent" in u for u in urls1)
+
+    # 2) Cumulative > 20MB across 3 sheets of 8MB each (each <= 10MB, total 24MB > 20MB)
+    buf2 = io.BytesIO()
+    pad_8mb = " " * (8 * 1024 * 1024)
+    with zipfile.ZipFile(buf2, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{m_ok}</t></is></c></row></sheetData><!--{pad_8mb}--></worksheet>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet2.xml",
+            f'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{m_sheet2}</t></is></c></row></sheetData><!--{pad_8mb}--></worksheet>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet3.xml",
+            f'<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{m_sheet3}</t></is></c></row></sheetData><!--{pad_8mb}--></worksheet>',
+        )
+    xlsx_bomb2 = buf2.getvalue()
+    assert len(xlsx_bomb2) < 200_000
+    pairs2, _ = extract_links_from_xlsx_bytes(xlsx_bomb2)
+    urls2 = [u for _, u in pairs2]
+    assert m_ok in urls2
+    assert m_sheet2 in urls2
+    assert m_sheet3 not in urls2  # 3rd 8MB sheet exceeds 20MB workbook budget and is skipped
+
+
+def test_torrent_redos_50kb_linear_performance():
+    """P1-08: 50KB adversarial 'http://' inputs must run in strictly linear time (< 50ms) with accurate extraction."""
+    import time
+    from app.utils.file_link_parser import extract_links_from_text_chunk
+
+    adversarial_cases = [
+        ("http://" * 7000, []),
+        (("http://" * 7000) + " https://tracker.example.com/ok.torrent?k=1", ["https://tracker.example.com/ok.torrent?k=1"]),
+        (("http://" * 7000) + ".torrent", []),
+        (("http://a" * 7000) + ".torrent", ["http://a.torrent"]),
+    ]
+
+    for payload, expected_urls in adversarial_cases:
+        t0 = time.perf_counter()
+        pairs = extract_links_from_text_chunk(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, f"ReDoS regression: {len(payload)}B input took {elapsed * 1000:.1f}ms (>= 50ms)"
+        assert [u for _, u in pairs] == expected_urls
+
+    # Verify complex torrent boundary cases still parse cleanly
+    mixed = "种子:https://a.example.com/1.torrent,https://b.example.com/2.torrent?k=9 (https://c.example.com/3.torrent)"
+    pairs_m = extract_links_from_text_chunk(mixed)
+    assert [u for _, u in pairs_m] == [
+        "https://a.example.com/1.torrent",
+        "https://b.example.com/2.torrent?k=9",
+        "https://c.example.com/3.torrent",
+    ]
+
+
+def test_build_preview_txt_filename_utf8_byte_limit():
+    """Contract 2: preview TXT filename truncates base_name to <= 180 UTF-8 bytes without splitting multibyte chars."""
+    long_cn = "高清蓝光电影资源合集" * 20  # 200 chars = 600 UTF-8 bytes
+    out_cn = build_preview_txt_filename(long_cn, 128, "20261225_2310")
+    assert out_cn.endswith("+128V+20261225_2310.txt")
+    base_cn = out_cn[: -len("+128V+20261225_2310.txt")]
+    assert len(base_cn.encode("utf-8")) <= 180
+    assert len(out_cn.encode("utf-8")) < 255
+    assert out_cn.encode("utf-8").decode("utf-8") == out_cn
+    assert "\ufffd" not in out_cn
+
+    # Mixed 4-byte emoji + Chinese boundary
+    long_emoji = "🎬电影" * 40  # each unit = 4 + 6 = 10 UTF-8 bytes => 400 bytes
+    out_em = build_preview_txt_filename(long_emoji, 9, "20261225_2310")
+    base_em = out_em[: -len("+9V+20261225_2310.txt")]
+    assert len(base_em.encode("utf-8")) <= 180
+    assert len(out_em.encode("utf-8")) < 255
+    assert out_em.encode("utf-8").decode("utf-8") == out_em
+    assert base_em.endswith(("🎬", "影"))
+
+
 if __name__ == "__main__":
     test_csv_html_txt_and_torrent_parsing()
     test_large_txt_over_500kb_and_multi_link_confirmation_flow()
@@ -824,4 +962,7 @@ if __name__ == "__main__":
     test_concurrent_two_txt_files_category_selection_isolated()
     test_default_folder_one_click_confirm_and_debounced_panel_burst()
     test_confirm_30s_auto_timeout_and_stop_timer_button()
+    test_xlsx_zip_bomb_symlink_and_sheet_caps()
+    test_torrent_redos_50kb_linear_performance()
+    test_build_preview_txt_filename_utf8_byte_limit()
     print("All file-link parser (>500KB TXT, CSV, HTML/HTM, Excel, torrent) and preview confirmation tests passed!")

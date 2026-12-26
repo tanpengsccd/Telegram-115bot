@@ -1,0 +1,18 @@
+{
+  "id": "emerald-command",
+  "name": "Emerald Command",
+  "title": "Emerald Command · 翡翠工作台",
+  "version": "1.0.0",
+  "author": "Telegram-115Bot Official",
+  "description": "CFSM 家族化精密高密度浅色优先运维工作台：单层顶栏指挥导航、语义异常行高亮、紧凑 4 联 KPI 仪表条、暗翠深色与跟随系统三态及 ⌘K 命令面板。",
+  "tags": ["Light-First", "Emerald", "High-Density", "CFSM-Style", "Tri-Theme"],
+  "api_version": "1",
+  "modes": ["light", "dark", "system"],
+  "default_mode": "light",
+  "preview": "preview.svg",
+  "default_options": {
+    "density": "compact",
+    "row_tint": true,
+    "reduce_motion": false
+  }
+}

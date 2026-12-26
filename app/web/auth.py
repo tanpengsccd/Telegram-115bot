@@ -6,12 +6,15 @@ import hashlib
 import hmac
 import json
 import secrets
+import sys
+import threading
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
-from fastapi import Cookie, Header, HTTPException, Query, Response, status
+from fastapi import Cookie, Header, HTTPException, Request, Response, status
 
 import init
+from app.core.config_store import is_system_initialized
 from app.utils.bot_settings import get_setting, set_setting
 from app.web.config import get_web_config
 
@@ -26,6 +29,104 @@ WEB_API_KEY_KEY = "web_api_key"
 
 _PLACEHOLDER_PASSWORDS = {"", "your_web_password", "change_me_password", "changeme"}
 _PLACEHOLDER_API_KEYS = {"", "your_api_key", "your_web_api_key", "change_me_api_key"}
+
+# Precomputed dummy PBKDF2-SHA256 hash (16-byte salt + 32-byte digest) for constant-time user lookup
+_DUMMY_PASSWORD_HASH = (
+    f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
+    "AAAAAAAAAAAAAAAAAAAAAA==$"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+)
+
+# Sliding-window brute-force protection for Web login & password change
+AUTH_RATE_LIMIT_WINDOW_SECONDS = 300
+AUTH_RATE_LIMIT_MAX_FAILURES = 5
+AUTH_RATE_LIMIT_LOCKOUT_SECONDS = 120
+_AUTH_RATE_LIMIT_MAX_BUCKETS = 2048
+
+_auth_rl_lock = threading.Lock()
+# key: (client_ip, username_lower) -> {"failures": [monotonic_ts, ...], "locked_until": float}
+_auth_rl_state: Dict[Tuple[str, str], Dict] = {}
+
+
+def is_https_request(request: Optional[Request]) -> bool:
+    """Detect whether the current HTTP request arrived over HTTPS (directly or via reverse proxy)."""
+    if request is None:
+        return False
+    fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    if fwd_proto:
+        return fwd_proto == "https"
+    return (request.url.scheme or "").lower() == "https"
+
+
+def extract_client_ip(request: Optional[Request]) -> str:
+    """Return peer IP from socket metadata (never trust spoofable X-Forwarded-For for rate limiting)."""
+    if request is not None and request.client and request.client.host:
+        return str(request.client.host).strip()
+    return "unknown"
+
+
+def _prune_auth_rl_locked(now: float) -> None:
+    cutoff = now - AUTH_RATE_LIMIT_WINDOW_SECONDS
+    stale_keys = []
+    for k, entry in _auth_rl_state.items():
+        failures = [ts for ts in entry.get("failures", []) if ts >= cutoff]
+        entry["failures"] = failures
+        locked_until = float(entry.get("locked_until", 0.0))
+        if not failures and locked_until <= now:
+            stale_keys.append(k)
+    for k in stale_keys:
+        _auth_rl_state.pop(k, None)
+    # Hard upper bound against memory exhaustion under random username/IP spraying
+    while len(_auth_rl_state) > _AUTH_RATE_LIMIT_MAX_BUCKETS:
+        oldest_key = next(iter(_auth_rl_state))
+        _auth_rl_state.pop(oldest_key, None)
+
+
+def check_auth_rate_limit(client_ip: str, username: str) -> Optional[int]:
+    """Return remaining lockout seconds if (client_ip, username) is currently locked, else None."""
+    key = (str(client_ip or "unknown").strip(), str(username or "").strip().lower())
+    now = time.monotonic()
+    with _auth_rl_lock:
+        entry = _auth_rl_state.get(key)
+        if not entry:
+            return None
+        locked_until = float(entry.get("locked_until", 0.0))
+        if locked_until > now:
+            return max(1, int(locked_until - now + 0.999))
+        return None
+
+
+def record_auth_failure(client_ip: str, username: str) -> Optional[int]:
+    """
+    Record an authentication failure in the sliding window.
+    Returns lockout duration (seconds) if the failure threshold is reached and lockout starts, else None.
+    """
+    key = (str(client_ip or "unknown").strip(), str(username or "").strip().lower())
+    now = time.monotonic()
+    cutoff = now - AUTH_RATE_LIMIT_WINDOW_SECONDS
+    with _auth_rl_lock:
+        _prune_auth_rl_locked(now)
+        entry = _auth_rl_state.setdefault(key, {"failures": [], "locked_until": 0.0})
+        failures: List[float] = [ts for ts in entry.get("failures", []) if ts >= cutoff]
+        failures.append(now)
+        entry["failures"] = failures
+        if len(failures) >= AUTH_RATE_LIMIT_MAX_FAILURES:
+            entry["locked_until"] = now + AUTH_RATE_LIMIT_LOCKOUT_SECONDS
+            return AUTH_RATE_LIMIT_LOCKOUT_SECONDS
+        return None
+
+
+def clear_auth_failures(client_ip: str, username: str) -> None:
+    """Clear recorded failures & lockout after a successful authentication."""
+    key = (str(client_ip or "unknown").strip(), str(username or "").strip().lower())
+    with _auth_rl_lock:
+        _auth_rl_state.pop(key, None)
+
+
+def reset_auth_rate_limiter() -> None:
+    """Reset all in-memory authentication rate-limit buckets (for unit tests)."""
+    with _auth_rl_lock:
+        _auth_rl_state.clear()
 
 
 def hash_password(password: str, salt: Optional[bytes] = None) -> str:
@@ -123,9 +224,19 @@ def ensure_web_credentials(*, allow_auto_generate_password: bool = True) -> Dict
         elif allow_auto_generate_password:
             generated_password = secrets.token_urlsafe(10)
             pwd_hash = hash_password(generated_password)
+            # Never persist plaintext initial password to log files; print once to stderr console only.
+            try:
+                print(
+                    f"[Telegram-115Bot] 首次自动生成的 Web 账号「{username}」初始密码: {generated_password}（登录后请立即修改）",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception:
+                pass
             if init.logger:
                 init.logger.warn(
-                    f"⚠️ 未在 config.yaml 配置 web.password，已为 Web 账号「{username}」自动生成初始密码: {generated_password}（登录后请在设置页修改）"
+                    f"⚠️ 未在 config.yaml 配置 web.password，已为 Web 账号「{username}」自动生成随机初始密码"
+                    "（仅输出至标准错误控制台，未写入日志文件；登录后请在设置页修改）"
                 )
             set_setting(WEB_PASSWORD_HASH_KEY, pwd_hash)
             _sync_web_fields_to_config(username=username, password="", password_hash=pwd_hash, initialized=True)
@@ -159,11 +270,21 @@ def ensure_web_credentials(*, allow_auto_generate_password: bool = True) -> Dict
 
 
 def get_api_key() -> str:
+    if not is_system_initialized():
+        return ""
     ensure_web_credentials(allow_auto_generate_password=False)
     web_key = str(_web_cfg_dict().get("api_key") or "").strip()
     if web_key and web_key.lower() not in _PLACEHOLDER_API_KEYS:
         return web_key
     return str(get_setting(WEB_API_KEY_KEY) or "")
+
+
+def rotate_session_secret() -> str:
+    """Rotate `web.session_secret` and atomically persist to revoke all active sessions across devices."""
+    new_secret = secrets.token_hex(32)
+    set_setting(WEB_SESSION_SECRET_KEY, new_secret)
+    _sync_web_fields_to_config(session_secret=new_secret)
+    return new_secret
 
 
 def rotate_api_key() -> str:
@@ -194,30 +315,47 @@ def update_web_password(new_password: str, new_username: Optional[str] = None) -
 
 
 def apply_imported_web_credentials() -> None:
-    """Sync web auth fields from newly imported `init.bot_config['web']` into SQLite cache."""
+    """Sync web auth fields from newly imported `init.bot_config['web']` into SQLite cache and hash plaintext passwords on disk."""
     web_raw = _web_cfg_dict()
+    password_hashed_from_plaintext = False
     if web_raw.get("username"):
         set_setting(WEB_USERNAME_KEY, str(web_raw["username"]).strip())
     if web_raw.get("password_hash"):
         set_setting(WEB_PASSWORD_HASH_KEY, str(web_raw["password_hash"]).strip())
+        if web_raw.get("password"):
+            web_raw["password"] = ""
+            password_hashed_from_plaintext = True
     elif web_raw.get("password") and str(web_raw["password"]).strip().lower() not in _PLACEHOLDER_PASSWORDS:
         h = hash_password(str(web_raw["password"]).strip())
         set_setting(WEB_PASSWORD_HASH_KEY, h)
         web_raw["password_hash"] = h
         web_raw["password"] = ""
+        password_hashed_from_plaintext = True
     if web_raw.get("session_secret"):
         set_setting(WEB_SESSION_SECRET_KEY, str(web_raw["session_secret"]).strip())
     if web_raw.get("api_key") and str(web_raw["api_key"]).strip().lower() not in _PLACEHOLDER_API_KEYS:
         set_setting(WEB_API_KEY_KEY, str(web_raw["api_key"]).strip())
 
+    if password_hashed_from_plaintext:
+        try:
+            from app.core.config_store import is_config_in_active_data_dir, save_config_atomic
+            if is_config_in_active_data_dir():
+                save_config_atomic(init.bot_config)
+        except Exception:
+            pass
+
 
 def authenticate_user(username: str, password: str) -> bool:
+    if not is_system_initialized():
+        return False
     ensure_web_credentials()
     expected_user = get_web_username()
     stored_hash = str(_web_cfg_dict().get("password_hash") or "").strip() or str(get_setting(WEB_PASSWORD_HASH_KEY) or "")
-    if not hmac.compare_digest(str(username or "").strip(), expected_user):
-        return False
-    return verify_password(password, stored_hash)
+    user_ok = hmac.compare_digest(str(username or "").strip(), expected_user)
+    # Always run PBKDF2 against a valid dummy hash when username does not match to eliminate timing oracle
+    target_hash = stored_hash if (user_ok and stored_hash) else _DUMMY_PASSWORD_HASH
+    pwd_ok = verify_password(password or "", target_hash)
+    return bool(user_ok and pwd_ok)
 
 
 def create_session_token(username: str) -> str:
@@ -248,29 +386,40 @@ def verify_session_token(token: Optional[str]) -> Optional[Dict]:
         return None
 
 
-def set_session_cookie(response: Response, username: str) -> str:
+def set_session_cookie(response: Response, username: str, request: Optional[Request] = None) -> str:
     token = create_session_token(username)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
+        secure=is_https_request(request),
         samesite="lax",
         path="/",
     )
     return token
 
 
-def clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+def clear_session_cookie(response: Response, request: Optional[Request] = None) -> None:
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        secure=is_https_request(request),
+        httponly=True,
+        samesite="lax",
+    )
 
 
 def _verify_credentials(
     session_cookie: Optional[str],
     x_api_key: Optional[str],
     authorization: Optional[str],
-    query_api_key: Optional[str] = None,
 ) -> Dict:
+    if not is_system_initialized():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="系统尚未完成初始化，请先通过初始化向导配置账号",
+        )
     ensure_web_credentials()
     expected_api_key = get_api_key()
 
@@ -290,11 +439,7 @@ def _verify_credentials(
             if session_payload:
                 return {"username": session_payload["u"], "auth_type": "session"}
 
-    # 3. Query param api_key (SSE EventSource fallback for external clients)
-    if query_api_key and expected_api_key and hmac.compare_digest(query_api_key.strip(), expected_api_key):
-        return {"username": get_web_username(), "auth_type": "api_key"}
-
-    # 4. HttpOnly Session Cookie
+    # 3. HttpOnly Session Cookie
     session_payload = verify_session_token(session_cookie)
     if session_payload:
         return {"username": session_payload["u"], "auth_type": "session"}
@@ -317,6 +462,6 @@ def require_auth_sse(
     tg115_session: Optional[str] = Cookie(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    api_key: Optional[str] = Query(default=None),
 ) -> Dict:
-    return _verify_credentials(tg115_session, x_api_key, authorization, query_api_key=api_key)
+    """Authenticate SSE endpoints strictly via Cookie or Header (query `?api_key=` removed for security)."""
+    return _verify_credentials(tg115_session, x_api_key, authorization)

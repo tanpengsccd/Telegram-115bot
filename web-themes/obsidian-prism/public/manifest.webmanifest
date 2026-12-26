@@ -1,0 +1,17 @@
+{
+  "name": "Telegram-115Bot · Obsidian Prism",
+  "short_name": "115Bot",
+  "description": "115 离线下载与任务指挥控制台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090B",
+  "theme_color": "#09090B",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

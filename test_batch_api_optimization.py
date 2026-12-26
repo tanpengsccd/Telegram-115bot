@@ -3,7 +3,7 @@
 1. Skip batch_process_downloads when create_strm is False (keep intact when True).
 2. Flat recursive find_all_junk_files pagination fix + batch_auto_clean fast path (is_dedicated_folder=True)
    vs safe scoped path (is_dedicated_folder=False).
-3. Batch cloud completed-record cleanup via clear_cloud_task(4) with concurrent-task safety +
+3. Batch cloud completed-record cleanup via clear_cloud_task(0) with concurrent-task safety +
    skipping redundant pre/post directory scans.
 4. Enqueue quoted completion notification immediately before slow post-processing, and run
    generate_magnet_txt_file AFTER batch_auto_clean.
@@ -220,7 +220,7 @@ def test_batch_auto_clean_safe_scoped_mode_for_shared_directory():
     client._batch_delete_files.assert_called_once_with(["t_junk"], batch_size=100)
 
 
-def test_clear_cloud_task_4_and_concurrent_download_safety():
+def test_clear_cloud_task_0_and_concurrent_download_safety():
     init.logger = _DummyLogger()
     init.bot_config = {"create_strm": False, "emby_server": "", "api_key": ""}
 
@@ -231,7 +231,8 @@ def test_clear_cloud_task_4_and_concurrent_download_safety():
     ]
 
     # Case A: All-completed 10-link batch with NO other active download task (only self registered + an upload task)
-    # -> calls clear_cloud_task(4) ONCE and does NOT call del_faild_offline_task 10 times!
+    # -> calls clear_cloud_task(0) ONCE (clears completed records ONLY, preserving source files)
+    #    and does NOT call del_faild_offline_task 10 times!
     task_tracker.clear_tasks()
     task_tracker.register_task("dl_self", task_type="download", title="self", total=10)
     task_tracker.register_task("up_other", task_type="upload", title="upload", total=1)
@@ -253,10 +254,10 @@ def test_clear_cloud_task_4_and_concurrent_download_safety():
                 links, "/dl", 100, custom_folder_name="Bulk10", tracker_id="dl_self", origin_message_id=201
             )
 
-        fake_115.clear_cloud_task.assert_called_once_with(4)
+        fake_115.clear_cloud_task.assert_called_once_with(0)
         fake_115.del_faild_offline_task.assert_not_called()
 
-        # Case B: Another active download task IS running concurrently -> MUST NOT call clear_cloud_task(4)!
+        # Case B: Another active download task IS running concurrently -> MUST NOT call clear_cloud_task(0)!
         # With 10 (>3) links, also does NOT loop del_faild_offline_task 10 times (leaves completed records cleanly).
         task_tracker.register_task("dl_concurrent", task_type="download", title="other", total=5)
         fake_115.reset_mock()
@@ -278,7 +279,7 @@ def test_clear_cloud_task_4_and_concurrent_download_safety():
         fake_115.del_faild_offline_task.assert_not_called()
 
         # Case C: Mixed batch (8 success + 2 failed, all_completed=True, no other active download)
-        # -> calls clear_cloud_task(4) ONCE for completed AND deletes ONLY the 2 failed tasks with delete_source_file=True
+        # -> calls clear_cloud_task(0) ONCE for completed AND deletes ONLY the 2 failed tasks with delete_source_file=False (safe default)
         task_tracker.clear_tasks()
         task_tracker.register_task("dl_mixed", task_type="download", title="mixed", total=10)
         mixed_cloud = list(cloud_tasks[:8]) + [
@@ -301,9 +302,9 @@ def test_clear_cloud_task_4_and_concurrent_download_safety():
                 links, "/dl", 100, custom_folder_name="Mixed10", tracker_id="dl_mixed", origin_message_id=203
             )
 
-        fake_115.clear_cloud_task.assert_called_once_with(4)
+        fake_115.clear_cloud_task.assert_called_once_with(0)
         del_calls = {c.args[0]: c.kwargs["delete_source_file"] for c in fake_115.del_faild_offline_task.call_args_list}
-        assert del_calls == {"ih_9": True, "ih_10": True}
+        assert del_calls == {"ih_9": False, "ih_10": False}
 
         # Case D: Single-link success -> deletes only that 1 record with delete_source_file=False (does NOT call clear_cloud_task)
         task_tracker.clear_tasks()
@@ -374,10 +375,10 @@ def test_notification_before_postprocessing_and_txt_after_clean():
         "generate_txt",
         "emby",
     ], f"Unexpected execution order: {events}"
-    # Verify dedicated folder flag & reply_to_message_id & flag=4
+    # Verify dedicated folder flag & reply_to_message_id & flag=0 (preserve source files)
     assert events[1] == ("notify", 301)
     assert events[2] == ("batch_auto_clean", True)
-    assert events[3] == ("clear_cloud_task", 4)
+    assert events[3] == ("clear_cloud_task", 0)
     assert events[4] == ("generate_txt", "OrderFolder")
 
 
@@ -467,11 +468,161 @@ def test_skip_pre_and_post_dir_scans_for_dedicated_folder():
     assert fake_115_c.batch_auto_clean.call_args.kwargs["is_dedicated_folder"] is False
 
 
+def test_clear_cloud_task_anti_delete_source_guardrails():
+    from app.core.open_115 import (
+        CLEAR_TASK_COMPLETED,
+        CLEAR_TASK_ALL,
+        CLEAR_TASK_FAILED,
+        CLEAR_TASK_RUNNING,
+        CLEAR_TASK_COMPLETED_WITH_SOURCE,
+        CLEAR_TASK_ALL_WITH_SOURCE,
+    )
+
+    assert (
+        CLEAR_TASK_COMPLETED,
+        CLEAR_TASK_ALL,
+        CLEAR_TASK_FAILED,
+        CLEAR_TASK_RUNNING,
+        CLEAR_TASK_COMPLETED_WITH_SOURCE,
+        CLEAR_TASK_ALL_WITH_SOURCE,
+    ) == (0, 1, 2, 3, 4, 5)
+
+    client = _make_openapi_client()
+    client._make_api_request = MagicMock(return_value={"state": True})
+
+    # 1. flag=4 and flag=5 MUST raise ValueError by default and NEVER send any HTTP request
+    for dangerous_flag in (4, 5):
+        raised = False
+        try:
+            client.clear_cloud_task(dangerous_flag)
+        except ValueError as exc:
+            raised = True
+            assert "allow_delete_source=True" in str(exc)
+        assert raised, f"Expected ValueError for dangerous flag={dangerous_flag}"
+    client._make_api_request.assert_not_called()
+
+    # 2. Invalid / non-int / bool flags MUST raise ValueError and NEVER send any HTTP request
+    for invalid_flag in (-1, 6, 99, "0", True, False, None):
+        raised = False
+        try:
+            client.clear_cloud_task(invalid_flag)
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for invalid flag={invalid_flag!r}"
+    client._make_api_request.assert_not_called()
+
+    # 3. flag=0 sends {"flag": 0} (clear completed records ONLY, preserving source files)
+    assert client.clear_cloud_task(0) is True
+    client._make_api_request.assert_called_once_with(
+        "POST",
+        "https://proapi.115.com/open/offline/clear_task",
+        data={"flag": 0},
+    )
+
+    # 4. Default no-arg clear_cloud_task() remains flag=1 (all records, preserving source files)
+    client._make_api_request.reset_mock()
+    assert client.clear_cloud_task() is True
+    client._make_api_request.assert_called_once_with(
+        "POST",
+        "https://proapi.115.com/open/offline/clear_task",
+        data={"flag": 1},
+    )
+
+    # 5. Explicit allow_delete_source=True unlocks flag=4 only when caller explicitly opts in
+    client._make_api_request.reset_mock()
+    assert client.clear_cloud_task(4, allow_delete_source=True) is True
+    client._make_api_request.assert_called_once_with(
+        "POST",
+        "https://proapi.115.com/open/offline/clear_task",
+        data={"flag": 4},
+    )
+
+    # 6. clear_failed_task MUST NOT delete source files if cloud task is already completed
+    client2 = _make_openapi_client()
+    done_url = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    fail_url = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    client2.get_offline_tasks = MagicMock(
+        return_value=[
+            {"url": done_url, "info_hash": "ih_done_race", "status": 2, "percentDone": 100},
+            {"url": fail_url, "info_hash": "ih_real_fail", "status": -1, "percentDone": 0},
+        ]
+    )
+    client2.del_faild_offline_task = MagicMock(return_value=True)
+    client2.clear_failed_task(done_url)
+    client2.del_faild_offline_task.assert_called_once_with("ih_done_race", delete_source_file=False)
+    client2.del_faild_offline_task.reset_mock()
+    client2.clear_failed_task(fail_url)
+    client2.del_faild_offline_task.assert_called_once_with("ih_real_fail", delete_source_file=True)
+
+    # 7. download_handler individual cleanup guardrail: if a link originally marked failed
+    #    refreshes as completed (status==2 or percentDone>=100) right before deletion,
+    #    MUST force delete_source_file=False so source files are NEVER deleted!
+    task_tracker.clear_tasks()
+    init.logger = _DummyLogger()
+    init.bot_config = {"create_strm": False, "emby_server": "", "api_key": ""}
+
+    link_ok = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111"
+    link_late_done = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"
+    link_real_fail = "magnet:?xt=urn:btih:3333333333333333333333333333333333333333"
+    links = [{"link": link_ok}, {"link": link_late_done}, {"link": link_real_fail}]
+
+    poll_calls = {"n": 0}
+
+    def _fake_get_offline_tasks_for_links(target_links, **kwargs):
+        poll_calls["n"] += 1
+        # During batch polling (multiple target links, incl. 2-round grace window):
+        # link_ok is done, link_real_fail failed, link_late_done stays missing
+        if len(target_links) > 1:
+            return [
+                {"url": link_ok, "name": "Ok.mp4", "status": 2, "percentDone": 100, "info_hash": "ih_ok"},
+                {"url": link_real_fail, "name": "RealFail.mp4", "status": -1, "percentDone": 0, "info_hash": "ih_fail"},
+            ]
+        # During cleanup single-link refresh for missing link_late_done: it finished in the meantime!
+        return [
+            {"url": link_late_done, "name": "LateDone.mp4", "status": 2, "percentDone": 100, "info_hash": "ih_late_done"},
+        ]
+
+    fake_115 = MagicMock()
+    fake_115.offline_download_specify_path_batch.return_value = True
+    fake_115.get_offline_tasks_for_links.side_effect = _fake_get_offline_tasks_for_links
+    fake_115.get_file_info.return_value = {"file_id": "cid_race"}
+    fake_115.get_file_list.return_value = []
+    fake_115.clear_cloud_task.return_value = True
+    init.openapi_115 = fake_115
+
+    # Simulate timeout / no-progress early exit on link_late_done by making poll loop finish after 1st check
+    # (link_late_done missing in cloud -> wait_count hits max_wait_without_progress or timeout).
+    fake_time = [0.0]
+
+    def _advancing_time():
+        val = fake_time[0]
+        fake_time[0] += 700.0  # exceed no-progress timeout after first poll
+        return val
+
+    with patch("app.handlers.download_handler.time.sleep"), \
+         patch("app.handlers.download_handler.time.time", side_effect=_advancing_time), \
+         patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_race"), \
+         patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.update_task_item_status"), \
+         patch("app.core.batch_task_manager.update_task_group_counts"), \
+         patch("app.core.batch_task_manager.generate_magnet_txt_file", return_value=True), \
+         patch("app.utils.message_queue.add_task_to_queue"):
+        _download_tasks_batch_impl(
+            links, "/dl", 100, custom_folder_name="RaceFolder", tracker_id="dl_race", origin_message_id=501
+        )
+
+    del_calls = {c.args[0]: c.kwargs["delete_source_file"] for c in fake_115.del_faild_offline_task.call_args_list}
+    assert del_calls.get("ih_late_done") is False, f"Completed task source file MUST be preserved! calls={del_calls}"
+    assert del_calls.get("ih_fail") is False, f"Batch post-processing cleanup must default to delete_source_file=False! calls={del_calls}"
+    task_tracker.clear_tasks()
+
+
 if __name__ == "__main__":
     test_skip_batch_process_downloads_when_create_strm_disabled()
     test_find_all_junk_files_pagination_and_fast_dedicated_batch_auto_clean()
     test_batch_auto_clean_safe_scoped_mode_for_shared_directory()
-    test_clear_cloud_task_4_and_concurrent_download_safety()
+    test_clear_cloud_task_0_and_concurrent_download_safety()
     test_notification_before_postprocessing_and_txt_after_clean()
     test_skip_pre_and_post_dir_scans_for_dedicated_folder()
+    test_clear_cloud_task_anti_delete_source_guardrails()
     print("All batch API optimization tests passed!")

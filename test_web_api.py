@@ -121,17 +121,25 @@ def test_auth_session_api_key_password_and_rotation():
     init.openapi_115 = _make_fake_115()
     client = TestClient(create_web_app())
 
-    # 1. Public health + OpenAPI docs + built React PWA static files
-    assert client.get("/api/v1/health").status_code == 200
-    assert client.get("/openapi.json").status_code == 200
-    assert client.get("/docs").status_code == 200
+    # 1. Public health + default-disabled OpenAPI docs (P3-01) + global security headers + official obsidian-prism SPA
+    r_health = client.get("/api/v1/health")
+    assert r_health.status_code == 200
+    assert r_health.headers.get("x-content-type-options") == "nosniff"
+    assert r_health.headers.get("x-frame-options") == "DENY"
+    assert r_health.headers.get("referrer-policy") == "no-referrer"
+    assert client.get("/openapi.json").status_code == 404
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
     r_index = client.get("/")
     assert r_index.status_code == 200
     assert "Telegram-115Bot" in r_index.text
+    assert '<meta name="tg115-active-theme" content="obsidian-prism">' in r_index.text
     r_manifest = client.get("/manifest.webmanifest")
     assert r_manifest.status_code == 200
     assert "115Bot" in r_manifest.text
-    assert client.get("/sw.js").status_code == 200
+    r_icon = client.get("/icon.svg")
+    assert r_icon.status_code == 200
+    assert "<svg" in r_icon.text.lower()
 
     # 2. Protected route rejected without auth
     assert client.get("/api/v1/status").status_code == 401
@@ -156,13 +164,14 @@ def test_auth_session_api_key_password_and_rotation():
     assert r_me.json()["auth_type"] == "session"
     assert r_me.json()["username"] == "admin"
 
-    # 5. Rotate API key invalidates old key and activates new key
-    r_rot = client.post("/api/v1/settings/api-key/rotate")
+    # 5. Rotate API key invalidates old key and activates new key (cookie auth requires CSRF header on empty body)
+    csrf_hdr = {"X-Requested-With": "XMLHttpRequest"}
+    r_rot = client.post("/api/v1/settings/api-key/rotate", headers=csrf_hdr)
     assert r_rot.status_code == 200
     new_key = r_rot.json()["api_key"]
     assert new_key != "t115_fixed_test_api_key_0001"
     # Logout cookie to test header-only auth cleanly
-    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/logout", headers=csrf_hdr).status_code == 200
     assert client.get("/api/v1/auth/me").status_code == 401
     assert client.get("/api/v1/auth/me", headers={"X-API-Key": "t115_fixed_test_api_key_0001"}).status_code == 401
     assert client.get("/api/v1/auth/me", headers={"X-API-Key": new_key}).status_code == 200
@@ -172,9 +181,10 @@ def test_auth_session_api_key_password_and_rotation():
     r_pwd = client.post(
         "/api/v1/settings/password",
         json={"current_password": "secret_password_123", "new_password": "new_strong_password"},
+        headers=csrf_hdr,
     )
     assert r_pwd.status_code == 200
-    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/logout", headers=csrf_hdr).status_code == 200
     assert client.post("/api/v1/auth/login", json={"username": "admin", "password": "secret_password_123"}).status_code == 401
     assert client.post("/api/v1/auth/login", json={"username": "admin", "password": "new_strong_password"}).status_code == 200
 
@@ -320,8 +330,20 @@ def test_queue_cloud_settings_logs_qr_and_sse():
     assert len(r_cloud.json()["tasks"]) == 2
     assert client.delete("/api/v1/cloud/tasks/ih_ok?delete_source=true", headers=hdr).status_code == 200
     fake_115.del_faild_offline_task.assert_called_with("ih_ok", True)
-    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 4}, headers=hdr).status_code == 200
-    fake_115.clear_cloud_task.assert_called_with(4)
+    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 0}, headers=hdr).status_code == 200
+    fake_115.clear_cloud_task.assert_called_with(0)
+    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 1}, headers=hdr).status_code == 200
+    fake_115.clear_cloud_task.assert_called_with(1)
+    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 2}, headers=hdr).status_code == 200
+    fake_115.clear_cloud_task.assert_called_with(2)
+
+    # Dangerous / unsupported clear flags (4/5 delete source files!) MUST return 400 and NEVER call clear_cloud_task
+    for rejected_flag in (4, 5, 3, -1):
+        fake_115.clear_cloud_task.reset_mock()
+        r_rej = client.post("/api/v1/cloud/tasks/clear", json={"flag": rejected_flag}, headers=hdr)
+        assert r_rej.status_code == 400, f"flag={rejected_flag} must be rejected with 400, got {r_rej.status_code}"
+        assert "禁止" in r_rej.json()["detail"] or "源文件" in r_rej.json()["detail"]
+        fake_115.clear_cloud_task.assert_not_called()
 
     # 4. Settings: enabling auto-retry returns usage guide HTML; retry cap persists
     r_set = client.patch(
@@ -414,7 +436,7 @@ def test_status_and_cloud_caching_plus_operation_logs():
     assert fake_115.get_offline_tasks_by_page.call_count == 2
 
     # Mutation via API invalidates cloud cache AND logs an "API" operation
-    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 4}, headers=hdr).status_code == 200
+    assert client.post("/api/v1/cloud/tasks/clear", json={"flag": 0}, headers=hdr).status_code == 200
     c4 = client.get("/api/v1/cloud/tasks?page=1", headers=hdr)
     assert c4.json()["cached"] is False
     assert fake_115.get_offline_tasks_by_page.call_count == 3
@@ -494,14 +516,13 @@ def test_batch_operations_and_nocache_headers():
     assert client.get(f"/api/v1/tasks/groups/{g1}", headers=hdr).status_code == 404
     assert client.get(f"/api/v1/tasks/groups/{g2}", headers=hdr).status_code == 404
 
-    # 3. SPA index.html and sw.js include no-cache headers so browser never sticks on stale UI
+    # 3. SPA index.html and manifest.webmanifest include no-cache headers so browser never sticks on stale UI
     r_index = client.get("/")
     assert r_index.status_code == 200
-    if "text/html" in (r_index.headers.get("content-type") or "") and "tg115-boot" in r_index.text:
-        assert "no-cache" in (r_index.headers.get("cache-control") or "")
-    r_sw = client.get("/sw.js")
-    if r_sw.status_code == 200:
-        assert "no-cache" in (r_sw.headers.get("cache-control") or "")
+    assert "no-cache" in (r_index.headers.get("cache-control") or "")
+    r_manifest = client.get("/manifest.webmanifest")
+    assert r_manifest.status_code == 200
+    assert "no-cache" in (r_manifest.headers.get("cache-control") or "")
 
 
 if __name__ == "__main__":

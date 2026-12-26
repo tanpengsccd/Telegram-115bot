@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Web UI & REST API configuration helpers."""
 
+import copy
 import os
 from typing import Dict
 
@@ -11,7 +12,18 @@ DEFAULT_WEB_ENABLED = True
 DEFAULT_WEB_HOST = "0.0.0.0"
 DEFAULT_WEB_PORT = 8115
 DEFAULT_WEB_USERNAME = "admin"
+DEFAULT_WEB_DOCS_ENABLED = False
 DEFAULT_NOTIFY_TG_ON_WEB_DOWNLOAD = True
+DEFAULT_ACTIVE_THEME = "obsidian-prism"
+DEFAULT_THEME_MODE = "system"
+DEFAULT_THEME_STORE_URL = ""
+VALID_THEME_MODES = ("system", "dark", "light")
+
+DEFAULT_MCP_ENABLED = True
+DEFAULT_MCP_MODE = "full"
+DEFAULT_MCP_ALLOW_DESTRUCTIVE = False
+DEFAULT_MCP_MASK_SENSITIVE = False
+VALID_MCP_MODES = ("read_only", "full")
 
 NOTIFY_TG_SETTING_KEY = "web_notify_tg_on_download"
 
@@ -26,6 +38,10 @@ def get_web_config() -> Dict:
     enabled = _parse_bool_flag(
         os.getenv("WEB_ENABLED", raw.get("enabled", DEFAULT_WEB_ENABLED)),
         DEFAULT_WEB_ENABLED,
+    )
+    docs_enabled = _parse_bool_flag(
+        os.getenv("WEB_DOCS_ENABLED", raw.get("docs_enabled", DEFAULT_WEB_DOCS_ENABLED)),
+        DEFAULT_WEB_DOCS_ENABLED,
     )
     host = str(os.getenv("WEB_HOST", raw.get("host", DEFAULT_WEB_HOST)) or DEFAULT_WEB_HOST).strip()
     try:
@@ -44,8 +60,31 @@ def get_web_config() -> Dict:
     if isinstance(cors_origins, str):
         cors_origins = [x.strip() for x in cors_origins.split(",") if x.strip()]
 
+    active_theme = str(
+        os.getenv("WEB_ACTIVE_THEME", raw.get("active_theme", DEFAULT_ACTIVE_THEME)) or DEFAULT_ACTIVE_THEME
+    ).strip()
+    raw_mode = str(
+        os.getenv("WEB_THEME_MODE", raw.get("theme_mode", DEFAULT_THEME_MODE)) or DEFAULT_THEME_MODE
+    ).strip().lower()
+    theme_mode = raw_mode if raw_mode in VALID_THEME_MODES else DEFAULT_THEME_MODE
+
+    theme_store_url = str(
+        os.getenv("WEB_THEME_STORE_URL", raw.get("theme_store_url", DEFAULT_THEME_STORE_URL)) or ""
+    ).strip()
+    raw_opts = raw.get("theme_options")
+    theme_options = (
+        {
+            str(k).strip(): copy.deepcopy(v)
+            for k, v in raw_opts.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, dict)
+        }
+        if isinstance(raw_opts, dict)
+        else {}
+    )
+
     return {
         "enabled": enabled,
+        "docs_enabled": docs_enabled,
         "host": host,
         "port": port,
         "username": username,
@@ -53,6 +92,10 @@ def get_web_config() -> Dict:
         "api_key": api_key,
         "notify_tg_on_web_download": notify_tg_default,
         "cors_origins": cors_origins,
+        "active_theme": active_theme,
+        "theme_mode": theme_mode,
+        "theme_store_url": theme_store_url,
+        "theme_options": theme_options,
     }
 
 
@@ -77,3 +120,38 @@ def set_notify_tg_on_web_download(enabled: bool) -> bool:
     except Exception:
         pass
     return flag
+
+
+def get_mcp_config() -> Dict:
+    """Return merged MCP config from config.yaml `mcp:` section with optional environment overrides."""
+    cfg = getattr(init, "bot_config", None) or {}
+    raw = cfg.get("mcp") if isinstance(cfg, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    enabled = _parse_bool_flag(
+        os.getenv("MCP_ENABLED", raw.get("enabled", DEFAULT_MCP_ENABLED)),
+        DEFAULT_MCP_ENABLED,
+    )
+    raw_mode = str(
+        os.getenv("MCP_MODE", raw.get("mode", DEFAULT_MCP_MODE)) or DEFAULT_MCP_MODE
+    ).strip().lower()
+    mode = raw_mode if raw_mode in VALID_MCP_MODES else DEFAULT_MCP_MODE
+
+    allow_destructive = _parse_bool_flag(
+        os.getenv("MCP_ALLOW_DESTRUCTIVE", raw.get("allow_destructive", DEFAULT_MCP_ALLOW_DESTRUCTIVE)),
+        DEFAULT_MCP_ALLOW_DESTRUCTIVE,
+    )
+    mask_sensitive = _parse_bool_flag(
+        os.getenv("MCP_MASK_SENSITIVE", raw.get("mask_sensitive", DEFAULT_MCP_MASK_SENSITIVE)),
+        DEFAULT_MCP_MASK_SENSITIVE,
+    )
+    token = str(os.getenv("MCP_TOKEN", raw.get("token", "")) or "").strip()
+
+    return {
+        "enabled": enabled,
+        "mode": mode,
+        "allow_destructive": allow_destructive,
+        "mask_sensitive": mask_sensitive,
+        "token": token,
+    }

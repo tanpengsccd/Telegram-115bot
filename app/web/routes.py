@@ -4,28 +4,64 @@
 import asyncio
 import json
 import os
+import threading
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.utils.operation_log import clear_operation_logs, list_recent_operations, record_operation
 from app.utils.task_tracker import get_tracker_version
 from app.web.auth import (
+    SESSION_COOKIE_NAME,
+    _verify_credentials,
     authenticate_user,
+    check_auth_rate_limit,
+    clear_auth_failures,
     clear_session_cookie,
+    extract_client_ip,
     get_web_username,
+    is_https_request,
+    record_auth_failure,
     require_auth,
     require_auth_sse,
     rotate_api_key,
+    rotate_session_secret,
     set_session_cookie,
     update_web_password,
 )
-from app.web.qr_auth import cancel_qr_session, get_qr_session_status, start_qr_session
-from app.core.config_store import export_config_yaml, is_system_initialized
+from app.web.qr_auth import QrRateLimitError, cancel_qr_session, get_qr_session_status, start_qr_session
+from app.core.config_store import is_system_initialized
+from app.core.open_115 import RateLimitAPIError
 from app.core.tg_bot_manager import tg_bot_manager
+from app.web.themes import (
+    FALLBACK_THEME_ID,
+    MAX_ZIP_UPLOAD_BYTES,
+    THEME_OVERRIDE_COOKIE_NAME,
+    ThemeNotFoundError,
+    ThemeProtectionError,
+    activate_theme_payload,
+    delete_theme_payload,
+    get_runtime_theme_payload,
+    get_theme_preview_file,
+    get_theme_store_payload,
+    install_theme_from_github_url,
+    install_theme_from_zip_bytes,
+    list_themes_payload,
+    resolve_theme_dir,
+    safe_join_under,
+    update_theme_options_payload,
+    update_theme_store_url_payload,
+    validate_theme_id,
+)
+from app.web.mcp import (
+    get_mcp_settings_payload,
+    redact_log_secrets,
+    rotate_mcp_token_payload,
+    update_mcp_settings_payload,
+)
 from app.web.services import (
     batch_delete_cloud_tasks_payload,
     batch_delete_groups_payload,
@@ -35,6 +71,7 @@ from app.web.services import (
     complete_initial_setup_payload,
     delete_cloud_task_payload,
     delete_group_payload,
+    export_config_yaml_payload,
     get_cloud_tasks_payload,
     get_full_config_payload,
     get_group_detail_payload,
@@ -44,6 +81,7 @@ from app.web.services import (
     get_setup_status_payload,
     get_status_payload,
     import_config_yaml_payload,
+    iter_redacted_log_chunks,
     list_unified_tasks_payload,
     parse_raw_text_payload,
     parse_uploaded_file_payload,
@@ -57,6 +95,67 @@ from app.web.services import (
 )
 
 router = APIRouter(prefix="/api/v1")
+
+MAX_LINK_FILE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB for /files/parse & /files/submit
+MAX_CONFIG_IMPORT_BYTES = 1 * 1024 * 1024      # 1 MB for /config/import
+
+SSE_MAX_CONCURRENT_CONNECTIONS = 10
+SSE_REAUTH_INTERVAL_SECONDS = 10.0
+SSE_LOG_CHUNK_BYTES = 64 * 1024
+
+_sse_active_lock = threading.Lock()
+_sse_active_count = 0
+
+
+def _acquire_sse_slot() -> bool:
+    global _sse_active_count
+    with _sse_active_lock:
+        if _sse_active_count >= SSE_MAX_CONCURRENT_CONNECTIONS:
+            return False
+        _sse_active_count += 1
+        return True
+
+
+def _release_sse_slot() -> None:
+    global _sse_active_count
+    with _sse_active_lock:
+        _sse_active_count = max(0, _sse_active_count - 1)
+
+
+def get_active_sse_count() -> int:
+    with _sse_active_lock:
+        return _sse_active_count
+
+
+def _is_request_authenticated(request: Request) -> bool:
+    if not is_system_initialized():
+        return False
+    try:
+        _verify_credentials(
+            request.cookies.get(SESSION_COOKIE_NAME),
+            request.headers.get("X-API-Key"),
+            request.headers.get("Authorization"),
+        )
+        return True
+    except HTTPException:
+        return False
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int, label: str) -> bytes:
+    """Stream uploaded file in 64KB chunks and abort with HTTP 413 as soon as size exceeds `max_bytes`."""
+    chunks = bytearray()
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > max_bytes:
+            limit_mb = max(1, max_bytes // (1024 * 1024))
+            raise HTTPException(
+                status_code=413,
+                detail=f"{label}体积超过上限（最大 {limit_mb}MB）",
+            )
+    return bytes(chunks)
 
 
 # ── Pydantic Request Schemas ─────────────────────────────────────────────────
@@ -80,7 +179,7 @@ class SubmitDownloadRequest(BaseModel):
 
 
 class ClearCloudRequest(BaseModel):
-    flag: int = Field(..., description="1=全部任务记录, 2=失败任务, 4=已完成任务")
+    flag: int = Field(..., description="0=已完成任务记录（不删源文件）, 1=全部任务记录（不删源文件）, 2=失败任务")
 
 
 class BatchCloudDeleteRequest(BaseModel):
@@ -120,6 +219,40 @@ class SetupCompleteRequest(BaseModel):
     category_folder: Optional[List[Dict]] = None
 
 
+class ActivateThemeRequest(BaseModel):
+    theme_id: str = Field(..., description="要激活的皮肤 ID")
+
+
+class PreviewThemeRequest(BaseModel):
+    theme_id: str = Field(..., description="要预览的皮肤 ID")
+
+
+class UpdateThemeOptionsRequest(BaseModel):
+    theme_id: Optional[str] = Field(default=None, description="目标皮肤 ID（省略时默认当前生效皮肤）")
+    options: Optional[Any] = Field(default=None, description="皮肤自定义选项对象（JSON 序列化不超过 64KB）")
+    theme_mode: Optional[str] = Field(default=None, description="外观模式：light | dark | system")
+
+
+class InstallGithubThemeRequest(BaseModel):
+    url: str = Field(..., description="GitHub 仓库 URL（仅支持 https://github.com/<owner>/<repo>[/tree/<ref>]）")
+    theme_id: Optional[str] = Field(default=None, description="可选自定义皮肤 ID")
+
+
+class UpdateThemeStoreUrlRequest(BaseModel):
+    store_url: str = Field(default="", description="远程 HTTPS 皮肤商店 JSON URL（空字符串表示清空）")
+
+
+class UpdateMcpSettingsRequest(BaseModel):
+    enabled: Optional[bool] = Field(default=None, description="是否启用 MCP 服务端")
+    mode: Optional[str] = Field(default=None, description="权限模式：read_only | full")
+    allow_destructive: Optional[bool] = Field(default=None, description="是否允许通过 MCP 删除云端任务时同时删除网盘源文件")
+    mask_sensitive: Optional[bool] = Field(default=None, description="是否对 MCP 工具输出中的个人敏感信息自动脱敏")
+
+
+class RotateMcpTokenRequest(BaseModel):
+    use_web_api_key: bool = Field(default=False, description="为 true 时清空独立 MCP Token 并回退复用 Web API Key")
+
+
 # ── Public Health, Setup Wizard & Auth ───────────────────────────────────────
 
 @router.get("/health", tags=["System"])
@@ -133,11 +266,23 @@ async def api_setup_status():
 
 
 @router.post("/setup/qr/start", tags=["Setup Wizard"])
-async def api_setup_qr_start(body: SetupQrStartRequest):
+async def api_setup_qr_start(request: Request, body: SetupQrStartRequest):
     if is_system_initialized():
         raise HTTPException(status_code=409, detail="系统已完成初始化，请登录后在控制台扫码")
     try:
-        return await asyncio.to_thread(start_qr_session, body.app_id_115)
+        return await asyncio.to_thread(
+            start_qr_session,
+            body.app_id_115,
+            client_ip=extract_client_ip(request),
+        )
+    except RateLimitAPIError:
+        raise
+    except QrRateLimitError as e:
+        raise HTTPException(
+            status_code=429,
+            detail=str(e),
+            headers={"Retry-After": str(e.retry_after)},
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -155,7 +300,7 @@ async def api_setup_qr_status(session_id: str):
 
 
 @router.post("/setup/complete", tags=["Setup Wizard"])
-async def api_setup_complete(body: SetupCompleteRequest, response: Response):
+async def api_setup_complete(request: Request, body: SetupCompleteRequest, response: Response):
     try:
         res = await asyncio.to_thread(
             complete_initial_setup_payload,
@@ -168,7 +313,7 @@ async def api_setup_complete(body: SetupCompleteRequest, response: Response):
             default_save_path=body.default_save_path,
             category_folder=body.category_folder,
         )
-        set_session_cookie(response, res["username"])
+        set_session_cookie(response, res["username"], request=request)
         return res
     except PermissionError as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -177,17 +322,57 @@ async def api_setup_complete(body: SetupCompleteRequest, response: Response):
 
 
 @router.post("/auth/login", tags=["Auth"])
-async def login(body: LoginRequest, response: Response):
-    if not authenticate_user(body.username, body.password):
+async def login(request: Request, body: LoginRequest, response: Response):
+    client_ip = extract_client_ip(request)
+    uname = str(body.username or "").strip()
+    retry_after = check_auth_rate_limit(client_ip, uname)
+    if retry_after is not None:
+        try:
+            record_operation(
+                "Web",
+                "登录限流拦截",
+                f"客户端 {client_ip} 登录失败过多，已临时锁定（剩余 {retry_after} 秒）",
+                status="warn",
+            )
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"登录尝试过于频繁，请 {retry_after} 秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    authenticated = await asyncio.to_thread(authenticate_user, body.username, body.password)
+    if not authenticated:
+        locked_for = record_auth_failure(client_ip, uname)
+        if locked_for is not None:
+            try:
+                record_operation(
+                    "Web",
+                    "登录防爆破锁定",
+                    f"客户端 {client_ip} 连续登录失败触发锁定（{locked_for} 秒）",
+                    status="warn",
+                )
+            except Exception:
+                pass
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
+
+    clear_auth_failures(client_ip, uname)
     username = get_web_username()
-    set_session_cookie(response, username)
+    set_session_cookie(response, username, request=request)
     return {"ok": True, "username": username}
 
 
 @router.post("/auth/logout", tags=["Auth"])
-async def logout(response: Response):
-    clear_session_cookie(response)
+async def logout(request: Request, response: Response):
+    # Rotate `web.session_secret` atomically on authenticated logout to revoke ALL sessions across devices
+    if _is_request_authenticated(request):
+        await asyncio.to_thread(rotate_session_secret)
+        try:
+            record_operation("Web", "退出登录", "已轮换会话密钥并吊销全端活跃会话")
+        except Exception:
+            pass
+    clear_session_cookie(response, request=request)
     return {"ok": True}
 
 
@@ -213,7 +398,7 @@ async def api_status(
 @router.get("/operations", tags=["System"])
 async def api_list_operations(
     limit: int = Query(default=15, ge=1, le=200),
-    source: Optional[str] = Query(default=None, description="可选筛选来源：Web | API | TG"),
+    source: Optional[str] = Query(default=None, description="可选筛选来源：Web | API | TG | MCP"),
     _: Dict = Depends(require_auth),
 ):
     items = await asyncio.to_thread(list_recent_operations, limit, source)
@@ -227,9 +412,17 @@ async def api_clear_operations(_: Dict = Depends(require_auth)):
 
 
 @router.post("/115/qr/start", tags=["115 QR Auth"])
-async def api_qr_start(_: Dict = Depends(require_auth)):
+async def api_qr_start(request: Request, _: Dict = Depends(require_auth)):
     try:
-        return await asyncio.to_thread(start_qr_session)
+        return await asyncio.to_thread(start_qr_session, client_ip=extract_client_ip(request))
+    except RateLimitAPIError:
+        raise
+    except QrRateLimitError as e:
+        raise HTTPException(
+            status_code=429,
+            detail=str(e),
+            headers={"Retry-After": str(e.retry_after)},
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -257,7 +450,7 @@ async def api_parse_file(
     file: UploadFile = File(...),
     _: Dict = Depends(require_auth),
 ):
-    content = await file.read()
+    content = await _read_upload_bounded(file, MAX_LINK_FILE_UPLOAD_BYTES, "链接文件")
     try:
         return await asyncio.to_thread(
             parse_uploaded_file_payload,
@@ -265,6 +458,8 @@ async def api_parse_file(
             content,
             file.content_type or "",
         )
+    except RateLimitAPIError:
+        raise
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="无法解析文件编码（支持 UTF-8 / GB18030 / GBK / UTF-16）")
     except Exception as e:
@@ -280,7 +475,7 @@ async def api_submit_file(
     user: Dict = Depends(require_auth),
 ):
     """直接上传多格式链接文件并解析提交到 115 离线下载（面向自动化脚本与外部 API）。"""
-    content = await file.read()
+    content = await _read_upload_bounded(file, MAX_LINK_FILE_UPLOAD_BYTES, "链接文件")
     try:
         parsed = await asyncio.to_thread(
             parse_uploaded_file_payload,
@@ -481,7 +676,11 @@ async def api_delete_cloud_task(
 async def api_clear_cloud_tasks(body: ClearCloudRequest, user: Dict = Depends(require_auth)):
     try:
         res = await asyncio.to_thread(clear_cloud_tasks_payload, body.flag)
-        label = {1: "全部任务记录", 2: "失败任务", 4: "已完成任务"}.get(body.flag, f"flag={body.flag}")
+        label = {
+            0: "已完成任务记录（不删源文件）",
+            1: "全部任务记录（不删源文件）",
+            2: "失败任务",
+        }.get(body.flag, f"flag={body.flag}")
         record_operation(_req_source(user), "清空115云端任务", f"清空云端{label}", status="ok" if res["ok"] else "error")
         return res
     except ValueError as e:
@@ -529,25 +728,64 @@ async def api_reset_default_path(user: Dict = Depends(require_auth)):
 
 @router.post("/settings/reload", tags=["Settings & Logs"])
 async def api_reload_config(user: Dict = Depends(require_auth)):
-    res = await asyncio.to_thread(reload_config_payload)
+    try:
+        res = await asyncio.to_thread(reload_config_payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"重载配置失败，已保留原运行配置: {e}")
     record_operation(_req_source(user), "重载配置", "从磁盘热重载 config.yaml")
     return res
 
 
 @router.post("/settings/password", tags=["Settings & Logs"])
 async def api_change_password(
+    request: Request,
     body: ChangePasswordRequest,
     response: Response,
     user: Dict = Depends(require_auth),
 ):
-    if not authenticate_user(user["username"], body.current_password):
+    client_ip = extract_client_ip(request)
+    uname = str(user.get("username") or "").strip()
+    retry_after = check_auth_rate_limit(client_ip, uname)
+    if retry_after is not None:
+        try:
+            record_operation(
+                _req_source(user),
+                "改密限流拦截",
+                f"客户端 {client_ip} 凭据校验失败过多，已临时锁定（剩余 {retry_after} 秒）",
+                status="warn",
+            )
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"密码校验失败过于频繁，请 {retry_after} 秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    verified = await asyncio.to_thread(authenticate_user, uname, body.current_password)
+    if not verified:
+        locked_for = record_auth_failure(client_ip, uname)
+        if locked_for is not None:
+            try:
+                record_operation(
+                    _req_source(user),
+                    "改密防爆破锁定",
+                    f"客户端 {client_ip} 连续输入错误密码触发锁定（{locked_for} 秒）",
+                    status="warn",
+                )
+            except Exception:
+                pass
         raise HTTPException(status_code=400, detail="当前密码不正确")
+
+    clear_auth_failures(client_ip, uname)
     try:
-        update_web_password(body.new_password, body.new_username)
+        await asyncio.to_thread(update_web_password, body.new_password, body.new_username)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     new_user = get_web_username()
-    set_session_cookie(response, new_user)
+    set_session_cookie(response, new_user, request=request)
     record_operation(_req_source(user), "修改登录密码", f"更新 Web 账号「{new_user}」登录凭据")
     return {"ok": True, "username": new_user}
 
@@ -590,7 +828,7 @@ async def api_tg_restart(user: Dict = Depends(require_auth)):
 
 @router.get("/config/export", tags=["Configuration"])
 async def api_export_config(user: Dict = Depends(require_auth)):
-    yaml_text = await asyncio.to_thread(export_config_yaml)
+    yaml_text = await asyncio.to_thread(export_config_yaml_payload)
     record_operation(_req_source(user), "导出配置", "导出版本化 config.yaml")
     return Response(
         content=yaml_text,
@@ -601,18 +839,19 @@ async def api_export_config(user: Dict = Depends(require_auth)):
 
 @router.post("/config/import", tags=["Configuration"])
 async def api_import_config(
+    request: Request,
     response: Response,
     file: UploadFile = File(...),
     user: Dict = Depends(require_auth),
 ):
-    raw = await file.read()
+    raw = await _read_upload_bounded(file, MAX_CONFIG_IMPORT_BYTES, "配置文件")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="config.yaml 必须为 UTF-8 编码文本")
     try:
         res = await asyncio.to_thread(import_config_yaml_payload, text)
-        set_session_cookie(response, get_web_username())
+        set_session_cookie(response, get_web_username(), request=request)
         record_operation(_req_source(user), "导入配置", f"导入 {file.filename or 'config.yaml'} 并热生效")
         return res
     except ValueError as e:
@@ -632,11 +871,289 @@ async def api_download_logs(_: Dict = Depends(require_auth)):
     log_path = get_log_file_path()
     if not os.path.exists(log_path):
         raise HTTPException(status_code=404, detail="日志文件不存在")
-    return FileResponse(
-        path=log_path,
-        filename="115bot.log",
+    return StreamingResponse(
+        iter_redacted_log_chunks(log_path),
         media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="115bot.log"'},
     )
+
+
+# ── Theme Plugin Engine v1 ───────────────────────────────────────────────────
+
+@router.get("/themes/runtime", tags=["Themes"])
+async def api_themes_runtime(
+    request: Request,
+    theme_id: Optional[str] = Query(default=None, description="可选查询指定皮肤的运行时外观态（未登录仅允许当前激活主题与官方逃生别名）"),
+):
+    """公开免登录读取当前非敏感皮肤外观态（防止登录页触发 401 噪音）。"""
+    authed = _is_request_authenticated(request)
+    return await asyncio.to_thread(get_runtime_theme_payload, theme_id, authenticated=authed)
+
+
+@router.get("/themes", tags=["Themes"])
+async def api_list_themes(_: Dict = Depends(require_auth)):
+    return await asyncio.to_thread(list_themes_payload)
+
+
+@router.post("/themes/activate", tags=["Themes"])
+async def api_activate_theme(
+    request: Request,
+    body: ActivateThemeRequest,
+    response: Response,
+    user: Dict = Depends(require_auth),
+):
+    try:
+        res = await asyncio.to_thread(activate_theme_payload, body.theme_id)
+        response.delete_cookie(
+            key=THEME_OVERRIDE_COOKIE_NAME,
+            path="/",
+            secure=is_https_request(request),
+            httponly=True,
+            samesite="lax",
+        )
+        title = (res.get("theme_meta") or {}).get("title") or body.theme_id
+        record_operation(_req_source(user), "切换Web皮肤", f"切换至皮肤「{title}」({res['active_theme']})")
+        return res
+    except ThemeNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/themes/preview", tags=["Themes"])
+async def api_start_theme_preview(
+    request: Request,
+    body: PreviewThemeRequest,
+    response: Response,
+    _: Dict = Depends(require_auth),
+):
+    try:
+        preview_id = validate_theme_id(body.theme_id, allow_normalize=False)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    entry = await asyncio.to_thread(resolve_theme_dir, preview_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"预览皮肤不存在或缺少 index.html: {preview_id}")
+    _, preview_dir = entry
+    preview_index = safe_join_under(preview_dir, "index.html")
+    if not preview_index or not os.path.isfile(preview_index):
+        raise HTTPException(status_code=404, detail=f"预览皮肤缺少 index.html: {preview_id}")
+
+    response.set_cookie(
+        key=THEME_OVERRIDE_COOKIE_NAME,
+        value=f"preview:{preview_id}",
+        max_age=3600,
+        httponly=True,
+        secure=is_https_request(request),
+        samesite="lax",
+        path="/",
+    )
+    return {"ok": True, "theme_id": preview_id, "preview_url": "/"}
+
+
+@router.delete("/themes/preview", tags=["Themes"])
+async def api_clear_theme_preview(
+    request: Request,
+    response: Response,
+    _: Dict = Depends(require_auth),
+):
+    response.delete_cookie(
+        key=THEME_OVERRIDE_COOKIE_NAME,
+        path="/",
+        secure=is_https_request(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return {"ok": True}
+
+
+@router.patch("/themes/options", tags=["Themes"])
+async def api_update_theme_options(body: UpdateThemeOptionsRequest, user: Dict = Depends(require_auth)):
+    try:
+        res = await asyncio.to_thread(
+            update_theme_options_payload,
+            theme_id=body.theme_id,
+            options=body.options,
+            theme_mode=body.theme_mode,
+        )
+        parts = []
+        if body.theme_mode is not None:
+            parts.append(f"外观模式={res['theme_mode']}")
+        if body.options is not None:
+            parts.append(f"皮肤 {res['theme_id']} 自定义选项已更新")
+        if parts:
+            record_operation(_req_source(user), "更新皮肤配置", "，".join(parts))
+        return res
+    except ThemeNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/themes/install/github", tags=["Themes"])
+async def api_install_theme_github(body: InstallGithubThemeRequest, user: Dict = Depends(require_auth)):
+    try:
+        res = await asyncio.to_thread(
+            install_theme_from_github_url,
+            body.url,
+            explicit_theme_id=body.theme_id,
+        )
+        record_operation(_req_source(user), "安装Web皮肤", f"GitHub 安装皮肤 {res['theme_id']} ({body.url})")
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/themes/install/zip", tags=["Themes"])
+async def api_install_theme_zip(
+    file: UploadFile = File(...),
+    theme_id: Optional[str] = Form(default=None),
+    user: Dict = Depends(require_auth),
+):
+    filename = file.filename or "theme.zip"
+    if not filename.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .zip 格式皮肤包")
+
+    chunks = bytearray()
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > MAX_ZIP_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"皮肤包体积超过上限（最大 {MAX_ZIP_UPLOAD_BYTES // (1024 * 1024)}MB）",
+            )
+
+    try:
+        res = await asyncio.to_thread(
+            install_theme_from_zip_bytes,
+            bytes(chunks),
+            filename=filename,
+            explicit_theme_id=theme_id,
+        )
+        record_operation(_req_source(user), "安装Web皮肤", f"ZIP 安装皮肤 {res['theme_id']} ({filename})")
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/themes/store", tags=["Themes"])
+async def api_theme_store(
+    force: bool = Query(default=False, description="是否绕过 5 分钟内存缓存强制拉取远程商店"),
+    _: Dict = Depends(require_auth),
+):
+    return await asyncio.to_thread(get_theme_store_payload, force)
+
+
+@router.patch("/themes/store-url", tags=["Themes"])
+async def api_update_theme_store_url(body: UpdateThemeStoreUrlRequest, user: Dict = Depends(require_auth)):
+    try:
+        res = await asyncio.to_thread(update_theme_store_url_payload, body.store_url)
+        record_operation(
+            _req_source(user),
+            "更新皮肤商店地址",
+            res["store_url"] or "已清空远程商店地址",
+        )
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/themes/{theme_id}/preview", tags=["Themes"])
+async def api_theme_preview(theme_id: str):
+    """公开免登录读取皮肤预览图（支持 .svg/.png/.webp/.jpg）。"""
+    preview = await asyncio.to_thread(get_theme_preview_file, theme_id)
+    if not preview:
+        raise HTTPException(status_code=404, detail="皮肤预览图不存在")
+    file_path, media_type = preview
+    headers = {
+        "Cache-Control": "public, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if media_type == "image/svg+xml":
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+    return FileResponse(file_path, media_type=media_type, headers=headers)
+
+
+@router.delete("/themes/{theme_id}", tags=["Themes"])
+async def api_delete_theme(
+    request: Request,
+    theme_id: str,
+    response: Response,
+    user: Dict = Depends(require_auth),
+):
+    try:
+        res = await asyncio.to_thread(delete_theme_payload, theme_id)
+        response.delete_cookie(
+            key=THEME_OVERRIDE_COOKIE_NAME,
+            path="/",
+            secure=is_https_request(request),
+            httponly=True,
+            samesite="lax",
+        )
+        fallback_target = res.get("fallback_theme") or FALLBACK_THEME_ID
+        suffix = f"（已自动回退至 {fallback_target}）" if res.get("fallback_to_default") else ""
+        record_operation(_req_source(user), "卸载Web皮肤", f"已卸载皮肤 {theme_id}{suffix}")
+        return res
+    except ThemeProtectionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except ThemeNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ── MCP (Model Context Protocol) Management ──────────────────────────────────
+
+@router.get("/mcp/settings", tags=["MCP"])
+async def api_get_mcp_settings(_: Dict = Depends(require_auth)):
+    return await asyncio.to_thread(get_mcp_settings_payload)
+
+
+@router.patch("/mcp/settings", tags=["MCP"])
+async def api_update_mcp_settings(body: UpdateMcpSettingsRequest, user: Dict = Depends(require_auth)):
+    try:
+        res = await asyncio.to_thread(
+            update_mcp_settings_payload,
+            enabled=body.enabled,
+            mode=body.mode,
+            allow_destructive=body.allow_destructive,
+            mask_sensitive=body.mask_sensitive,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    parts = []
+    if body.enabled is not None:
+        parts.append(f"服务={'开启' if res['enabled'] else '关闭'}")
+    if body.mode is not None:
+        parts.append(f"模式={res['mode']}")
+    if body.allow_destructive is not None:
+        parts.append(f"删源文件={'允许' if res['allow_destructive'] else '禁止'}")
+    if body.mask_sensitive is not None:
+        parts.append(f"隐私脱敏={'开启' if res['mask_sensitive'] else '关闭'}")
+    if parts:
+        record_operation(_req_source(user), "更新MCP配置", "，".join(parts))
+    return res
+
+
+@router.post("/mcp/token/rotate", tags=["MCP"])
+async def api_rotate_mcp_token(
+    body: Optional[RotateMcpTokenRequest] = Body(default=None),
+    user: Dict = Depends(require_auth),
+):
+    use_web = bool(body.use_web_api_key) if body is not None else False
+    res = await asyncio.to_thread(rotate_mcp_token_payload, use_web_api_key=use_web)
+    if use_web:
+        record_operation(_req_source(user), "切换MCP令牌", "已清空独立 MCP Token 并回退复用 Web API Key")
+    else:
+        record_operation(_req_source(user), "轮换MCP令牌", "已生成新的独立 MCP Token")
+    return res
 
 
 # ── Real-Time SSE Streams ────────────────────────────────────────────────────
@@ -647,30 +1164,49 @@ async def api_events_stream(
     once: bool = Query(default=False, description="仅推送首帧后关闭（用于测试）"),
     _: Dict = Depends(require_auth_sse),
 ):
-    async def _gen():
-        last_ver = -1
-        last_push = 0.0
-        while True:
-            if await request.is_disconnected():
-                break
-            cur_ver = get_tracker_version()
-            now = time.monotonic()
-            if cur_ver != last_ver or (now - last_push) >= 5.0:
-                snapshot = await asyncio.to_thread(list_unified_tasks_payload, "all", 100)
-                last_ver = cur_ver
-                last_push = now
-                yield f"event: tasks\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
-                if once:
-                    break
-            else:
-                yield ": keepalive\n\n"
-            await asyncio.sleep(0.8)
+    if not _acquire_sse_slot():
+        raise HTTPException(
+            status_code=429,
+            detail=f"实时 SSE 连接数已达上限（最多 {SSE_MAX_CONCURRENT_CONNECTIONS} 个并发连接）",
+        )
 
-    return StreamingResponse(
-        _gen(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    async def _gen():
+        try:
+            last_ver = -1
+            last_push = 0.0
+            last_reauth = time.monotonic()
+            while True:
+                if await request.is_disconnected():
+                    break
+                now = time.monotonic()
+                if (now - last_reauth) >= SSE_REAUTH_INTERVAL_SECONDS:
+                    last_reauth = now
+                    if not _is_request_authenticated(request):
+                        yield 'event: auth_expired\ndata: {"reason":"credentials_invalid"}\n\n'
+                        break
+                cur_ver = get_tracker_version()
+                if cur_ver != last_ver or (now - last_push) >= 5.0:
+                    snapshot = await asyncio.to_thread(list_unified_tasks_payload, "all", 100)
+                    last_ver = cur_ver
+                    last_push = now
+                    yield f"event: tasks\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                    if once:
+                        break
+                else:
+                    yield ": keepalive\n\n"
+                await asyncio.sleep(0.8)
+        finally:
+            _release_sse_slot()
+
+    try:
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    except Exception:
+        _release_sse_slot()
+        raise
 
 
 @router.get("/logs/stream", tags=["Real-Time SSE"])
@@ -680,42 +1216,70 @@ async def api_logs_stream(
     once: bool = Query(default=False, description="仅推送初始日志帧后关闭（用于测试）"),
     _: Dict = Depends(require_auth_sse),
 ):
+    if not _acquire_sse_slot():
+        raise HTTPException(
+            status_code=429,
+            detail=f"实时 SSE 连接数已达上限（最多 {SSE_MAX_CONCURRENT_CONNECTIONS} 个并发连接）",
+        )
+
     async def _gen():
-        initial = await asyncio.to_thread(read_log_tail, lines)
-        yield f"event: log_init\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
-        if once:
-            return
+        try:
+            initial = await asyncio.to_thread(read_log_tail, lines)
+            yield f"event: log_init\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+            if once:
+                return
 
-        log_path = get_log_file_path()
-        offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
-        last_ping = time.monotonic()
+            log_path = get_log_file_path()
+            offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+            last_ping = time.monotonic()
+            last_reauth = last_ping
 
-        while True:
-            if await request.is_disconnected():
-                break
-            if os.path.exists(log_path):
-                size = os.path.getsize(log_path)
-                if size < offset:
-                    offset = 0  # log rotated/truncated
-                if size > offset:
-                    def _read_chunk(pos: int):
-                        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                            f.seek(pos)
-                            chunk = f.read()
-                            return chunk, f.tell()
+            while True:
+                if await request.is_disconnected():
+                    break
+                now = time.monotonic()
+                if (now - last_reauth) >= SSE_REAUTH_INTERVAL_SECONDS:
+                    last_reauth = now
+                    if not _is_request_authenticated(request):
+                        yield 'event: auth_expired\ndata: {"reason":"credentials_invalid"}\n\n'
+                        break
 
-                    chunk, offset = await asyncio.to_thread(_read_chunk, offset)
-                    new_lines = [ln for ln in chunk.splitlines() if ln]
-                    if new_lines:
-                        yield f"event: log_append\ndata: {json.dumps({'lines': new_lines}, ensure_ascii=False)}\n\n"
-            now = time.monotonic()
-            if now - last_ping >= 15.0:
-                last_ping = now
-                yield ": keepalive\n\n"
-            await asyncio.sleep(1.0)
+                if os.path.exists(log_path):
+                    size = os.path.getsize(log_path)
+                    if size < offset:
+                        offset = 0  # log rotated/truncated
+                    if size > offset:
+                        def _read_chunk_bounded(pos: int, max_bytes: int = SSE_LOG_CHUNK_BYTES):
+                            with open(log_path, "rb") as f:
+                                f.seek(pos)
+                                raw = f.read(max_bytes)
+                                if not raw:
+                                    return [], pos
+                                if len(raw) == max_bytes:
+                                    last_nl = raw.rfind(b"\n")
+                                    if last_nl != -1:
+                                        raw = raw[: last_nl + 1]
+                                new_pos = pos + len(raw)
+                            text = raw.decode("utf-8", errors="replace")
+                            out = [redact_log_secrets(ln) for ln in text.splitlines() if ln]
+                            return out, new_pos
 
-    return StreamingResponse(
-        _gen(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+                        new_lines, offset = await asyncio.to_thread(_read_chunk_bounded, offset)
+                        if new_lines:
+                            yield f"event: log_append\ndata: {json.dumps({'lines': new_lines}, ensure_ascii=False)}\n\n"
+                if now - last_ping >= 15.0:
+                    last_ping = now
+                    yield ": keepalive\n\n"
+                await asyncio.sleep(1.0)
+        finally:
+            _release_sse_slot()
+
+    try:
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    except Exception:
+        _release_sse_slot()
+        raise

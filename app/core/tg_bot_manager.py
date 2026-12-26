@@ -123,7 +123,6 @@ def send_start_message(version: str = "v3.2.13"):
 
 
 def _register_all_handlers(application: Application) -> None:
-    from app.handlers.aria2_handler import register_aria2_handlers
     from app.handlers.auth_handler import register_auth_handlers
     from app.handlers.av_download_handler import register_av_download_handlers
     from app.handlers.download_handler import register_download_handlers
@@ -140,7 +139,6 @@ def _register_all_handlers(application: Application) -> None:
     register_download_handlers(application)
     register_av_download_handlers(application)
     register_offline_task_handlers(application)
-    register_aria2_handlers(application)
     register_sync_handlers(application)
     register_video_handlers(application)
     register_fallback_handlers(application)
@@ -150,7 +148,11 @@ class TelegramBotManager:
     """Manages an in-process Telegram Bot thread that can be hot-started, stopped, or restarted from Web UI."""
 
     def __init__(self):
+        # 生命周期操作锁（start/stop/restart/sync_with_config 串行化；绝不在 _run_loop/_serve 中获取以防 join 死锁）
+        self._op_lock = threading.RLock()
         self._lock = threading.RLock()
+        self._generation: int = 0
+        self._stop_requested: bool = False
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -160,15 +162,25 @@ class TelegramBotManager:
         self._last_error: str = ""
         self._started_at: Optional[int] = None
 
+    @property
+    def stop_requested(self) -> bool:
+        with self._lock:
+            return self._stop_requested
+
+    @stop_requested.setter
+    def stop_requested(self, value: bool) -> None:
+        with self._lock:
+            self._stop_requested = bool(value)
+
     def get_status(self) -> Dict:
         with self._lock:
             cfg = getattr(init, "bot_config", None) or {}
             enabled = cfg.get("tg_enabled", True) is not False
             has_token = has_valid_tg_config(cfg)
             state = self._state
-            if not enabled:
+            if not enabled and (self._thread is None or not self._thread.is_alive()):
                 state = "disabled"
-            elif not has_token and state not in ("running", "starting"):
+            elif not has_token and state not in ("running", "starting", "error"):
                 state = "unconfigured"
             return {
                 "state": state,
@@ -181,109 +193,177 @@ class TelegramBotManager:
             }
 
     def start(self) -> Dict:
-        with self._lock:
+        with self._op_lock:
             cfg = getattr(init, "bot_config", None) or {}
             if not has_valid_tg_config(cfg):
-                self._state = "disabled" if cfg.get("tg_enabled") is False else "unconfigured"
-                self._last_error = ""
+                with self._lock:
+                    if self._thread is None or not self._thread.is_alive():
+                        self._state = "disabled" if cfg.get("tg_enabled") is False else "unconfigured"
+                        self._last_error = ""
                 return self.get_status()
 
             token = str(cfg.get("bot_token") or "").strip()
-            if self._thread is not None and self._thread.is_alive():
-                if self._running_token == token:
-                    return self.get_status()
+            with self._lock:
+                alive = self._thread is not None and self._thread.is_alive()
+                same_running = (
+                    alive
+                    and not self._stop_requested
+                    and self._running_token == token
+                    and self._state in ("starting", "running")
+                )
+            if same_running:
+                return self.get_status()
+
+            if alive:
                 self.stop()
+                with self._lock:
+                    if self._thread is not None and self._thread.is_alive():
+                        if init.logger:
+                            init.logger.error("拒绝启动新的 Telegram Bot 线程：旧线程停止超时仍在运行")
+                        self._state = "error"
+                        self._last_error = "旧 Telegram Bot 线程停止超时，拒绝重入启动"
+                        return self.get_status()
 
-            self._running_token = token
-            self._state = "starting"
-            self._last_error = ""
-            self._bot_username = ""
+            with self._lock:
+                self._generation += 1
+                my_gen = self._generation
+                self._stop_requested = False
+                self._running_token = token
+                self._state = "starting"
+                self._last_error = ""
+                self._bot_username = ""
+                self._loop = None
+                self._stop_event = None
 
-            t = threading.Thread(
-                target=self._run_loop,
-                args=(token,),
-                name="tg-bot-runner",
-                daemon=True,
-            )
-            self._thread = t
-            t.start()
+                t = threading.Thread(
+                    target=self._run_loop,
+                    args=(token, my_gen),
+                    name=f"tg-bot-runner-{my_gen}",
+                    daemon=True,
+                )
+                self._thread = t
+                t.start()
             return self.get_status()
 
     def stop(self, timeout: float = 10.0) -> Dict:
-        with self._lock:
-            thread = self._thread
-            loop = self._loop
-            stop_event = self._stop_event
-            if loop is not None and stop_event is not None and not loop.is_closed():
-                try:
-                    loop.call_soon_threadsafe(stop_event.set)
-                except Exception:
-                    pass
+        with self._op_lock:
+            with self._lock:
+                self._stop_requested = True
+                thread = self._thread
+                loop = self._loop
+                stop_event = self._stop_event
+                if loop is not None and stop_event is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(stop_event.set)
+                    except Exception:
+                        pass
 
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=timeout)
 
-        with self._lock:
-            self._thread = None
-            self._loop = None
-            self._stop_event = None
-            self._running_token = ""
-            self._bot_username = ""
-            if self._state != "error":
-                self._state = "stopped"
-            return self.get_status()
+            with self._lock:
+                if thread is not None and thread.is_alive():
+                    # 超时仍未退出：绝不清空 _thread/_loop/_stop_event，防止后续重入双开轮询线程
+                    if init.logger:
+                        init.logger.error(
+                            f"停止 Telegram Bot 超时 ({timeout}s)，旧线程仍在运行，保留线程句柄拒绝重入"
+                        )
+                    self._last_error = f"停止 Telegram Bot 超时 ({timeout}s)，旧线程尚未退出"
+                    return self.get_status()
+
+                self._thread = None
+                self._loop = None
+                self._stop_event = None
+                self._running_token = ""
+                self._bot_username = ""
+                if self._state != "error":
+                    self._state = "stopped"
+                return self.get_status()
 
     def restart(self) -> Dict:
-        self.stop()
-        return self.start()
+        with self._op_lock:
+            self.stop()
+            with self._lock:
+                if self._thread is not None and self._thread.is_alive():
+                    self._state = "error"
+                    self._last_error = "旧 Telegram Bot 线程停止超时，已中止重启"
+                    return self.get_status()
+            return self.start()
 
     def sync_with_config(self) -> Dict:
         """Align running TG Bot state with current `init.bot_config` (hot-start / hot-stop / hot-restart)."""
-        cfg = getattr(init, "bot_config", None) or {}
-        if not has_valid_tg_config(cfg):
-            self.stop()
+        with self._op_lock:
+            cfg = getattr(init, "bot_config", None) or {}
+            if not has_valid_tg_config(cfg):
+                self.stop()
+                with self._lock:
+                    if self._thread is None or not self._thread.is_alive():
+                        self._state = "disabled" if cfg.get("tg_enabled") is False else "unconfigured"
+                return self.get_status()
+
+            token = str(cfg.get("bot_token") or "").strip()
             with self._lock:
-                self._state = "disabled" if cfg.get("tg_enabled") is False else "unconfigured"
-            return self.get_status()
+                is_alive = self._thread is not None and self._thread.is_alive()
+                same_token = (
+                    is_alive
+                    and not self._stop_requested
+                    and self._running_token == token
+                    and self._state in ("starting", "running")
+                )
+            if same_token:
+                return self.get_status()
+            return self.restart()
 
-        token = str(cfg.get("bot_token") or "").strip()
-        with self._lock:
-            is_alive = self._thread is not None and self._thread.is_alive()
-            same_token = is_alive and self._running_token == token and self._state in ("starting", "running")
-        if same_token:
-            return self.get_status()
-        return self.restart()
-
-    def _run_loop(self, token: str) -> None:
+    def _run_loop(self, token: str, my_gen: Optional[int] = None) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         stop_event = asyncio.Event()
         with self._lock:
+            if my_gen is None:
+                my_gen = self._generation
+            if my_gen != self._generation or self._stop_requested:
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+                if my_gen == self._generation and self._state not in ("error", "disabled"):
+                    self._state = "stopped"
+                return
             self._loop = loop
             self._stop_event = stop_event
 
         try:
-            loop.run_until_complete(self._serve(loop, token, stop_event))
+            loop.run_until_complete(self._serve(loop, token, stop_event, my_gen))
         except Exception as e:
             err = str(e)
             if init.logger:
                 init.logger.error(f"Telegram Bot 运行异常: {err}", exc_info=True)
             with self._lock:
-                self._state = "error"
-                self._last_error = err
+                if my_gen == self._generation:
+                    self._state = "error"
+                    self._last_error = err
         finally:
-            mq.global_loop = None
-            mq.global_bot = None
-            mq.message_queue = None
             try:
                 loop.close()
             except Exception:
                 pass
             with self._lock:
-                if self._state not in ("error", "disabled"):
-                    self._state = "stopped"
+                if my_gen == self._generation:
+                    mq.global_loop = None
+                    mq.global_bot = None
+                    mq.message_queue = None
+                    self._loop = None
+                    self._stop_event = None
+                    if self._state not in ("error", "disabled"):
+                        self._state = "stopped"
 
-    async def _serve(self, loop: asyncio.AbstractEventLoop, token: str, stop_event: asyncio.Event) -> None:
+    async def _serve(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        token: str,
+        stop_event: asyncio.Event,
+        my_gen: Optional[int] = None,
+    ) -> None:
         mq.message_queue = None
         queue_task = loop.create_task(mq.queue_worker(loop, token))
         application = (
@@ -312,14 +392,20 @@ class TelegramBotManager:
                 if init.logger:
                     init.logger.error(f"设置Bot菜单失败: {e}")
 
+            with self._lock:
+                aborted = self._stop_requested or (my_gen is not None and my_gen != self._generation)
+            if aborted or stop_event.is_set():
+                return
+
             await application.start()
             await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
 
             with self._lock:
-                self._state = "running"
-                self._bot_username = bot_username
-                self._started_at = int(time.time())
-                self._last_error = ""
+                if my_gen is None or my_gen == self._generation:
+                    self._state = "running"
+                    self._bot_username = bot_username
+                    self._started_at = int(time.time())
+                    self._last_error = ""
 
             if init.logger:
                 init.logger.info(f"✅ Telegram Bot 已热启动并在线 ({bot_username or 'Bot'})")
@@ -348,6 +434,12 @@ class TelegramBotManager:
                 await application.shutdown()
             except Exception:
                 pass
+            try:
+                from app.utils.tg_file_downloader import close_bot_mtproto_client
+                await close_bot_mtproto_client()
+            except Exception as mt_err:
+                if init.logger:
+                    init.logger.debug(f"关闭 MTProto 客户端跳过或异常: {mt_err}")
             queue_task.cancel()
             try:
                 await queue_task

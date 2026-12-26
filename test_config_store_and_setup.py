@@ -71,9 +71,11 @@ def test_zero_config_setup_wizard_and_full_visual_config():
         assert not os.path.exists(init.DB_FILE + "-wal")
         assert not os.path.exists(init.DB_FILE + "-shm")
 
-        # Atomic token write leaves no temp files
+        # Atomic token write leaves no temp files and enforces 0o600
         OpenAPI_115.save_token_to_file("acc_1", "ref_1", init.TOKEN_FILE)
         assert os.path.exists(init.TOKEN_FILE)
+        if os.name == "posix":
+            assert (os.stat(init.TOKEN_FILE).st_mode & 0o777) == 0o600
         assert not any(f.endswith(".tmp") or ".tmp." in f for f in os.listdir(cfg_dir))
 
         client = TestClient(create_web_app())
@@ -176,7 +178,7 @@ def test_zero_config_setup_wizard_and_full_visual_config():
         assert exported["bot_token"] == "123456:FAKE_TOKEN_VALUE"
         assert exported["web"]["password_hash"].startswith("pbkdf2_sha256$")
 
-        # 7. Import legacy v1 config.yaml (with old bote_name typo) -> auto-migrates to v2 & backs up old file to tmp/
+        # 7. Import legacy v1 config.yaml (with old bote_name typo) -> auto-migrates to v2 & backs up old file inside CONFIG dir (0o600)
         legacy_v1_yaml = yaml.safe_dump(
             {
                 "log_level": "debug",
@@ -193,19 +195,26 @@ def test_zero_config_setup_wizard_and_full_visual_config():
             },
             allow_unicode=True,
         )
+        csrf_hdr = {"X-Requested-With": "XMLHttpRequest"}
         with patch("app.core.tg_bot_manager.tg_bot_manager.sync_with_config", return_value={"state": "running", "running": True}):
             r_imp = client.post(
                 "/api/v1/config/import",
                 files={"file": ("config.yaml", legacy_v1_yaml.encode("utf-8"), "application/x-yaml")},
+                headers=csrf_hdr,
             )
             assert r_imp.status_code == 200
             assert r_imp.json()["config_version"] == CONFIG_VERSION
 
-        assert os.path.exists(os.path.join(tmp_dir, "config.yaml.bak"))
-        # config/ dir must NOT contain logs or .bak files!
+        # Backup MUST be written inside CONFIG dir with 0o600 permissions, NEVER inside TEMP (/tmp)!
+        bak_path = os.path.join(cfg_dir, "config.yaml.bak")
+        assert os.path.exists(bak_path)
+        assert not os.path.exists(os.path.join(tmp_dir, "config.yaml.bak"))
+        if os.name == "posix":
+            assert (os.stat(bak_path).st_mode & 0o777) == 0o600
+            assert (os.stat(init.CONFIG_FILE).st_mode & 0o777) == 0o600
+        # config/ dir must NOT contain runtime log files
         cfg_files = set(os.listdir(cfg_dir))
         assert "115bot.log" not in cfg_files
-        assert "config.yaml.bak" not in cfg_files
 
         disk_cfg3 = yaml.safe_load(open(init.CONFIG_FILE, "r", encoding="utf-8"))
         assert disk_cfg3["config_version"] == CONFIG_VERSION
@@ -223,6 +232,7 @@ def test_zero_config_setup_wizard_and_full_visual_config():
         r_future = client.post(
             "/api/v1/config/import",
             files={"file": ("future.yaml", future_yaml.encode("utf-8"), "application/x-yaml")},
+            headers=csrf_hdr,
         )
         assert r_future.status_code == 400
         assert "高于当前程序" in r_future.json()["detail"]
@@ -230,6 +240,7 @@ def test_zero_config_setup_wizard_and_full_visual_config():
         r_bad = client.post(
             "/api/v1/config/import",
             files={"file": ("bad.yaml", b"just_a_string_not_a_dict", "application/x-yaml")},
+            headers=csrf_hdr,
         )
         assert r_bad.status_code == 400
 

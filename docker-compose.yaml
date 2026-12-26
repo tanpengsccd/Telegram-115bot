@@ -1,9 +1,10 @@
-version: '3.8'
 services:
   115-bot:
     container_name: tg-bot-115
     environment:
       TZ: Asia/Shanghai
+      DATA_DIR: /config
+      TEMP_DIR: /tmp
       # 填写代理如果需要的话
       # HTTP_PROXY: http://your_http_proxy:proxy_port
       # HTTPS_PROXY: http://your_https_proxy:proxy_port

@@ -30,7 +30,7 @@ refresh_token: ""
 # 下载完成后自动删除文件夹中的小广告文件
 clean_policy:
   switch: "on"
-  less_than: 400M
+  less_than: 100M
 
 # 短时间多条链接消息自动合并间隔（毫秒）
 msgs_merge_interval: 3000
@@ -58,15 +58,6 @@ strm_root: /media/115
 emby_server: ""
 api_key: ""
 
-##########################################Aria2设置#######################################
-aria2:
-  enable: false
-  device_name: ""
-  host: ""
-  port: 6800
-  rpc_secret: ""
-  dowload_path: "/Downloads"
-
 ##########################################重试与交互参数##################################
 # 自动重试最长等待上限（小时）：可选 24 / 48 / 96 / 192 / 384（16天）
 retry_max_wait_hours: 24
@@ -82,6 +73,8 @@ web:
   enabled: true
   host: "0.0.0.0"
   port: 8115
+  # 是否开放 Swagger / ReDoc / OpenAPI 文档接口（默认关闭，仅排障调试按需开启）
+  docs_enabled: false
   username: "admin"
   password: ""
   password_hash: ""
@@ -89,3 +82,24 @@ web:
   api_key: ""
   notify_tg_on_web_download: true
   initialized: false
+  # Web 皮肤插件系统设置（随仓官方皮肤 obsidian-prism / emerald-command，默认及最终兜底 obsidian-prism）
+  active_theme: "obsidian-prism"
+  # 外观模式: system | dark | light
+  theme_mode: "system"
+  # 远程皮肤商店索引 JSON URL（仅允许 https://，留空则不连接外部商店）
+  theme_store_url: ""
+  # 按 theme_id 隔离持久化的各皮肤自定义选项
+  theme_options: {}
+
+#############################################MCP (Model Context Protocol) 设置###################################
+mcp:
+  # 是否启用零依赖原生无状态 Streamable HTTP MCP 服务端（端点 POST /mcp）
+  enabled: true
+  # 权限模式: "read_only"（仅暴露 9 个只读工具） | "full"（暴露全部 15 个读写工具）
+  mode: "full"
+  # 是否允许通过 MCP 单条删除云端任务时同时删除 115 网盘源文件（默认关闭）
+  allow_destructive: false
+  # 个人隐私脱敏开关（开启后自动脱敏 115 用户名/UID、路径、文件名、磁力链接与操作详情；运行日志密钥始终强制脱敏）
+  mask_sensitive: false
+  # 独立 MCP Token；留空则自动复用 web.api_key
+  token: ""
