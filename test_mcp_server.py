@@ -324,7 +324,7 @@ def test_01_protocol_lifecycle_http_methods_icon_and_limits(mcp_env):
     assert _rpc(client, "no/such/method", token=tok).json()["error"]["code"] == -32601
     assert _rpc(client, "tools/call", {"name": "no_such_tool", "arguments": {}}, token=tok).json()["error"]["code"] == -32602
 
-    # 6. Malformed JSON -> 400; Oversized (>2MB) body -> 413
+    # 6. Malformed JSON -> 400; Oversized (>16MB) body -> 413
     r_bad_json = client.post(
         "/mcp",
         content=b"{not-valid-json",
@@ -333,7 +333,7 @@ def test_01_protocol_lifecycle_http_methods_icon_and_limits(mcp_env):
     assert r_bad_json.status_code == 400
     assert r_bad_json.json()["error"]["code"] == -32700
 
-    huge_payload = b" " * (2 * 1024 * 1024 + 64)
+    huge_payload = b" " * (16 * 1024 * 1024 + 64)
     r_huge = client.post(
         "/mcp",
         content=huge_payload,
@@ -414,13 +414,13 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
     assert r_ro.status_code == 200
     ro_settings = r_ro.json()
     assert ro_settings["mode"] == "read_only"
-    assert ro_settings["tool_counts"] == {"total": 18, "read_only": 11, "write": 7, "exposed": 11}
+    assert ro_settings["tool_counts"] == {"total": 22, "read_only": 14, "write": 8, "exposed": 14}
 
-    # 2. tools/list in read_only returns ONLY 11 read-only tools
+    # 2. tools/list in read_only returns ONLY 14 read-only tools
     r_list_ro = _rpc(client, "tools/list", token=tok)
     assert r_list_ro.status_code == 200
     ro_tools = r_list_ro.json()["result"]["tools"]
-    assert len(ro_tools) == 11
+    assert len(ro_tools) == 14
     assert all(t["annotations"]["readOnlyHint"] is True for t in ro_tools)
     expected_ro_names = {
         "tg115_get_overview",
@@ -434,6 +434,9 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
         "tg115_get_recent_logs",
         "tg115_list_cloud_files",
         "tg115_preview_cloud_archive",
+        "tg115_parse_file",
+        "tg115_get_cloud_extract_progress",
+        "tg115_get_live_task",
     }
     assert {t["name"] for t in ro_tools} == expected_ro_names
 
@@ -442,14 +445,14 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
     assert res_blocked["isError"] is True
     assert "只读模式" in res_blocked["content"][0]["text"]
 
-    # 3. Switch back to full mode -> all 18 tools visible
+    # 3. Switch back to full mode -> all 22 tools visible
     r_full = client.patch("/api/v1/mcp/settings", json={"mode": "full"}, headers=whdr)
     assert r_full.status_code == 200
-    assert r_full.json()["tool_counts"] == {"total": 18, "read_only": 11, "write": 7, "exposed": 18}
+    assert r_full.json()["tool_counts"] == {"total": 22, "read_only": 14, "write": 8, "exposed": 22}
 
     r_list_full = _rpc(client, "tools/list", token=tok)
     full_tools = r_list_full.json()["result"]["tools"]
-    assert len(full_tools) == 18
+    assert len(full_tools) == 22
     expected_write_names = {
         "tg115_submit_download",
         "tg115_retry_task_group",
@@ -458,6 +461,7 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
         "tg115_delete_cloud_task",
         "tg115_activate_theme",
         "tg115_extract_cloud_archive",
+        "tg115_submit_file_download",
     }
     assert {t["name"] for t in full_tools} == (expected_ro_names | expected_write_names)
 
@@ -794,8 +798,8 @@ def test_06_web_mcp_management_api_and_config_put(mcp_env):
     assert body["endpoint_path"] == "/mcp"
     assert body["icon_path"] == "/mcp/icon.svg"
     assert body["protocol_versions"] == ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-    assert len(body["tools"]) == 18
-    assert body["tool_counts"] == {"total": 18, "read_only": 11, "write": 7, "exposed": 18}
+    assert len(body["tools"]) == 22
+    assert body["tool_counts"] == {"total": 22, "read_only": 14, "write": 8, "exposed": 22}
 
     # Invalid mode rejected with 400
     assert client.patch("/api/v1/mcp/settings", json={"mode": "superadmin"}, headers=whdr).status_code == 400

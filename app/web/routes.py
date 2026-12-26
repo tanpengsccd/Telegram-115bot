@@ -496,22 +496,37 @@ async def api_qr_cancel(session_id: str, _: Dict = Depends(require_auth)):
 @router.post("/files/parse", tags=["Downloads & Files"])
 async def api_parse_file(
     file: UploadFile = File(...),
+    archive_password: Optional[str] = Form(default=""),
+    save_path: Optional[str] = Form(default=None),
+    folder_strategy: str = Form(default="auto"),
     _: Dict = Depends(require_auth),
 ):
     content = await _read_upload_bounded(file, MAX_LINK_FILE_UPLOAD_BYTES, "链接文件")
+    pwd = archive_password or ""
     try:
         return await asyncio.to_thread(
             parse_uploaded_file_payload,
             file.filename or "upload.txt",
             content,
             file.content_type or "",
+            archive_password=pwd,
+            save_path=save_path,
+            folder_strategy=folder_strategy,
         )
     except RateLimitAPIError:
         raise
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="无法解析文件编码（支持 UTF-8 / GB18030 / GBK / UTF-16）")
+    except ValueError as e:
+        msg = str(e)
+        if pwd and pwd in msg:
+            msg = msg.replace(pwd, "[REDACTED]")
+        raise HTTPException(status_code=400, detail=msg)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"解析文件失败: {e}")
+        msg = str(e)
+        if pwd and pwd in msg:
+            msg = msg.replace(pwd, "[REDACTED]")
+        raise HTTPException(status_code=400, detail=f"解析文件失败: {msg}")
 
 
 @router.post("/files/submit", tags=["Downloads & Files"])
@@ -520,38 +535,61 @@ async def api_submit_file(
     save_path: Optional[str] = Form(default=None),
     custom_folder_name: Optional[str] = Form(default=None),
     notify_tg: Optional[bool] = Form(default=None),
+    archive_password: Optional[str] = Form(default=""),
+    folder_strategy: str = Form(default="auto"),
     user: Dict = Depends(require_auth),
 ):
-    """直接上传多格式链接文件并解析提交到 115 离线下载（面向自动化脚本与外部 API）。"""
+    """直接上传多格式链接文件或压缩包并解析提交到 115 离线下载（面向自动化脚本与外部 API）。"""
     content = await _read_upload_bounded(file, MAX_LINK_FILE_UPLOAD_BYTES, "链接文件")
+    pwd = archive_password or ""
     try:
         parsed = await asyncio.to_thread(
             parse_uploaded_file_payload,
             file.filename or "upload.txt",
             content,
             file.content_type or "",
+            archive_password=pwd,
+            save_path=save_path,
+            custom_folder_name=custom_folder_name,
+            folder_strategy=folder_strategy,
         )
         urls = [item["link"] for item in parsed["links"]]
-        folder = (custom_folder_name or "").strip() or (
-            parsed["suggested_folder_name"] if len(urls) > 1 else ""
-        )
+        if not urls:
+            arch_rep = parsed.get("archive_report") or {}
+            arch_warns = arch_rep.get("warnings") or []
+            if arch_warns:
+                raise ValueError(f"未检测到有效下载链接（{arch_warns[0]}）")
+            raise ValueError("未检测到有效的磁力 / 种子 / ed2k / 迅雷下载链接")
+
+        resolved_folder = parsed["resolved_folder_name"]
         result = await asyncio.to_thread(
             submit_download_payload,
             links=urls,
             save_path=save_path,
-            custom_folder_name=folder,
+            custom_folder_name=resolved_folder,
             notify_tg=notify_tg,
+            force_subfolder=bool(resolved_folder),
         )
         result["doc_kind"] = parsed["doc_kind"]
         result["file_name"] = parsed["file_name"]
+        result["folder_strategy"] = parsed["folder_strategy"]
+        result["resolved_save_path"] = result["save_path"]
+        result["resolved_folder_name"] = resolved_folder
+        result["folder_source"] = parsed["folder_source"]
+        result["archive_report"] = parsed["archive_report"]
         record_operation(
             _req_source(user),
             "文件提交下载",
             f"{parsed['file_name']}（{result['accepted_count']} 条）→ {result['target_display_path']}",
         )
         return result
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="无法解析文件编码（支持 UTF-8 / GB18030 / GBK / UTF-16）")
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        msg = str(e)
+        if pwd and pwd in msg:
+            msg = msg.replace(pwd, "[REDACTED]")
+        raise HTTPException(status_code=400, detail=msg)
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
 

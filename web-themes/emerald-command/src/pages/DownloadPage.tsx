@@ -15,6 +15,13 @@ import {
   QrCode,
   Settings,
   Info,
+  FileArchive,
+  ShieldCheck,
+  RefreshCw,
+  KeyRound,
+  Eye,
+  EyeOff,
+  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { motion } from 'motion/react'
@@ -22,6 +29,7 @@ import {
   api,
   getCachedStatus,
   setCachedStatus,
+  type ArchiveParseReport,
   type CategoryFolder,
   type ParsedLink,
 } from '@shared/api/client'
@@ -44,6 +52,22 @@ import { ThemedCheckbox } from '@shared/components/ThemedCheckbox'
 interface Props {
   onNavigate: (tab: RouteTab, section?: SettingsSection) => void
   onTriggerQr?: () => void
+}
+
+const ARCHIVE_FILE_RE = /\.(?:tar\.gz|tar\.bz2|tar\.xz|zip|rar|7z|tar|tgz|tbz2|txz)$/i
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+const ACCEPTED_LINK_FILE_EXTENSIONS =
+  '.txt,.csv,.html,.htm,.xlsx,.xlsm,.xls,.torrent,.zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.tbz2,.xz,.txz'
+
+function isArchiveFilename(filename: string): boolean {
+  return ARCHIVE_FILE_RE.test(filename.trim())
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
 function getKindStyle(kind: string) {
@@ -71,6 +95,11 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
   const [sourceLabel, setSourceLabel] = useState('')
   const [folderName, setFolderName] = useState('')
   const [quotaWarning, setQuotaWarning] = useState<string | null>(null)
+  const [selectedArchiveFile, setSelectedArchiveFile] = useState<File | null>(null)
+  const [archivePassword, setArchivePassword] = useState('')
+  const [showArchivePassword, setShowArchivePassword] = useState(false)
+  const [archiveParseError, setArchiveParseError] = useState<string | null>(null)
+  const [archiveReport, setArchiveReport] = useState<ArchiveParseReport | null>(null)
 
   const [savePath, setSavePath] = useState(
     cachedStatus?.remembered_save_path || cachedStatus?.default_save_path || '',
@@ -88,7 +117,20 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
   const [submitting, setSubmitting] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const archivePanelRef = useRef<HTMLDivElement | null>(null)
   const userEditedPathRef = useRef(false)
+
+  useEffect(() => {
+    if (privacyMode) {
+      setShowArchivePassword(false)
+    }
+  }, [privacyMode])
+
+  useEffect(() => {
+    const el = archivePanelRef.current as (HTMLDivElement & { inert?: boolean }) | null
+    if (!el) return
+    el.inert = !selectedArchiveFile
+  }, [selectedArchiveFile])
 
   useEffect(() => {
     let active = true
@@ -117,35 +159,116 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
     suggestedFolder: string,
     label: string,
     warning?: string | null,
+    report?: ArchiveParseReport | null,
   ) => {
     setParsedLinks(links)
     setSelectedIndexes(new Set(links.map((l) => l.index)))
     setSourceLabel(label)
-    if (suggestedFolder) setFolderName(suggestedFolder)
+    setFolderName(suggestedFolder)
     setQuotaWarning(warning || null)
+    setArchiveReport(report ?? null)
+  }
+
+  const clearParsed = () => {
+    setParsedLinks([])
+    setSelectedIndexes(new Set())
+    setSourceLabel('')
+    setFolderName('')
+    setQuotaWarning(null)
+    setArchiveReport(null)
+    setArchiveParseError(null)
+    setSelectedArchiveFile(null)
+    setArchivePassword('')
+    setShowArchivePassword(false)
+  }
+
+  const runFileParse = async (file: File, password?: string) => {
+    if (parsingFile) return
+    const isArchive = isArchiveFilename(file.name)
+    setParsingFile(true)
+    setArchiveParseError(null)
+    try {
+      const res = await api.parseFile(
+        file,
+        isArchive && password ? { archivePassword: password } : undefined,
+      )
+      const report = res.archive_report ?? null
+      if (!res.links || res.links.length === 0) {
+        setParsedLinks([])
+        setSelectedIndexes(new Set())
+        setSourceLabel('')
+        setFolderName('')
+        setQuotaWarning(res.quota_warning || null)
+        setArchiveReport(report)
+        const emptyMsg = isArchive
+          ? '压缩包中未检测到有效下载链接（请核对提示信息或输入解压密码后重试）'
+          : `${res.doc_kind || '文件'} 中未检测到有效下载链接`
+        if (isArchive) {
+          setArchiveParseError(emptyMsg)
+        }
+        toast.error(emptyMsg)
+        return
+      }
+      if (!userEditedPathRef.current && res.resolved_save_path) {
+        setSavePath((prev) => prev || res.resolved_save_path || '')
+      }
+      const nextFolder =
+        res.resolved_folder_name !== undefined
+          ? res.resolved_folder_name
+          : res.suggested_folder_name || ''
+      applyParsedResult(
+        res.links,
+        nextFolder,
+        `${res.doc_kind || '文件'} · ${res.file_name || file.name}`,
+        res.quota_warning,
+        report,
+      )
+      toast.success(`已识别 ${res.link_count} 个链接，确认勾选后即可投递`)
+    } catch (err: any) {
+      const errMsg = err?.message || '文件解析失败'
+      if (isArchive) {
+        setArchiveParseError(errMsg)
+      }
+      toast.error(errMsg)
+    } finally {
+      setParsingFile(false)
+    }
   }
 
   const handleFileSelected = async (file: File) => {
     if (parsingFile) return
-    setParsingFile(true)
-    try {
-      const res = await api.parseFile(file)
-      if (!res.links || res.links.length === 0) {
-        toast.error(`${res.doc_kind || '文件'} 中未检测到有效下载链接`)
-        return
-      }
-      applyParsedResult(
-        res.links,
-        res.suggested_folder_name || '',
-        `${res.doc_kind || '文件'} · ${res.file_name || file.name}`,
-        res.quota_warning,
-      )
-      toast.success(`已识别 ${res.link_count} 个链接，确认勾选后即可投递`)
-    } catch (err: any) {
-      toast.error(err?.message || '文件解析失败')
-    } finally {
-      setParsingFile(false)
+    if (file.size > MAX_UPLOAD_BYTES) {
+      toast.error('文件大小超过 10MB 上限（压缩包仅支持 ≤10MB 白名单提取内部文本链接）')
+      return
     }
+    const isArchive = isArchiveFilename(file.name)
+    // Cascade state reset before parsing new file to prevent stale cross-file leakage
+    setParsedLinks([])
+    setSelectedIndexes(new Set())
+    setSourceLabel('')
+    setFolderName('')
+    setQuotaWarning(null)
+    setArchiveReport(null)
+    setArchiveParseError(null)
+    setArchivePassword('')
+    setShowArchivePassword(false)
+    setSelectedArchiveFile(isArchive ? file : null)
+
+    await runFileParse(file)
+  }
+
+  const handleReparseArchive = async () => {
+    if (!selectedArchiveFile || parsingFile || privacyMode) return
+    await runFileParse(selectedArchiveFile, archivePassword)
+  }
+
+  const handleClearArchiveSelection = () => {
+    if (parsingFile) return
+    setSelectedArchiveFile(null)
+    setArchivePassword('')
+    setShowArchivePassword(false)
+    setArchiveParseError(null)
+    setArchiveReport(null)
   }
 
   const handleParseText = async () => {
@@ -155,6 +278,11 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
       return
     }
     setParsingText(true)
+    setSelectedArchiveFile(null)
+    setArchivePassword('')
+    setShowArchivePassword(false)
+    setArchiveParseError(null)
+    setArchiveReport(null)
     try {
       const res = await api.parseText(rawText)
       if (!res.links || res.links.length === 0) {
@@ -166,6 +294,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
         res.suggested_folder_name || '',
         '文本智能解析',
         res.quota_warning,
+        null,
       )
       toast.success(`已识别 ${res.link_count} 个链接`)
     } catch (err: any) {
@@ -190,14 +319,6 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
     } else {
       setSelectedIndexes(new Set(parsedLinks.map((l) => l.index)))
     }
-  }
-
-  const clearParsed = () => {
-    setParsedLinks([])
-    setSelectedIndexes(new Set())
-    setSourceLabel('')
-    setFolderName('')
-    setQuotaWarning(null)
   }
 
   const handleSubmit = async () => {
@@ -295,7 +416,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
             <button
               type="button"
               onClick={() => (onTriggerQr ? onTriggerQr() : onNavigate('dashboard'))}
-              className="em-btn-secondary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0"
+              className="em-btn-secondary em-coarse-target h-11 sm:h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0"
             >
               <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
               立即扫码授权
@@ -304,7 +425,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
             <button
               type="button"
               onClick={goConfigureAppId}
-              className="em-btn-secondary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0"
+              className="em-btn-secondary em-coarse-target h-11 sm:h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0"
             >
               <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
               配置 115 AppID
@@ -358,7 +479,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                 type="button"
                 onClick={() => void handleParseText()}
                 disabled={parsingText || !rawText.trim() || privacyMode}
-                className="em-btn-secondary h-8 min-w-[106px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                className="em-btn-secondary em-coarse-target h-11 sm:h-8 min-w-[106px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
               >
                 {parsingText && (
                   <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -388,73 +509,306 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
               </span>
             </p>
 
-            {/* Compact Drag-and-Drop File Bar (locked against re-entry while parsingFile) */}
-            <div
-              onDragOver={(e) => {
-                e.preventDefault()
-                if (!parsingFile) setDragOver(true)
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault()
-                setDragOver(false)
-                if (parsingFile) return
-                const f = e.dataTransfer.files?.[0]
-                if (f) void handleFileSelected(f)
-              }}
-              onClick={() => {
-                if (!parsingFile) fileInputRef.current?.click()
-              }}
-              role="button"
-              tabIndex={parsingFile ? -1 : 0}
-              aria-disabled={parsingFile}
-              onKeyDown={(e) => {
-                if (parsingFile) return
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault()
-                  fileInputRef.current?.click()
-                }
-              }}
-              className={`rounded-xl border border-dashed px-4 py-3.5 flex items-center gap-3 transition-colors ${
-                parsingFile ? 'cursor-wait opacity-70' : 'cursor-pointer'
-              }`}
-              style={{
-                backgroundColor: dragOver && !parsingFile ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                borderColor: dragOver && !parsingFile ? 'var(--accent)' : 'var(--border-control)',
-              }}
-            >
-              <input
-                ref={fileInputRef}
-                type="file"
-                disabled={parsingFile}
-                accept=".txt,.csv,.html,.htm,.xlsx,.xlsm,.xls,.torrent"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0]
-                  if (f && !parsingFile) void handleFileSelected(f)
-                  e.target.value = ''
-                }}
-              />
+            {/* Compact Drag-and-Drop File Bar + Smooth Archive Password Sub-Panel (zero phantom gap) */}
+            <div>
               <div
-                className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  if (!parsingFile) setDragOver(true)
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  setDragOver(false)
+                  if (parsingFile) return
+                  const f = e.dataTransfer.files?.[0]
+                  if (f) void handleFileSelected(f)
+                }}
+                onClick={() => {
+                  if (!parsingFile) fileInputRef.current?.click()
+                }}
+                role="button"
+                tabIndex={parsingFile ? -1 : 0}
+                aria-disabled={parsingFile}
+                onKeyDown={(e) => {
+                  if (parsingFile) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    fileInputRef.current?.click()
+                  }
+                }}
+                className={`rounded-xl border border-dashed px-4 py-3.5 flex items-start gap-3 transition-colors ${
+                  parsingFile ? 'cursor-wait opacity-70' : 'cursor-pointer'
+                }`}
                 style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  color: 'var(--accent)',
-                  border: '1px solid var(--border-control)',
+                  backgroundColor: dragOver && !parsingFile ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                  borderColor: dragOver && !parsingFile ? 'var(--accent)' : 'var(--border-control)',
                 }}
               >
-                {parsingFile ? (
-                  <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Upload className="w-4 h-4" />
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  {parsingFile ? '正在解析上传文件，请稍候…' : '点击选择或将链接文件拖拽到此处'}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  disabled={parsingFile}
+                  accept={ACCEPTED_LINK_FILE_EXTENSIONS}
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f && !parsingFile) void handleFileSelected(f)
+                    e.target.value = ''
+                  }}
+                />
+                <div
+                  className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    color: 'var(--accent)',
+                    border: '1px solid var(--border-control)',
+                  }}
+                >
+                  {parsingFile ? (
+                    <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4" />
+                  )}
                 </div>
-                <div className="text-xs truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                  支持 .txt · .csv · .html/.htm · .xlsx/.xlsm/.xls · .torrent
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {parsingFile
+                      ? '正在解析上传文件，请稍候…'
+                      : '点击选择或将链接文档 / 压缩包拖拽到此处'}
+                  </div>
+                  <div className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                    支持 .txt · .csv · .html/.htm · .xlsx/.xlsm/.xls · .torrent 与 ≤10MB 压缩包（.zip/.rar/.7z/.tar/.tar.gz/.tgz/.tar.bz2/.tar.xz）；压缩包仅白名单提取内部文本链接，自动过滤视频与可执行文件
+                  </div>
+                </div>
+              </div>
+
+              {/* Smooth 0fr -> 1fr Archive Password Sub-Panel */}
+              <div
+                ref={archivePanelRef}
+                aria-hidden={!selectedArchiveFile}
+                className="grid transition-[grid-template-rows,opacity] duration-[220ms]"
+                style={{
+                  gridTemplateRows: selectedArchiveFile ? '1fr' : '0fr',
+                  opacity: selectedArchiveFile ? 1 : 0,
+                  transitionTimingFunction: 'cubic-bezier(0.23, 1, 0.32, 1)',
+                }}
+              >
+                <div className="overflow-hidden">
+                  <div className="pt-3">
+                    <div
+                      className="rounded-xl p-3.5 space-y-2.5"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        border: `1px solid ${
+                          archiveParseError ? 'var(--danger-border)' : 'var(--border-subtle)'
+                        }`,
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FileArchive
+                            className="w-4 h-4 shrink-0"
+                            style={{ color: 'var(--accent)' }}
+                          />
+                          <span
+                            className="text-xs font-semibold truncate"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            {selectedArchiveFile
+                              ? privacyMode
+                                ? maskResourceName(selectedArchiveFile.name)
+                                : selectedArchiveFile.name
+                              : ''}
+                          </span>
+                          {selectedArchiveFile && (
+                            <span
+                              className="text-xs font-mono px-2 py-0.5 rounded-full tabular-nums shrink-0"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-secondary)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              {formatFileSize(selectedArchiveFile.size)}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={parsingFile}
+                          onClick={handleClearArchiveSelection}
+                          className="em-btn-secondary em-coarse-target h-11 w-11 sm:h-7 sm:w-7 rounded-lg inline-flex items-center justify-center shrink-0 disabled:opacity-45"
+                          title="移除已选压缩包"
+                          aria-label="移除已选压缩包"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {archiveParseError && (
+                        <div
+                          role="alert"
+                          className="rounded-lg px-3 py-2 text-xs leading-relaxed flex items-start gap-2"
+                          style={{
+                            backgroundColor: 'var(--danger-soft)',
+                            border: '1px solid var(--danger-border)',
+                            color: 'var(--danger)',
+                          }}
+                        >
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span style={{ color: 'var(--text-primary)' }}>
+                            {privacyMode ? maskText(archiveParseError) : archiveParseError}
+                          </span>
+                        </div>
+                      )}
+
+                      {parsedLinks.length === 0 && archiveReport && (
+                        <div className="space-y-2">
+                          <div
+                            className="rounded-lg px-3 py-2 text-xs leading-relaxed flex flex-wrap items-center gap-2"
+                            style={{
+                              backgroundColor: 'var(--info-soft)',
+                              border: '1px solid var(--info-border)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <ShieldCheck
+                              className="w-4 h-4 shrink-0"
+                              style={{ color: 'var(--info)' }}
+                            />
+                            <span className="tabular-nums">
+                              已提取 {archiveReport.parsed_file_count} 个文本文件 · 已安全跳过{' '}
+                              {archiveReport.skipped_non_text_count} 个非文本文件
+                              {archiveReport.skipped_nested_archive_count > 0
+                                ? ` · 已跳过 ${archiveReport.skipped_nested_archive_count} 个嵌套压缩包`
+                                : ''}
+                            </span>
+                          </div>
+                          {archiveReport.warnings && archiveReport.warnings.length > 0 && (
+                            <div
+                              role="alert"
+                              className="rounded-lg px-3 py-2 text-xs leading-relaxed flex items-start gap-2"
+                              style={{
+                                backgroundColor: 'var(--warning-soft)',
+                                border: '1px solid var(--warning-border)',
+                                color: 'var(--warning)',
+                              }}
+                            >
+                              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                              <ul
+                                className="space-y-1 min-w-0"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {archiveReport.warnings.map((w, idx) => (
+                                  <li key={idx}>{privacyMode ? maskText(w) : w}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="em-archive-password"
+                          className="block text-xs font-medium"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          压缩包密码（可选，留空自动尝试常见/文件名密码）
+                        </label>
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <div className="flex items-center gap-2 flex-1 min-w-0">
+                            <input
+                              id="em-archive-password"
+                              type={showArchivePassword && !privacyMode ? 'text' : 'password'}
+                              autoComplete="new-password"
+                              data-1p-ignore="true"
+                              data-lpignore="true"
+                              data-bwignore="true"
+                              data-form-type="other"
+                              value={
+                                privacyMode ? (archivePassword ? '••••••••' : '') : archivePassword
+                              }
+                              readOnly={privacyMode}
+                              disabled={parsingFile}
+                              onChange={(e) => {
+                                if (!privacyMode) setArchivePassword(e.target.value)
+                              }}
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === 'Enter' &&
+                                  !e.nativeEvent.isComposing &&
+                                  !parsingFile &&
+                                  !privacyMode &&
+                                  selectedArchiveFile
+                                ) {
+                                  e.preventDefault()
+                                  void handleReparseArchive()
+                                }
+                              }}
+                              placeholder={
+                                privacyMode
+                                  ? '••••••••（隐私脱敏模式已锁定）'
+                                  : '留空自动尝试常见/文件名密码，加密包请在此输入'
+                              }
+                              className="em-input h-11 sm:h-9 px-3 text-base sm:text-sm"
+                              style={{ backgroundColor: 'var(--bg-surface)' }}
+                            />
+                            <button
+                              type="button"
+                              disabled={privacyMode || parsingFile}
+                              onClick={() => setShowArchivePassword((v) => !v)}
+                              className="em-btn-secondary em-coarse-target h-11 w-11 sm:h-9 sm:w-9 rounded-lg inline-flex items-center justify-center shrink-0 disabled:opacity-45"
+                              title={
+                                privacyMode
+                                  ? '隐私脱敏模式已开启，禁止显示明文密码'
+                                  : showArchivePassword
+                                  ? '隐藏密码'
+                                  : '显示密码'
+                              }
+                              aria-label={
+                                privacyMode
+                                  ? '隐私脱敏模式下禁止显示压缩包密码'
+                                  : showArchivePassword
+                                  ? '隐藏压缩包密码'
+                                  : '显示压缩包密码'
+                              }
+                            >
+                              {showArchivePassword && !privacyMode ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={parsingFile || privacyMode || !selectedArchiveFile}
+                            onClick={() => void handleReparseArchive()}
+                            className="em-btn-secondary em-coarse-target h-11 sm:h-9 min-w-[110px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-45"
+                          >
+                            {parsingFile ? (
+                              <Loader2
+                                data-loading-spinner="true"
+                                className="w-3.5 h-3.5 animate-spin shrink-0"
+                                style={{ color: 'var(--accent)' }}
+                              />
+                            ) : (
+                              <RefreshCw
+                                className="w-3.5 h-3.5 shrink-0"
+                                style={{ color: 'var(--accent)' }}
+                              />
+                            )}
+                            <span>{parsingFile ? '解析中…' : '重新解析'}</span>
+                          </button>
+                        </div>
+                        <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                          密码仅用于本次内存提取白名单文本，不会写入配置或日志；遇到加密文件或提取不全时可填写密码重新解析。
+                        </p>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -478,14 +832,14 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                   <button
                     type="button"
                     onClick={toggleAll}
-                    className="em-btn-secondary h-7 px-2.5 rounded-lg text-xs tabular-nums"
+                    className="em-btn-secondary em-coarse-target h-11 sm:h-7 px-3 sm:px-2.5 rounded-lg text-xs tabular-nums"
                   >
                     {selectedIndexes.size === parsedLinks.length ? '取消全选' : '全选'} ({selectedIndexes.size}/{parsedLinks.length})
                   </button>
                   <button
                     type="button"
                     onClick={clearParsed}
-                    className="em-btn-danger h-7 w-7 rounded-lg inline-flex items-center justify-center"
+                    className="em-btn-danger em-coarse-target h-11 w-11 sm:h-7 sm:w-7 rounded-lg inline-flex items-center justify-center"
                     aria-label="清空预览列表"
                     title="清空预览"
                   >
@@ -494,6 +848,75 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                 </div>
               </div>
 
+              {/* Archive whitelist extraction report & warnings */}
+              {archiveReport && (
+                <div
+                  className="px-4 py-2.5 space-y-2"
+                  style={{
+                    borderBottom: '1px solid var(--border-subtle)',
+                    backgroundColor: 'var(--info-soft)',
+                  }}
+                >
+                  <div
+                    className="flex flex-wrap items-center gap-2 text-xs leading-relaxed"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: 'var(--info)' }} />
+                    {archiveReport.archive_format && (
+                      <span
+                        className="text-xs font-mono font-semibold uppercase px-1.5 py-0.5 rounded-md shrink-0"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--info)',
+                          border: '1px solid var(--info-border)',
+                        }}
+                      >
+                        {archiveReport.archive_format}
+                      </span>
+                    )}
+                    <span className="font-medium tabular-nums">
+                      已提取 {archiveReport.parsed_file_count} 个文本文件 · 已安全跳过{' '}
+                      {archiveReport.skipped_non_text_count} 个非文本文件
+                      {archiveReport.skipped_nested_archive_count > 0
+                        ? ` · 已跳过 ${archiveReport.skipped_nested_archive_count} 个嵌套压缩包`
+                        : ''}
+                    </span>
+                    {archiveReport.password_used && (
+                      <span
+                        className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--info-border)',
+                        }}
+                      >
+                        <KeyRound className="w-3 h-3 shrink-0" style={{ color: 'var(--info)' }} />
+                        已使用密码解压
+                      </span>
+                    )}
+                  </div>
+
+                  {archiveReport.warnings && archiveReport.warnings.length > 0 && (
+                    <div
+                      role="alert"
+                      className="rounded-lg px-3 py-2 text-xs leading-relaxed flex items-start gap-2"
+                      style={{
+                        backgroundColor: 'var(--warning-soft)',
+                        border: '1px solid var(--warning-border)',
+                        color: 'var(--warning)',
+                      }}
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <ul className="space-y-1 min-w-0" style={{ color: 'var(--text-primary)' }}>
+                        {archiveReport.warnings.map((w, idx) => (
+                          <li key={idx}>{privacyMode ? maskText(w) : w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="max-h-72 overflow-y-auto divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                 {parsedLinks.map((item) => {
                   const checked = selectedIndexes.has(item.index)
@@ -501,7 +924,16 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                   return (
                     <div
                       key={item.index}
+                      role="checkbox"
+                      aria-checked={checked}
+                      tabIndex={0}
                       onClick={() => toggleIndex(item.index)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          toggleIndex(item.index)
+                        }
+                      }}
                       className="flex items-start gap-2.5 px-3.5 py-2.5 cursor-pointer transition-colors"
                       style={{
                         backgroundColor: checked ? 'var(--accent-soft)' : 'transparent',
@@ -517,7 +949,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span
-                            className="text-[11px] font-semibold uppercase px-1.5 py-0.5 rounded shrink-0"
+                            className="text-xs font-semibold uppercase px-1.5 py-0.5 rounded shrink-0"
                             style={{
                               backgroundColor: kStyle.bg,
                               color: kStyle.fg,
@@ -553,7 +985,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
               <button
                 type="button"
                 onClick={goConfigureCategories}
-                className="text-xs font-medium hover:underline"
+                className="em-coarse-target inline-flex items-center justify-center h-11 sm:h-auto min-w-[44px] sm:min-w-0 px-2 sm:px-0 -mr-2 sm:mr-0 rounded-lg text-xs font-medium hover:underline"
                 style={{ color: 'var(--accent-ink)' }}
               >
                 管理分类
@@ -610,7 +1042,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                 <button
                   type="button"
                   onClick={goConfigureCategories}
-                  className="em-btn-secondary h-8 px-3 rounded-lg text-xs shrink-0"
+                  className="em-btn-secondary em-coarse-target h-11 sm:h-8 px-3 rounded-lg text-xs shrink-0"
                 >
                   前往配置分类
                 </button>
@@ -668,7 +1100,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
               type="button"
               onClick={() => void handleSubmit()}
               disabled={submitting || (statusLoaded && !authorized)}
-              className="em-btn-primary w-full h-10 rounded-xl text-sm inline-flex items-center justify-center gap-2 disabled:opacity-55"
+              className="em-btn-primary em-coarse-target w-full h-11 sm:h-10 rounded-xl text-sm inline-flex items-center justify-center gap-2 disabled:opacity-55"
             >
               {submitting ? (
                 <>

@@ -165,7 +165,18 @@ export interface ParsedLink {
   display_name: string
 }
 
-export interface ParseResult {
+export type FolderStrategy = 'auto' | 'always' | 'none'
+
+export interface ArchiveParseReport {
+  archive_format: string
+  parsed_file_count: number
+  skipped_non_text_count: number
+  skipped_nested_archive_count: number
+  password_used: boolean
+  warnings: string[]
+}
+
+export interface FileParseResponse {
   links: ParsedLink[]
   link_count: number
   suggested_folder_name?: string
@@ -174,6 +185,18 @@ export interface ParseResult {
   file_name?: string
   quota?: { total: number; used: number; surplus: number } | null
   quota_warning?: string | null
+  resolved_save_path?: string
+  resolved_folder_name?: string
+  target_display_path?: string
+  folder_source?: string
+  archive_report?: ArchiveParseReport | null
+}
+
+export type ParseResult = FileParseResponse
+
+export interface ParseFileOptions {
+  archivePassword?: string
+  folderStrategy?: FolderStrategy
 }
 
 export interface SubmitDownloadPayload {
@@ -805,10 +828,16 @@ export const api = {
     }),
 
   // Download Submission
-  parseFile: (file: File) => {
+  parseFile: (file: File, options?: ParseFileOptions) => {
     const fd = new FormData()
     fd.append('file', file)
-    return apiRequest<ParseResult>('/api/v1/files/parse', {
+    if (options?.archivePassword !== undefined && options.archivePassword !== '') {
+      fd.append('archive_password', options.archivePassword)
+    }
+    if (options?.folderStrategy) {
+      fd.append('folder_strategy', options.folderStrategy)
+    }
+    return apiRequest<FileParseResponse>('/api/v1/files/parse', {
       method: 'POST',
       body: fd,
       timeoutMs: 60000,

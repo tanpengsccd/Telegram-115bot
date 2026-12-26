@@ -498,9 +498,15 @@ def _extract_password_candidates_with_meta(
         ordered.append((pwd, hint))
         return len(ordered) >= cap
 
+    # Priority 0: explicit user-provided password candidates (preserved verbatim before auto-guessing)
+    for src_label, text in sources:
+        if src_label == "__explicit_password__" and text:
+            if _add(text, "用户输入密码"):
+                return ordered
+
     # Priority 1: keyword-followed passwords
     for src_label, text in sources:
-        if not text:
+        if not text or src_label == "__explicit_password__":
             continue
         hint = f"{src_label}密码" if src_label else "关键字密码"
         for pwd in _extract_keyword_passwords_from_text(text):
@@ -509,7 +515,7 @@ def _extract_password_candidates_with_meta(
 
     # Priority 2: URL hosts & bare domains
     for src_label, text in sources:
-        if not text:
+        if not text or src_label == "__explicit_password__":
             continue
         hint = f"{src_label}域名" if src_label else "文本域名"
         for dom in _extract_domain_passwords_from_text(text):
@@ -1936,6 +1942,7 @@ def parse_archive_links(
     *,
     file_name: str = "",
     caption: str = "",
+    extra_passwords: Optional[Sequence[str]] = None,
     max_archive_bytes: int = MAX_ARCHIVE_SIZE_BYTES,
     max_single_member_bytes: int = MAX_SINGLE_MEMBER_BYTES,
     max_total_extracted_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
@@ -1980,6 +1987,13 @@ def parse_archive_links(
     )
 
     stage1_sources: List[Tuple[str, str]] = []
+    if extra_passwords:
+        for raw_pwd in extra_passwords:
+            if isinstance(raw_pwd, str) and raw_pwd != "":
+                stage1_sources.append(("__explicit_password__", raw_pwd))
+                stripped_pwd = raw_pwd.strip()
+                if stripped_pwd and stripped_pwd != raw_pwd:
+                    stage1_sources.append(("__explicit_password__", stripped_pwd))
     if caption:
         stage1_sources.append(("配文", caption))
     if display_file_name:

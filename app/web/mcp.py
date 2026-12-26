@@ -10,11 +10,13 @@ Protocol compatibility:
   - `DELETE /mcp` & `OPTIONS /mcp` return `204 No Content`.
   - `GET/HEAD /mcp/icon.svg` serves a public 64x64 Glacier Cyan cloud-download SVG icon.
 - Auth uses independent `mcp.token` if set, otherwise falls back to `web.api_key` (constant-time comparison).
-- Supports `mcp.mode` (`read_only` -> 9 tools, `full` -> 15 tools), `mcp.allow_destructive`,
+- Supports `mcp.mode` (`read_only` -> 14 tools, `full` -> 22 tools), `mcp.allow_destructive`,
   and `mcp.mask_sensitive` (personal privacy redaction across all MCP tool outputs).
 """
 
 import asyncio
+import base64
+import binascii
 import copy
 import hmac
 import json
@@ -38,22 +40,33 @@ from app.handlers.download_handler import get_default_save_path, get_user_last_s
 from app.handlers.menu_handler import BOT_VERSION
 from app.utils.operation_log import list_recent_operations, record_operation
 from app.web.auth import extract_client_ip, get_api_key
-from app.web.config import VALID_MCP_MODES, get_mcp_config, get_web_config
+from app.web.config import (
+    VALID_MCP_MODES,
+    get_mcp_config,
+    get_notify_tg_on_web_download,
+    get_web_config,
+)
 from app.web.services import (
+    MAX_UPLOAD_FILE_BYTES,
+    VALID_FOLDER_STRATEGIES,
     clear_cloud_tasks_payload,
     delete_cloud_task_payload,
     delete_group_payload,
+    get_active_cloud_extract_payload,
     get_categories_list,
+    get_cloud_extract_progress_payload,
     get_cloud_extract_push_status_payload,
     get_cloud_tasks_payload,
     get_effective_user_id,
     get_group_detail_payload,
+    get_live_task_payload,
     get_log_file_path,
     get_status_payload,
     list_cloud_archive_entries_payload,
     list_cloud_files_payload,
     list_unified_tasks_payload,
     parse_raw_text_payload,
+    parse_uploaded_file_payload,
     push_cloud_extract_payload,
     retry_group_payload,
     start_cloud_extract_payload,
@@ -74,9 +87,11 @@ SUPPORTED_PROTOCOL_VERSIONS = [
     "2024-11-05",
 ]
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
-MAX_MCP_BODY_BYTES = 2 * 1024 * 1024
+MAX_MCP_BODY_BYTES = 16 * 1024 * 1024
+MAX_MCP_FILE_BYTES = MAX_UPLOAD_FILE_BYTES  # 10 MB decoded file limit
 MAX_MCP_BATCH_SIZE = 20
 MIN_CUSTOM_MCP_TOKEN_LENGTH = 24
+_FORBIDDEN_LOCAL_PATH_ARGS = ("file_path", "local_path", "server_path", "filepath", "src_path")
 
 # Per-IP sliding-window brute-force limiter for `/mcp` auth failures
 MCP_AUTH_RL_WINDOW_SECONDS = 300
@@ -219,10 +234,10 @@ class McpToolError(Exception):
         self.message = message
 
 
-# ── Tool Registry (9 Read-Only + 6 Read-Write = 15 Core Tools) ───────────────
+# ── Tool Registry (14 Read-Only + 8 Read-Write = 22 Core Tools) ──────────────
 
 MCP_TOOLS: List[Dict[str, Any]] = [
-    # ── Read-Only Tools (9) ──
+    # ── Read-Only Tools (14) ──
     {
         "name": "tg115_get_overview",
         "title": "获取系统总览与配额状态",
@@ -451,7 +466,73 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
-    # ── Read-Write Tools (7, visible & callable only in `full` mode) ──
+    {
+        "name": "tg115_parse_file",
+        "title": "上传文件/压缩包干跑解析链接与目录规划",
+        "description": (
+            "无副作用解析上传的链接文档（.txt/.csv/.html/.htm/.xlsx/.xlsm/.xls/.torrent）"
+            "及 ≤10MB 压缩包（.zip/.rar/.7z/.tar/.tar.gz/.tgz/.tar.bz2/.tbz2/.tar.xz/.txz，仅白名单提取文本链接），"
+            "返回提取链接、自动对齐 Bot 的目标目录与推荐子目录名，不提交下载。"
+            "内容通过 content_text（UTF-8）或 content_base64（标准 Base64）二选一传入，严禁传服务端路径。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["file_name"],
+            "properties": {
+                "file_name": {"type": "string", "description": "上传的文件名（含扩展名，如 links.txt 或 pack.zip）"},
+                "content_text": {"type": "string", "description": "UTF-8 文本文件内容（与 content_base64 严格二选一）"},
+                "content_base64": {"type": "string", "description": "标准 Base64 编码的二进制文件内容（解码后 ≤10MB，与 content_text 二选一）"},
+                "mime_type": {"type": "string", "default": "", "description": "可选 MIME 类型"},
+                "archive_password": {"type": "string", "default": "", "description": "可选压缩包优先解压密码（不写入日志或返回）"},
+                "save_path": {"type": "string", "default": "", "description": "可选 115 目标保存目录（省略时自动对齐 Bot 默认保存路径）"},
+                "folder_strategy": {
+                    "type": "string",
+                    "enum": ["auto", "always", "none"],
+                    "default": "auto",
+                    "description": "子目录策略：auto(≥2条或显式命名建子目录，1条不建) | always(单条也建子目录) | none(不建子目录)",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_get_cloud_extract_progress",
+        "title": "查询 115 云端在线解压进度或活跃任务",
+        "description": (
+            "传入 extract_id 时查询指定云端解压任务实时进度并自动维护并发锁；"
+            "省略 extract_id 时返回当前活跃或最近一次云端解压任务状态。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "extract_id": {
+                    "type": "string",
+                    "default": "",
+                    "description": "可选云端解压任务 ID；省略时返回当前活跃/最近任务状态",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "省略 extract_id 且存在进行中任务时，是否主动向 115 刷新一次进度",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_get_live_task",
+        "title": "查询实时离线下载任务详情",
+        "description": "根据提交离线下载返回的 tracker_id（task_id）查询实时任务进度、阶段与逐条链接执行明细。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "task_id": {"type": "string", "description": "实时任务 tracker_id（如 dl_a1b2c3d4）"},
+            },
+        },
+    },
+    # ── Read-Write Tools (8, visible & callable only in `full` mode) ──
     {
         "name": "tg115_submit_download",
         "title": "提交 115 离线下载任务",
@@ -587,6 +668,47 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "tg115_submit_file_download",
+        "title": "上传文件/压缩包解析并提交 115 离线下载",
+        "description": (
+            "上传 8 种链接文档或 ≤10MB 压缩包（安全白名单提取文本链接），自动对齐 Bot 规则解析默认目录与文件名子目录，"
+            "支持 folder_strategy(auto/always/none) 与 dry_run=true 零副作用预检。"
+            "remember_path 默认 false，仅显式传 save_path 且 remember_path=true 时才更新默认目录；"
+            "内容通过 content_text 或 content_base64 严格二选一传入。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "required": ["file_name"],
+            "properties": {
+                "file_name": {"type": "string", "description": "上传的文件名（含扩展名）"},
+                "content_text": {"type": "string", "description": "UTF-8 文本文件内容（与 content_base64 严格二选一）"},
+                "content_base64": {"type": "string", "description": "标准 Base64 编码的二进制文件内容（解码后 ≤10MB，与 content_text 二选一）"},
+                "mime_type": {"type": "string", "default": "", "description": "可选 MIME 类型"},
+                "archive_password": {"type": "string", "default": "", "description": "可选压缩包优先解压密码（严禁入日志与审计）"},
+                "save_path": {"type": "string", "default": "", "description": "可选 115 保存目录（省略时自动使用 Bot 默认目录）"},
+                "custom_folder_name": {"type": "string", "default": "", "description": "可选显式子目录名（优先于自动文件名子目录）"},
+                "folder_strategy": {
+                    "type": "string",
+                    "enum": ["auto", "always", "none"],
+                    "default": "auto",
+                    "description": "子目录策略：auto(≥2条或显式命名建子目录，1条不建) | always(单条也建子目录) | none(不建子目录)",
+                },
+                "notify_tg": {"type": "boolean", "description": "完成后是否通知 Telegram（省略时跟随全局设置）"},
+                "remember_path": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否记住本次显式传入的 save_path 为默认目录（默认 false，未传 save_path 时不生效）",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "为 true 时仅执行完整解析与目标目录计算，零副作用、不提交下载、不写审计",
+                },
+            },
+        },
+    },
 ]
 
 _MCP_TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in MCP_TOOLS}
@@ -604,7 +726,7 @@ _TASK_STATUS_FILTER_MAP = {
 
 _SECRET_KEYS_PATTERN = (
     r"bot_token|access_token|refresh_token|api_key|web_api_key|x-api-key|"
-    r"password_hash|password|passwd|pwd|rpc_secret|session_secret|"
+    r"archive_password|password_hash|password|passwd|pwd|rpc_secret|session_secret|"
     r"tg_api_hash|mcp_token|token|code_verifier|tg115_session|"
     r"115_cookie|raw_cookie|cookie_str|cookies|cookie|seid|kid|secret"
 )
@@ -870,6 +992,58 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
         if masked.get("message"):
             masked["message"] = redact_log_privacy(str(masked["message"]))
 
+    elif tool_name in ("tg115_parse_file", "tg115_submit_file_download"):
+        masked["file_name"] = _mask_non_empty(masked.get("file_name"), "[MASKED_FILE]")
+        if "preview_filename" in masked:
+            masked["preview_filename"] = _mask_non_empty(masked.get("preview_filename"), "[MASKED_FILE]")
+        if "save_path" in masked:
+            masked["save_path"] = _mask_path(masked.get("save_path"))
+        masked["resolved_save_path"] = _mask_path(masked.get("resolved_save_path"))
+        masked["target_display_path"] = _mask_path(masked.get("target_display_path"))
+        masked["suggested_folder_name"] = _mask_non_empty(
+            masked.get("suggested_folder_name"), "[MASKED_FOLDER]"
+        )
+        if "custom_folder_name" in masked:
+            masked["custom_folder_name"] = _mask_non_empty(
+                masked.get("custom_folder_name"), "[MASKED_FOLDER]"
+            )
+        masked["resolved_folder_name"] = _mask_non_empty(
+            masked.get("resolved_folder_name"), "[MASKED_FOLDER]"
+        )
+        if masked.get("quota_warning"):
+            masked["quota_warning"] = redact_log_privacy(str(masked["quota_warning"]))
+        for item in masked.get("links") or []:
+            if isinstance(item, dict):
+                item["link"] = _mask_link(item.get("link"))
+                item["display_name"] = _mask_non_empty(item.get("display_name"), "[MASKED_LINK_NAME]")
+        arch_rep = masked.get("archive_report")
+        if isinstance(arch_rep, dict) and isinstance(arch_rep.get("warnings"), list):
+            arch_rep["warnings"] = [redact_log_privacy(str(w)) for w in arch_rep["warnings"]]
+
+    elif tool_name == "tg115_get_cloud_extract_progress":
+        if masked.get("message"):
+            masked["message"] = redact_log_privacy(str(masked["message"]))
+        for key in ("active", "task"):
+            sub = masked.get(key)
+            if isinstance(sub, dict):
+                sub["pick_code"] = _mask_non_empty(sub.get("pick_code"), "[MASKED_PC]")
+                sub["archive_name"] = _mask_non_empty(sub.get("archive_name"), "[MASKED_ARCHIVE]")
+                sub["target_path"] = _mask_path(sub.get("target_path"))
+                if sub.get("message"):
+                    sub["message"] = redact_log_privacy(str(sub["message"]))
+
+    elif tool_name == "tg115_get_live_task":
+        masked["title"] = _mask_non_empty(masked.get("title"), "[MASKED_TASK]")
+        masked["save_path"] = _mask_path(masked.get("save_path"))
+        if masked.get("stage"):
+            masked["stage"] = redact_log_privacy(str(masked["stage"]))
+        for item in masked.get("items") or []:
+            if isinstance(item, dict):
+                item["name"] = _mask_non_empty(item.get("name"), "[MASKED_ITEM]")
+                item["link"] = _mask_link(item.get("link"))
+                if item.get("error"):
+                    item["error"] = redact_log_privacy(str(item["error"]))
+
     return masked
 
 
@@ -1007,6 +1181,84 @@ def _parse_int_arg(args: Dict[str, Any], key: str, default: int, *, min_val: int
     if isinstance(val, bool) or not isinstance(val, int):
         raise McpToolError("invalid_params", f"参数 {key} 必须为整数")
     return max(min_val, min(max_val, val))
+
+
+def _decode_mcp_uploaded_file_args(args: Dict[str, Any]) -> Tuple[str, bytes, str, str, str, str]:
+    """
+    Validate & decode file upload arguments for `tg115_parse_file` / `tg115_submit_file_download`.
+    Returns `(safe_file_name, content_bytes, mime_type, archive_password, save_path, folder_strategy)`.
+    Enforces anti-LFI checks, strict `content_text` XOR `content_base64`, valid Base64, and <= 10MB cap.
+    """
+    for bad_key in _FORBIDDEN_LOCAL_PATH_ARGS:
+        if bad_key in args and args.get(bad_key) not in (None, ""):
+            raise McpToolError(
+                "forbidden_path_arg",
+                "安全限制：不允许传入服务端本地文件路径参数，请通过 content_text 或 content_base64 传入文件内容",
+            )
+
+    raw_file_name = _require_non_empty_str(args, "file_name")
+    safe_file_name = os.path.basename(raw_file_name.replace("\\", "/")).strip()
+    if not safe_file_name or safe_file_name in (".", ".."):
+        raise McpToolError("invalid_params", "参数 file_name 无效，请提供合法文件名（含扩展名）")
+
+    content_text = args.get("content_text")
+    content_base64 = args.get("content_base64")
+    if content_text is not None and not isinstance(content_text, str):
+        raise McpToolError("invalid_params", "参数 content_text 必须为字符串")
+    if content_base64 is not None and not isinstance(content_base64, str):
+        raise McpToolError("invalid_params", "参数 content_base64 必须为字符串")
+
+    has_text = isinstance(content_text, str) and content_text != ""
+    has_b64 = isinstance(content_base64, str) and content_base64.strip() != ""
+    if has_text and has_b64:
+        raise McpToolError("invalid_params", "参数 content_text 与 content_base64 必须二选一，不可同时传入")
+    if not has_text and not has_b64:
+        raise McpToolError("invalid_params", "必须传入 content_text 或 content_base64 之一且内容不能为空")
+
+    if has_text:
+        assert isinstance(content_text, str)
+        raw_bytes = content_text.encode("utf-8")
+        if len(raw_bytes) > MAX_MCP_FILE_BYTES:
+            raise McpToolError("file_too_large", "文件内容体积超过 10MB 上限")
+    else:
+        assert isinstance(content_base64, str)
+        compact = re.sub(r"\s+", "", content_base64)
+        max_b64_chars = ((MAX_MCP_FILE_BYTES + 2) // 3) * 4 + 16
+        if len(compact) > max_b64_chars:
+            raise McpToolError("file_too_large", "文件内容体积超过 10MB 上限")
+        try:
+            raw_bytes = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError):
+            raise McpToolError("invalid_base64", "参数 content_base64 不是合法的标准 Base64 编码")
+        if not raw_bytes:
+            raise McpToolError("invalid_params", "解码后的文件内容不能为空")
+        if len(raw_bytes) > MAX_MCP_FILE_BYTES:
+            raise McpToolError("file_too_large", "文件解码后体积超过 10MB 上限")
+
+    mime_type = args.get("mime_type", "")
+    if mime_type is not None and not isinstance(mime_type, str):
+        raise McpToolError("invalid_params", "参数 mime_type 必须为字符串")
+    archive_password = args.get("archive_password", "")
+    if archive_password is not None and not isinstance(archive_password, str):
+        raise McpToolError("invalid_params", "参数 archive_password 必须为字符串")
+    save_path = args.get("save_path", "")
+    if save_path is not None and not isinstance(save_path, str):
+        raise McpToolError("invalid_params", "参数 save_path 必须为字符串")
+    folder_strategy = args.get("folder_strategy", "auto")
+    if folder_strategy is not None and not isinstance(folder_strategy, str):
+        raise McpToolError("invalid_params", "参数 folder_strategy 必须为字符串（auto / always / none）")
+    strategy_clean = (folder_strategy or "auto").strip().lower() or "auto"
+    if strategy_clean not in VALID_FOLDER_STRATEGIES:
+        raise McpToolError("invalid_params", "参数 folder_strategy 必须为 auto、always 或 none")
+
+    return (
+        safe_file_name,
+        raw_bytes,
+        (mime_type or "").strip(),
+        archive_password or "",
+        (save_path or "").strip(),
+        strategy_clean,
+    )
 
 
 def _read_recent_logs_sanitized(lines: int, keyword: str, *, mask_sensitive: bool) -> Dict[str, Any]:
@@ -1246,6 +1498,153 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
                 next_marker=raw_marker or "",
                 page_count=page_count,
             )
+
+    elif tool_name == "tg115_parse_file":
+        safe_file_name, raw_bytes, mime_type, archive_password, save_path, folder_strategy = (
+            _decode_mcp_uploaded_file_args(args)
+        )
+        try:
+            payload = parse_uploaded_file_payload(
+                safe_file_name,
+                raw_bytes,
+                mime_type=mime_type,
+                archive_password=archive_password,
+                save_path=save_path or None,
+                folder_strategy=folder_strategy,
+            )
+        except UnicodeDecodeError:
+            raise McpToolError(
+                "decode_failed",
+                "无法解析文件编码（支持 UTF-8 / GB18030 / GBK / UTF-16），二进制文档或压缩包请使用 content_base64 传入",
+            )
+
+    elif tool_name == "tg115_get_cloud_extract_progress":
+        raw_eid = args.get("extract_id", "")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise McpToolError("invalid_params", "参数 extract_id 必须为字符串")
+        raw_refresh = args.get("refresh", False)
+        if not isinstance(raw_refresh, bool):
+            raise McpToolError("invalid_params", "参数 refresh 必须为布尔值")
+        eid = (raw_eid or "").strip()
+        if eid:
+            payload = get_cloud_extract_progress_payload(eid)
+        else:
+            payload = get_active_cloud_extract_payload(refresh=raw_refresh)
+
+    elif tool_name == "tg115_get_live_task":
+        task_id = _require_non_empty_str(args, "task_id")
+        detail = get_live_task_payload(task_id)
+        if not detail:
+            raise McpToolError("not_found", f"实时任务不存在或已过期: {task_id}")
+        payload = detail
+
+    elif tool_name == "tg115_submit_file_download":
+        safe_file_name, raw_bytes, mime_type, archive_password, save_path, folder_strategy = (
+            _decode_mcp_uploaded_file_args(args)
+        )
+        custom_folder_name = args.get("custom_folder_name", "")
+        if custom_folder_name is not None and not isinstance(custom_folder_name, str):
+            raise McpToolError("invalid_params", "参数 custom_folder_name 必须为字符串")
+        notify_tg = args.get("notify_tg")
+        if notify_tg is not None and not isinstance(notify_tg, bool):
+            raise McpToolError("invalid_params", "参数 notify_tg 必须为布尔值")
+        raw_remember = args.get("remember_path", False)
+        if not isinstance(raw_remember, bool):
+            raise McpToolError("invalid_params", "参数 remember_path 必须为布尔值")
+        raw_dry_run = args.get("dry_run", False)
+        if not isinstance(raw_dry_run, bool):
+            raise McpToolError("invalid_params", "参数 dry_run 必须为布尔值")
+
+        try:
+            parsed = parse_uploaded_file_payload(
+                safe_file_name,
+                raw_bytes,
+                mime_type=mime_type,
+                archive_password=archive_password,
+                save_path=save_path or None,
+                custom_folder_name=(custom_folder_name or "").strip() or None,
+                folder_strategy=folder_strategy,
+            )
+        except UnicodeDecodeError:
+            raise McpToolError(
+                "decode_failed",
+                "无法解析文件编码（支持 UTF-8 / GB18030 / GBK / UTF-16），二进制文档或压缩包请使用 content_base64 传入",
+            )
+
+        urls = [item["link"] for item in parsed["links"]]
+        if not urls:
+            arch_rep = parsed.get("archive_report") or {}
+            arch_warns = arch_rep.get("warnings") or []
+            if arch_warns:
+                raise McpToolError("no_links_found", f"未从文件中提取到有效下载链接（{arch_warns[0]}）")
+            raise McpToolError("no_links_found", "未从文件中提取到有效的磁力 / 种子 / ed2k / 迅雷下载链接")
+
+        resolved_save_path = parsed["resolved_save_path"]
+        if not resolved_save_path:
+            raise McpToolError("missing_save_path", "未指定保存路径，且系统尚未配置默认下载目录")
+
+        resolved_folder = parsed["resolved_folder_name"]
+        effective_remember = bool(raw_remember and bool(save_path))
+
+        if raw_dry_run:
+            uid = get_effective_user_id()
+            eff_notify = get_notify_tg_on_web_download() if notify_tg is None else bool(notify_tg)
+            if eff_notify and uid <= 0:
+                eff_notify = False
+            payload = {
+                "ok": True,
+                "dry_run": True,
+                "submitted": False,
+                "file_name": parsed["file_name"],
+                "doc_kind": parsed["doc_kind"],
+                "link_count": len(urls),
+                "accepted_count": len(urls),
+                "save_path": resolved_save_path,
+                "resolved_save_path": resolved_save_path,
+                "suggested_folder_name": parsed["suggested_folder_name"],
+                "custom_folder_name": resolved_folder,
+                "resolved_folder_name": resolved_folder,
+                "target_display_path": parsed["target_display_path"],
+                "folder_strategy": parsed["folder_strategy"],
+                "folder_source": parsed["folder_source"],
+                "remember_path_applied": False,
+                "will_remember_path": effective_remember,
+                "notify_tg": eff_notify,
+                "links": parsed["links"],
+                "quota": parsed.get("quota"),
+                "quota_warning": parsed.get("quota_warning"),
+                "archive_report": parsed.get("archive_report"),
+            }
+        else:
+            res = submit_download_payload(
+                links=urls,
+                save_path=resolved_save_path,
+                custom_folder_name=resolved_folder,
+                notify_tg=notify_tg,
+                remember_path=effective_remember,
+                force_subfolder=bool(resolved_folder),
+            )
+            record_operation(
+                "MCP",
+                "文件提交下载",
+                f"{parsed['file_name']}（{res['accepted_count']} 条）→ {res['target_display_path']}",
+                status="ok",
+            )
+            payload = {
+                **res,
+                "dry_run": False,
+                "submitted": True,
+                "file_name": parsed["file_name"],
+                "doc_kind": parsed["doc_kind"],
+                "link_count": len(urls),
+                "resolved_save_path": res["save_path"],
+                "suggested_folder_name": parsed["suggested_folder_name"],
+                "resolved_folder_name": resolved_folder,
+                "folder_strategy": parsed["folder_strategy"],
+                "folder_source": parsed["folder_source"],
+                "remember_path_applied": effective_remember,
+                "archive_report": parsed.get("archive_report"),
+            }
 
     elif tool_name == "tg115_submit_download":
         raw_text = args.get("raw_text")
@@ -1526,7 +1925,9 @@ async def _handle_single_rpc_message(
             "instructions": (
                 f"Connected to Telegram-115Bot MCP ({mode} mode). "
                 "Start with tg115_get_overview, tg115_list_task_groups, or tg115_list_cloud_tasks. "
-                "Use tg115_parse_links to dry-run links before calling tg115_submit_download. "
+                "Use tg115_parse_links / tg115_parse_file to dry-run links or uploaded files/archives "
+                "before calling tg115_submit_download / tg115_submit_file_download. "
+                "Use tg115_get_live_task and tg115_get_cloud_extract_progress to track live download and cloud extract progress. "
                 "Cloud task clearing only permits safe record-only flags (0/1/2); "
                 "deleting cloud source files requires mcp.allow_destructive=true."
             ),
@@ -1600,13 +2001,23 @@ async def _handle_single_rpc_message(
         except RuntimeError as e:
             err_payload = {"error": "service_unavailable", "message": str(e)}
         except Exception as e:
+            raw_err = redact_log_secrets(str(e))
+            for secret_arg in ("archive_password", "secret"):
+                sv = tool_args.get(secret_arg)
+                if isinstance(sv, str) and sv and sv in raw_err:
+                    raw_err = raw_err.replace(sv, "[REDACTED]")
             if init.logger:
-                init.logger.error(f"MCP 工具执行异常 ({tool_name}): {redact_log_secrets(str(e))}")
+                init.logger.error(f"MCP 工具执行异常 ({tool_name}): {raw_err}")
             err_payload = {"error": "execution_failed", "message": "工具执行发生内部错误，请查看服务端日志"}
 
         sanitizer = redact_log_privacy if bool(mcp_cfg.get("mask_sensitive", False)) else redact_log_secrets
         if isinstance(err_payload.get("message"), str):
-            err_payload["message"] = sanitizer(err_payload["message"])
+            msg_out = err_payload["message"]
+            for secret_arg in ("archive_password", "secret"):
+                sv = tool_args.get(secret_arg)
+                if isinstance(sv, str) and sv and sv in msg_out:
+                    msg_out = msg_out.replace(sv, "[REDACTED]")
+            err_payload["message"] = sanitizer(msg_out)
 
         return _jsonrpc_success(
             msg_id,
@@ -1719,13 +2130,13 @@ async def mcp_post_rpc(request: Request):
 
     clear_mcp_auth_failures(client_ip)
 
-    # Enforce strict 2 MB body size cap before full buffering
+    # Enforce strict 16 MB body size cap before full buffering (supports 10 MB binary file Base64 + JSON overhead)
     content_length_raw = request.headers.get("Content-Length")
     if content_length_raw is not None:
         try:
             if int(content_length_raw) > MAX_MCP_BODY_BYTES:
                 return _json_response(
-                    _jsonrpc_error(None, -32700, "Payload too large (max 2MB)"),
+                    _jsonrpc_error(None, -32700, "Payload too large (max 16MB)"),
                     status_code=413,
                     protocol_version=protocol_version,
                     cors_headers=cors_headers,
@@ -1740,7 +2151,7 @@ async def mcp_post_rpc(request: Request):
         body_buf.extend(chunk)
         if len(body_buf) > MAX_MCP_BODY_BYTES:
             return _json_response(
-                _jsonrpc_error(None, -32700, "Payload too large (max 2MB)"),
+                _jsonrpc_error(None, -32700, "Payload too large (max 16MB)"),
                 status_code=413,
                 protocol_version=protocol_version,
                 cors_headers=cors_headers,

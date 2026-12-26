@@ -274,10 +274,14 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
     )
   }, [effectiveUseRealToken, mcp, privacyMode, displayEndpointUrl, realEndpointUrl, templateKind])
 
-  const exposedCount = mcp?.tool_counts?.exposed ?? 0
-  const totalToolsCount = mcp?.tool_counts?.total ?? mcp?.tools?.length ?? 15
-  const readOnlyCount = mcp?.tool_counts?.read_only ?? 0
-  const writeCount = mcp?.tool_counts?.write ?? Math.max(0, totalToolsCount - readOnlyCount)
+  const toolsList = mcp?.tools ?? []
+  const totalToolsCount = mcp?.tool_counts?.total ?? toolsList.length
+  const readOnlyCount =
+    mcp?.tool_counts?.read_only ?? toolsList.filter((tool) => tool.read_only).length
+  const writeCount =
+    mcp?.tool_counts?.write ?? Math.max(0, totalToolsCount - readOnlyCount)
+  const exposedCount =
+    mcp?.tool_counts?.exposed ?? toolsList.filter((tool) => tool.exposed).length
 
   return (
     <div className="space-y-4">
@@ -338,7 +342,7 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
                 ) : null}
               </div>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                供 Claude Desktop、Cursor、Magpie 等 AI 客户端通过 Streamable HTTP 接入；本卡片内修改立即生效，无需点击页面「保存全部配置」
+                供 Claude Desktop、Cursor、Magpie 等 AI 客户端通过 Streamable HTTP 接入，支持离线任务管理、文件/压缩包上传解析与 115 云端在线解压进度查询；本卡片内修改立即生效，无需点击页面「保存全部配置」
                 {mcp?.protocol_versions && mcp.protocol_versions.length > 0
                   ? `（协议 ${mcp.protocol_versions.join(' / ')}）`
                   : ''}
@@ -482,8 +486,8 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
                     </div>
                     <p className="text-xs leading-relaxed tabular-nums" style={{ color: 'var(--text-secondary)' }}>
                       {mcp.mode === 'read_only'
-                        ? `当前仅暴露 ${readOnlyCount} 个只读查询工具，阻断全部下载投递、重试与删除操作`
-                        : `当前暴露 ${exposedCount} / ${totalToolsCount} 个工具（含 ${readOnlyCount} 只读 + ${writeCount} 读写操作）`}
+                        ? `当前仅暴露 ${readOnlyCount} 个只读查询工具（含状态配额、文件上传解析预览、实时任务与云解压进度查询），阻断全部下载投递、重试与删除操作`
+                        : `当前暴露 ${exposedCount} / ${totalToolsCount} 个工具（含 ${readOnlyCount} 只读 + ${writeCount} 读写操作，支持文档/压缩包解析投递与云解压）`}
                     </p>
                   </div>
                   <SegmentedControl<'read_only' | 'full'>
@@ -828,7 +832,7 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
       {mcp && (
         <CollapsiblePanel
           title={`查看 MCP 工具清单（共 ${totalToolsCount} 个，当前暴露 ${exposedCount} 个）`}
-          summary={`只读工具 ${readOnlyCount} 个 · 读写工具 ${writeCount} 个 · 按当前开关与权限模式实时计算暴露状态`}
+          summary={`只读工具 ${readOnlyCount} 个 · 读写工具 ${writeCount} 个 · 涵盖离线任务、文件/压缩包解析投递与云解压进度查询`}
           icon={<Wrench className="w-4 h-4" />}
           defaultOpen={false}
         >

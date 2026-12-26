@@ -176,6 +176,7 @@ def download_tasks_batch(
     reaction_targets=None,
     notify_tg: bool = True,
     tracker_id: str = None,
+    force_subfolder: bool = False,
 ):
     """批量下载任务处理（减少API调用频率，实时更新磁力明细并在完成时引用原消息通知）。"""
     from telegram.helpers import escape_markdown
@@ -220,6 +221,7 @@ def download_tasks_batch(
             tracker_id=tracker_id,
             origin_message_id=origin_message_id,
             notify_tg=notify_tg,
+            force_subfolder=force_subfolder,
         )
         if isinstance(result, dict) and result.get("ok") is False:
             succeeded = False
@@ -274,6 +276,7 @@ def _download_tasks_batch_impl(
     tracker_id=None,
     origin_message_id=None,
     notify_tg: bool = True,
+    force_subfolder: bool = False,
 ):
     """批量下载任务的实际实现（内部函数）。"""
     from telegram.helpers import escape_markdown
@@ -300,8 +303,10 @@ def _download_tasks_batch_impl(
         final_folder_name = generate_batch_folder_name(total_count)
         init.logger.info(f"🎯 生成默认批量任务文件夹名: {final_folder_name}")
 
+    use_subfolder = bool(final_folder_name and (total_count > 1 or force_subfolder))
+
     batch_group_id = create_batch_task_group(
-        final_folder_name if total_count > 1 else "",
+        final_folder_name if use_subfolder else "",
         selected_path,
         total_count,
         chat_id=user_id,
@@ -315,7 +320,7 @@ def _download_tasks_batch_impl(
     # 仅本次真正新建(created_new=True)时才标记 is_dedicated_folder=True
     actual_download_path = selected_path
     created_new_dir = False
-    if final_folder_name and total_count > 1:
+    if use_subfolder:
         try:
             dir_ok, created_new_dir = _create_batch_dir_with_status(
                 init.openapi_115, selected_path, final_folder_name
@@ -325,7 +330,11 @@ def _download_tasks_batch_impl(
                 actual_download_path = selected_path
                 created_new_dir = False
             else:
-                actual_download_path = f"{selected_path}/{final_folder_name}"
+                actual_download_path = (
+                    f"/{final_folder_name}"
+                    if selected_path == "/"
+                    else f"{selected_path.rstrip('/')}/{final_folder_name}"
+                )
                 if created_new_dir:
                     init.logger.info(f"新建批量任务专用文件夹: {actual_download_path}")
                 else:
@@ -351,8 +360,7 @@ def _download_tasks_batch_impl(
             created_new_dir = False
 
     is_dedicated_folder = bool(
-        final_folder_name
-        and total_count > 1
+        use_subfolder
         and actual_download_path != selected_path
         and created_new_dir
     )

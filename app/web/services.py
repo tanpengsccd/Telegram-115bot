@@ -2,12 +2,14 @@
 """Shared business service layer backing both the Web UI and external REST API."""
 
 import os
+import re
+import tempfile
 import threading
 import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import init
 from app.core.batch_task_manager import (
@@ -51,7 +53,16 @@ from app.utils.bot_settings import (
     set_auto_retry_enabled,
     set_retry_max_wait_hours,
 )
+from app.utils.archive_link_parser import (
+    MAX_PARSED_FILES as ARCHIVE_MAX_PARSED_FILES,
+    MAX_PARSE_TIMEOUT_SEC as ARCHIVE_MAX_PARSE_TIMEOUT_SEC,
+    SUPPORTED_ARCHIVE_EXTENSIONS,
+    SUPPORTED_ARCHIVE_MIMES,
+    get_archive_base_name,
+    parse_archive_links,
+)
 from app.utils.file_link_parser import (
+    SUPPORTED_DOC_EXTENSIONS,
     build_preview_txt_filename,
     classify_link,
     extract_links_from_text_chunk,
@@ -393,18 +404,195 @@ def get_status_payload(force: bool = False) -> Dict:
     return payload
 
 
-def parse_uploaded_file_payload(filename: str, content_bytes: bytes, mime_type: str = "") -> Dict:
-    parsed_pairs, first_non_link_line, doc_kind = parse_document_links(
-        filename or "file.txt",
-        content_bytes,
-        mime_type=mime_type,
-    )
-    file_base, _ = get_document_base_and_ext(filename or "file.txt")
-    ts_str = datetime.now(TZ_CN).strftime("%Y%m%d_%H%M")
-    base_folder = f"{file_base}{first_non_link_line}" if (doc_kind == "TXT" and first_non_link_line) else file_base
-    suggested_folder = sanitize_folder_name(f"{base_folder}_{ts_str}")
-    preview_filename = build_preview_txt_filename(file_base, len(parsed_pairs), ts_str)
+VALID_FOLDER_STRATEGIES = ("auto", "always", "none")
+MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
 
+
+def normalize_folder_strategy(folder_strategy: Optional[str]) -> str:
+    """Validate and normalize `folder_strategy` strictly to `'auto' | 'always' | 'none'`."""
+    if folder_strategy is None:
+        return "auto"
+    if not isinstance(folder_strategy, str):
+        raise ValueError("folder_strategy 必须为 auto、always 或 none")
+    cleaned = folder_strategy.strip().lower()
+    if not cleaned:
+        return "auto"
+    if cleaned not in VALID_FOLDER_STRATEGIES:
+        raise ValueError("folder_strategy 必须为 auto、always 或 none")
+    return cleaned
+
+
+def _join_cloud_display_path(save_path: str, folder_name: str) -> str:
+    sp = (save_path or "").strip()
+    fn = (folder_name or "").strip()
+    if sp and fn:
+        if sp == "/":
+            return f"/{fn}"
+        return f"{sp.rstrip('/')}/{fn}"
+    return sp or fn
+
+
+def _is_archive_upload(filename: str, mime_type: str = "") -> bool:
+    """Return True if uploaded file should be handled by the safe whitelist archive parser."""
+    fname = os.path.basename((filename or "").strip()).lower()
+    mime = (mime_type or "").strip().lower()
+    if any(fname.endswith(ext) for ext in SUPPORTED_DOC_EXTENSIONS):
+        return False
+    if any(fname.endswith(ext) for ext in SUPPORTED_ARCHIVE_EXTENSIONS):
+        return True
+    if fname and "." in fname and not fname.startswith("."):
+        return False
+    return mime in SUPPORTED_ARCHIVE_MIMES
+
+
+def resolve_file_target_folder(
+    *,
+    link_count: int,
+    suggested_folder_name: str,
+    save_path: Optional[str] = None,
+    custom_folder_name: Optional[str] = None,
+    folder_strategy: str = "auto",
+    uid: Optional[int] = None,
+) -> Dict:
+    """
+    Single-source target path & subfolder resolver aligned with Telegram Bot rules.
+    Returns `{folder_strategy, resolved_save_path, resolved_folder_name, target_display_path, folder_source}`.
+    """
+    strategy = normalize_folder_strategy(folder_strategy)
+    effective_uid = get_effective_user_id() if uid is None else int(uid)
+    resolved_save_path = (save_path or "").strip() or (get_default_save_path(effective_uid) or "")
+    explicit_folder = sanitize_folder_name((custom_folder_name or "").strip())
+    suggested_clean = sanitize_folder_name((suggested_folder_name or "").strip())
+
+    if strategy == "none":
+        resolved_folder_name = ""
+        folder_source = "none_disabled"
+    elif strategy == "always":
+        if explicit_folder:
+            resolved_folder_name = explicit_folder
+            folder_source = "explicit_custom"
+        elif suggested_clean:
+            resolved_folder_name = suggested_clean
+            folder_source = "auto_from_filename"
+        else:
+            resolved_folder_name = ""
+            folder_source = "none_disabled"
+    else:  # strategy == "auto"
+        if explicit_folder:
+            resolved_folder_name = explicit_folder
+            folder_source = "explicit_custom"
+        elif link_count >= 2 and suggested_clean:
+            resolved_folder_name = suggested_clean
+            folder_source = "auto_from_filename"
+        else:
+            resolved_folder_name = ""
+            folder_source = "none_single_link"
+
+    target_display_path = _join_cloud_display_path(resolved_save_path, resolved_folder_name)
+    return {
+        "folder_strategy": strategy,
+        "resolved_save_path": resolved_save_path,
+        "resolved_folder_name": resolved_folder_name,
+        "target_display_path": target_display_path,
+        "folder_source": folder_source,
+    }
+
+
+def _build_archive_warnings(archive_result) -> List[str]:
+    """Build non-sensitive Chinese warning list from `ArchiveParseResult` (never includes raw passwords)."""
+    warnings_list: List[str] = []
+    if archive_result.failed_encrypted_files:
+        warnings_list.append(
+            f"有 {len(archive_result.failed_encrypted_files)} 个加密文件未能解锁，请确认并传入正确的解压密码（archive_password）后重试"
+        )
+    if archive_result.nested_archives:
+        warnings_list.append(
+            f"已安全跳过 {len(archive_result.nested_archives)} 个嵌套压缩包（仅解析顶层白名单文本，不递归解压）"
+        )
+    if archive_result.skipped_oversize:
+        warnings_list.append(
+            f"已跳过 {len(archive_result.skipped_oversize)} 个超过单文件 10MB 限制的成员"
+        )
+    if archive_result.truncated_reason:
+        reason_map = {
+            "total_bytes_limit": "整包累计解压已达 50MB 安全上限，已安全截断",
+            "file_count_limit": f"已解析白名单文件数达 {ARCHIVE_MAX_PARSED_FILES} 上限，其余文件已跳过",
+            "timeout": f"解析耗时超过 {int(ARCHIVE_MAX_PARSE_TIMEOUT_SEC)} 秒安全上限，已安全停止",
+        }
+        warnings_list.append(reason_map.get(archive_result.truncated_reason, str(archive_result.truncated_reason)))
+    return warnings_list
+
+
+def parse_uploaded_file_payload(
+    filename: str,
+    content_bytes: bytes,
+    mime_type: str = "",
+    *,
+    archive_password: str = "",
+    save_path: Optional[str] = None,
+    custom_folder_name: Optional[str] = None,
+    folder_strategy: str = "auto",
+) -> Dict:
+    strategy = normalize_folder_strategy(folder_strategy)
+    if content_bytes is None:
+        raise ValueError("文件内容不能为空")
+    raw_data = bytes(content_bytes)
+    if len(raw_data) > MAX_UPLOAD_FILE_BYTES:
+        raise ValueError("文件体积超过上限（最大 10MB）")
+
+    display_filename = os.path.basename((filename or "file.txt").replace("\\", "/")) or "file.txt"
+    ts_str = datetime.now(TZ_CN).strftime("%Y%m%d_%H%M")
+    archive_report: Optional[Dict] = None
+
+    if _is_archive_upload(display_filename, mime_type):
+        temp_root = getattr(init, "TEMP", None) or tempfile.gettempdir()
+        os.makedirs(temp_root, exist_ok=True)
+        tmp_dir_obj = tempfile.TemporaryDirectory(dir=temp_root, prefix="web_arch_")
+        try:
+            safe_local_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", display_filename) or "archive.zip"
+            dest_path = os.path.join(tmp_dir_obj.name, safe_local_name)
+            with open(dest_path, "wb") as fh:
+                fh.write(raw_data)
+            extra_pwds = [archive_password] if (isinstance(archive_password, str) and archive_password != "") else None
+            archive_result = parse_archive_links(
+                dest_path,
+                file_name=display_filename,
+                extra_passwords=extra_pwds,
+                max_archive_bytes=MAX_UPLOAD_FILE_BYTES + 1,
+            )
+        finally:
+            try:
+                tmp_dir_obj.cleanup()
+            except Exception:
+                pass
+
+        if archive_result.error_message and not archive_result.links:
+            raise ValueError(archive_result.error_message)
+
+        parsed_pairs = list(archive_result.links)
+        fmt_lower = (archive_result.archive_format or "archive").lower()
+        doc_kind = f"ARCHIVE({fmt_lower.upper()})"
+        file_base = get_archive_base_name(display_filename)
+        suggested_folder = sanitize_folder_name(f"{file_base}_{ts_str}")
+        archive_report = {
+            "archive_format": fmt_lower,
+            "parsed_file_count": int(archive_result.parsed_file_count),
+            "skipped_non_text_count": int(archive_result.skipped_non_text_count),
+            "skipped_nested_archive_count": len(archive_result.nested_archives),
+            "password_used": bool(archive_result.unlocked_by_password),
+            "warnings": _build_archive_warnings(archive_result),
+        }
+    else:
+        parsed_pairs, first_non_link_line, doc_kind = parse_document_links(
+            display_filename,
+            raw_data,
+            mime_type=mime_type,
+        )
+        file_base, _ = get_document_base_and_ext(display_filename)
+        base_folder = f"{file_base}{first_non_link_line}" if (doc_kind == "TXT" and first_non_link_line) else file_base
+        suggested_folder = sanitize_folder_name(f"{base_folder}_{ts_str}")
+
+    preview_filename = build_preview_txt_filename(file_base, len(parsed_pairs), ts_str)
     links = [
         {
             "index": idx,
@@ -414,6 +602,14 @@ def parse_uploaded_file_payload(filename: str, content_bytes: bytes, mime_type: 
         }
         for idx, (kind, url) in enumerate(parsed_pairs, 1)
     ]
+
+    folder_plan = resolve_file_target_folder(
+        link_count=len(links),
+        suggested_folder_name=suggested_folder,
+        save_path=save_path,
+        custom_folder_name=custom_folder_name,
+        folder_strategy=strategy,
+    )
 
     quota = None
     quota_warning = None
@@ -430,7 +626,7 @@ def parse_uploaded_file_payload(filename: str, content_bytes: bytes, mime_type: 
             pass
 
     return {
-        "file_name": filename,
+        "file_name": display_filename,
         "doc_kind": doc_kind,
         "link_count": len(links),
         "suggested_folder_name": suggested_folder,
@@ -438,6 +634,12 @@ def parse_uploaded_file_payload(filename: str, content_bytes: bytes, mime_type: 
         "links": links,
         "quota": quota,
         "quota_warning": quota_warning,
+        "folder_strategy": folder_plan["folder_strategy"],
+        "resolved_save_path": folder_plan["resolved_save_path"],
+        "resolved_folder_name": folder_plan["resolved_folder_name"],
+        "target_display_path": folder_plan["target_display_path"],
+        "folder_source": folder_plan["folder_source"],
+        "archive_report": archive_report,
     }
 
 
@@ -498,6 +700,7 @@ def submit_download_payload(
     custom_folder_name: Optional[str] = None,
     notify_tg: Optional[bool] = None,
     remember_path: bool = True,
+    force_subfolder: bool = False,
 ) -> Dict:
     if init.openapi_115 is None:
         raise RuntimeError("115 客户端尚未初始化，请先在首页完成 115 扫码授权")
@@ -526,18 +729,33 @@ def submit_download_payload(
         effective_notify_tg = False
 
     tracker_id = f"dl_{uuid.uuid4().hex[:8]}"
-    download_executor.submit(
-        download_tasks_batch,
-        normalized_links,
-        target_path,
-        uid,
-        folder,
-        None,
-        effective_notify_tg,
-        tracker_id,
-    )
+    effective_force_subfolder = bool(force_subfolder and folder)
+    if effective_force_subfolder:
+        download_executor.submit(
+            download_tasks_batch,
+            normalized_links,
+            target_path,
+            uid,
+            folder,
+            None,
+            effective_notify_tg,
+            tracker_id,
+            force_subfolder=True,
+        )
+    else:
+        download_executor.submit(
+            download_tasks_batch,
+            normalized_links,
+            target_path,
+            uid,
+            folder,
+            None,
+            effective_notify_tg,
+            tracker_id,
+        )
 
-    final_display = f"{target_path}/{folder}" if (folder and len(normalized_links) > 1) else target_path
+    will_use_subfolder = bool(folder and (len(normalized_links) > 1 or effective_force_subfolder))
+    final_display = _join_cloud_display_path(target_path, folder) if will_use_subfolder else target_path
     return {
         "ok": True,
         "tracker_id": tracker_id,
