@@ -744,7 +744,9 @@ async def handle_unrecognized_message(update: Update, context: ContextTypes.DEFA
         return
 
     text = (getattr(msg, "text", None) or "").strip()
-    if text and not text.startswith("/") and context.user_data.get("rename_data"):
+    if text and not text.startswith("/") and (
+        context.user_data.get("rename_data") or context.user_data.get("cext_await_pwd")
+    ):
         return
 
     caption = (getattr(msg, "caption", None) or "").strip()

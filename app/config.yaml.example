@@ -95,7 +95,7 @@ web:
 mcp:
   # 是否启用零依赖原生无状态 Streamable HTTP MCP 服务端（端点 POST /mcp）
   enabled: true
-  # 权限模式: "read_only"（仅暴露 9 个只读工具） | "full"（暴露全部 15 个读写工具）
+  # 权限模式: "read_only"（仅暴露 11 个只读工具） | "full"（暴露全部 18 个读写工具）
   mode: "full"
   # 是否允许通过 MCP 单条删除云端任务时同时删除 115 网盘源文件（默认关闭）
   allow_destructive: false
@@ -103,3 +103,13 @@ mcp:
   mask_sensitive: false
   # 独立 MCP Token；留空则自动复用 web.api_key
   token: ""
+
+#############################################115 云端在线解压设置（非敏感项）###################################
+# 注意：115 Cookie 凭据仅单独持久化于 config/115_cookie.json（权限 0600），严禁写入本文件！
+cloud_extract:
+  # 是否启用 115 云端在线解压通道（网盘浏览仍走官方 OpenAPI，仅解压预览/执行走 p115client）
+  enabled: false
+  # 扫码获取 Cookie 默认客户端槽位: alipaymini(推荐) | wechatmini | tv | qandroid | web
+  qr_app: "alipaymini"
+  # 两次云端解压/解析请求的最小冷却间隔（秒，范围 1-60）
+  min_interval_seconds: 3

@@ -114,6 +114,11 @@ def reset_web_caches() -> None:
         reset_theme_store_cache()
     except Exception:
         pass
+    try:
+        from app.core.cloud_extract_115 import reset_cloud_extract_runtime
+        reset_cloud_extract_runtime()
+    except Exception:
+        pass
 
 
 def _config_lock_ctx(config_file: Optional[str] = None):
@@ -1133,8 +1138,15 @@ def export_config_yaml_payload() -> str:
         raw_yaml = export_config_yaml()
 
     parsed = yaml.safe_load(raw_yaml) or {}
-    if isinstance(parsed, dict) and isinstance(parsed.get("web"), dict):
-        parsed["web"].pop("session_secret", None)
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("web"), dict):
+            parsed["web"].pop("session_secret", None)
+        if isinstance(parsed.get("cloud_extract"), dict):
+            for secret_k in list(parsed["cloud_extract"].keys()):
+                if str(secret_k).strip().lower() in (
+                    "cookie", "cookies", "raw_cookie", "cookie_str", "uid", "cid", "seid", "kid", "secret"
+                ):
+                    parsed["cloud_extract"].pop(secret_k, None)
     db_ver = parsed.get("db_schema_version", DB_SCHEMA_VERSION) if isinstance(parsed, dict) else DB_SCHEMA_VERSION
     header = (
         f"# Telegram-115Bot Exported Configuration\n"
@@ -1371,6 +1383,11 @@ def get_full_config_payload() -> Dict:
             "mask_sensitive": False,
             "token": "",
         }),
+        "cloud_extract": dict(migrated.get("cloud_extract") or {
+            "enabled": False,
+            "qr_app": "alipaymini",
+            "min_interval_seconds": 3,
+        }),
         "tg_status": tg_bot_manager.get_status(),
     }
 
@@ -1524,6 +1541,25 @@ def save_full_config_payload(updates: Dict) -> Dict:
             if "token" in updates["mcp"] and updates["mcp"]["token"] is not None:
                 mcp["token"] = validate_custom_mcp_token(updates["mcp"]["token"])
 
+        if "cloud_extract" in updates and isinstance(updates["cloud_extract"], dict):
+            from app.core.config_store import VALID_CLOUD_EXTRACT_QR_APPS
+            ce = cfg.setdefault("cloud_extract", {})
+            raw_ce = updates["cloud_extract"]
+            if "enabled" in raw_ce and raw_ce["enabled"] is not None:
+                ce["enabled"] = bool(raw_ce["enabled"])
+            if "qr_app" in raw_ce and raw_ce["qr_app"] is not None:
+                qa = str(raw_ce["qr_app"]).strip().lower()
+                if qa not in VALID_CLOUD_EXTRACT_QR_APPS:
+                    raise ValueError(
+                        f"cloud_extract.qr_app 必须为 {', '.join(VALID_CLOUD_EXTRACT_QR_APPS)} 之一"
+                    )
+                ce["qr_app"] = qa
+            if "min_interval_seconds" in raw_ce and raw_ce["min_interval_seconds"] is not None:
+                iv = raw_ce["min_interval_seconds"]
+                if isinstance(iv, bool) or not isinstance(iv, int) or not (1 <= iv <= 60):
+                    raise ValueError("cloud_extract.min_interval_seconds 必须为 1-60 的整数")
+                ce["min_interval_seconds"] = iv
+
         new_default_path: Optional[str] = None
         if "default_save_path" in updates and updates["default_save_path"] is not None:
             new_default_path = str(updates["default_save_path"]).strip()
@@ -1601,3 +1637,170 @@ def import_config_yaml_payload(yaml_text: str) -> Dict:
         "tg_status": tg_status,
         "message": "配置已校验、迁移并热生效（旧配置已自动备份为 config.yaml.bak）",
     }
+
+
+# ── 115 Cloud File Browser & Online Extract Service Wrappers ─────────────────
+
+def list_cloud_files_payload(
+    *,
+    cid: str = "0",
+    path: str = "",
+    only_archives: bool = False,
+    keep_dirs: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+) -> Dict:
+    from app.core.cloud_extract_115 import list_cloud_files
+    return list_cloud_files(
+        cid=cid,
+        path=path,
+        only_archives=only_archives,
+        keep_dirs=keep_dirs,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def get_cloud_extract_config_payload() -> Dict:
+    from app.core.cloud_extract_115 import get_cloud_extract_settings_payload
+    return get_cloud_extract_settings_payload()
+
+
+def update_cloud_extract_config_payload(
+    *,
+    enabled: Optional[bool] = None,
+    qr_app: Optional[str] = None,
+    min_interval_seconds: Optional[int] = None,
+    source: str = "Web",
+) -> Dict:
+    from app.core.cloud_extract_115 import update_cloud_extract_settings_payload
+    return update_cloud_extract_settings_payload(
+        enabled=enabled,
+        qr_app=qr_app,
+        min_interval_seconds=min_interval_seconds,
+        source=source,
+    )
+
+
+def manage_cloud_extract_cookie_payload(
+    *,
+    action: str = "save",
+    cookie: Optional[str] = None,
+    dry_run: bool = False,
+    verify: bool = True,
+    auto_enable: Optional[bool] = None,
+    source: str = "Web",
+) -> Dict:
+    from app.core.cloud_extract_115 import clear_cookie, save_cookie_without_verify, verify_cookie
+
+    act = str(action or "save").strip().lower()
+    if act not in ("save", "test", "clear"):
+        raise ValueError("action 必须为 save、test 或 clear")
+
+    if act == "clear":
+        return clear_cookie(source=source)
+    if act == "test" or dry_run:
+        return verify_cookie(
+            raw_cookie=cookie if (cookie is not None and str(cookie).strip() != "") else None,
+            save=False,
+            dry_run=True,
+            source=source,
+        )
+    # act == "save" and not dry_run
+    if cookie is None or not str(cookie).strip():
+        raise ValueError("保存 Cookie 时 cookie 字段不能为空")
+    if verify:
+        return verify_cookie(
+            raw_cookie=cookie,
+            save=True,
+            dry_run=False,
+            auto_enable=auto_enable,
+            source=source,
+        )
+    return save_cookie_without_verify(cookie, auto_enable=auto_enable, source=source)
+
+
+def start_cloud_extract_qr_payload(
+    app: Optional[str] = None,
+    *,
+    client_ip: str = "unknown",
+    source: str = "Web",
+) -> Dict:
+    from app.core.cloud_extract_115 import start_cookie_qr_session
+    return start_cookie_qr_session(app=app, client_ip=client_ip, source=source)
+
+
+def get_cloud_extract_qr_status_payload(session_id: str) -> Optional[Dict]:
+    from app.core.cloud_extract_115 import get_cookie_qr_status
+    return get_cookie_qr_status(session_id)
+
+
+def cancel_cloud_extract_qr_payload(session_id: str) -> Dict:
+    from app.core.cloud_extract_115 import cancel_cookie_qr_session
+    return {"ok": True, "cancelled": cancel_cookie_qr_session(session_id)}
+
+
+def push_cloud_extract_payload(
+    *,
+    pick_code: str,
+    secret: str = "",
+    archive_name: str = "",
+    size: int = 0,
+) -> Dict:
+    from app.core.cloud_extract_115 import push_extract
+    return push_extract(pick_code, secret=secret, archive_name=archive_name, size=size)
+
+
+def get_cloud_extract_push_status_payload(pick_code: str) -> Dict:
+    from app.core.cloud_extract_115 import get_push_progress
+    return get_push_progress(pick_code)
+
+
+def list_cloud_archive_entries_payload(
+    *,
+    pick_code: str,
+    path: str = "",
+    next_marker: str = "",
+    page_count: int = 200,
+) -> Dict:
+    from app.core.cloud_extract_115 import list_archive_entries
+    return list_archive_entries(
+        pick_code,
+        path=path,
+        next_marker=next_marker,
+        page_count=page_count,
+    )
+
+
+def start_cloud_extract_payload(
+    *,
+    pick_code: str,
+    to_pid: str = "",
+    to_path: str = "",
+    files: Optional[List[str]] = None,
+    dirs: Optional[List[str]] = None,
+    dirname: str = "",
+    archive_name: str = "",
+    source: str = "Web",
+) -> Dict:
+    from app.core.cloud_extract_115 import start_extract
+    return start_extract(
+        pick_code,
+        to_pid=to_pid,
+        to_path=to_path,
+        files=files,
+        dirs=dirs,
+        dirname=dirname,
+        archive_name=archive_name,
+        source=source,
+    )
+
+
+def get_cloud_extract_progress_payload(extract_id: str) -> Dict:
+    from app.core.cloud_extract_115 import get_extract_progress
+    return get_extract_progress(extract_id)
+
+
+def get_active_cloud_extract_payload(*, refresh: bool = False) -> Dict:
+    from app.core.cloud_extract_115 import get_active_extract
+    return get_active_extract(refresh=refresh)

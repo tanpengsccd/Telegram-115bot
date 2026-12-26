@@ -66,12 +66,18 @@ from app.web.services import (
     batch_delete_cloud_tasks_payload,
     batch_delete_groups_payload,
     batch_retry_groups_payload,
+    cancel_cloud_extract_qr_payload,
     clear_cloud_tasks_payload,
     clear_groups_payload,
     complete_initial_setup_payload,
     delete_cloud_task_payload,
     delete_group_payload,
     export_config_yaml_payload,
+    get_active_cloud_extract_payload,
+    get_cloud_extract_config_payload,
+    get_cloud_extract_progress_payload,
+    get_cloud_extract_push_status_payload,
+    get_cloud_extract_qr_status_payload,
     get_cloud_tasks_payload,
     get_full_config_payload,
     get_group_detail_payload,
@@ -82,15 +88,22 @@ from app.web.services import (
     get_status_payload,
     import_config_yaml_payload,
     iter_redacted_log_chunks,
+    list_cloud_archive_entries_payload,
+    list_cloud_files_payload,
     list_unified_tasks_payload,
+    manage_cloud_extract_cookie_payload,
     parse_raw_text_payload,
     parse_uploaded_file_payload,
+    push_cloud_extract_payload,
     read_log_tail,
     reload_config_payload,
     reset_default_path_payload,
     retry_group_payload,
     save_full_config_payload,
+    start_cloud_extract_payload,
+    start_cloud_extract_qr_payload,
     submit_download_payload,
+    update_cloud_extract_config_payload,
     update_settings_payload,
 )
 
@@ -251,6 +264,41 @@ class UpdateMcpSettingsRequest(BaseModel):
 
 class RotateMcpTokenRequest(BaseModel):
     use_web_api_key: bool = Field(default=False, description="为 true 时清空独立 MCP Token 并回退复用 Web API Key")
+
+
+class UpdateCloudExtractConfigRequest(BaseModel):
+    enabled: Optional[bool] = Field(default=None, description="是否启用 115 云端在线解压")
+    qr_app: Optional[str] = Field(default=None, description="默认扫码客户端槽位：alipaymini | wechatmini | tv | qandroid | web")
+    min_interval_seconds: Optional[int] = Field(default=None, description="最小操作冷却间隔（1-60 秒）")
+
+
+class ManageCloudExtractCookieRequest(BaseModel):
+    action: str = Field(default="save", description="save | test | clear")
+    cookie: Optional[str] = Field(default=None, description="手动粘贴的 115 Cookie（绝不写入 config.yaml 或明文回传）")
+    dry_run: bool = Field(default=False, description="为 true 时仅执行在线有效性预检，不落盘覆盖现有凭据")
+    verify: bool = Field(default=True, description="保存前是否先在线校验 Cookie 有效性")
+    auto_enable: Optional[bool] = Field(default=None, description="保存成功时是否自动开启 cloud_extract.enabled")
+
+
+class CloudExtractQrStartRequest(BaseModel):
+    app: Optional[str] = Field(default=None, description="可选扫码槽位：alipaymini | wechatmini | tv | qandroid | web")
+
+
+class CloudExtractPushRequest(BaseModel):
+    pick_code: str = Field(..., description="待解析压缩包的 115 pick_code")
+    secret: str = Field(default="", description="可选解压密码（不写入日志）")
+    archive_name: str = Field(default="", description="可选压缩包文件名（用于分卷与格式前置拦截）")
+    size: int = Field(default=0, ge=0, description="可选文件体积字节数（用于 20GB 上限前置拦截）")
+
+
+class CloudExtractStartRequest(BaseModel):
+    pick_code: str = Field(..., description="压缩包的 115 pick_code")
+    to_pid: str = Field(default="", description="解压目标目录 file_id（与 to_path 二选一）")
+    to_path: str = Field(default="", description="解压目标网盘路径（不存在时通过官方 OpenAPI 自动创建）")
+    files: Optional[List[str]] = Field(default=None, description="可选指定解压的文件列表（留空则全部解压）")
+    dirs: Optional[List[str]] = Field(default=None, description="可选指定解压的目录列表")
+    dirname: str = Field(default="", description="可选压缩包内相对子目录")
+    archive_name: str = Field(default="", description="可选压缩包名称（用于任务跟踪与审计记录）")
 
 
 # ── Public Health, Setup Wizard & Auth ───────────────────────────────────────
@@ -687,6 +735,193 @@ async def api_clear_cloud_tasks(body: ClearCloudRequest, user: Dict = Depends(re
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
+
+
+# ── 115 Cloud Files (OpenAPI) & Cloud Online Extract (p115client) ────────────
+
+@router.get("/cloud/files", tags=["115 Cloud Extract"])
+async def api_list_cloud_files(
+    cid: str = Query(default="0", description="目标目录 file_id（0 为网盘根目录）"),
+    path: str = Query(default="", description="可选按网盘绝对路径浏览（如 /影视/电影）"),
+    only_archives: bool = Query(default=False, description="是否仅返回压缩包条目"),
+    keep_dirs: bool = Query(default=False, description="当 only_archives=true 时是否保留子目录用于钻取导航"),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(
+            list_cloud_files_payload,
+            cid=cid,
+            path=path,
+            only_archives=only_archives,
+            keep_dirs=keep_dirs,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@router.get("/cloud/extract/config", tags=["115 Cloud Extract"])
+async def api_get_cloud_extract_config(_: Dict = Depends(require_auth)):
+    return await asyncio.to_thread(get_cloud_extract_config_payload)
+
+
+@router.put("/cloud/extract/config", tags=["115 Cloud Extract"])
+async def api_update_cloud_extract_config(
+    body: UpdateCloudExtractConfigRequest,
+    user: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(
+            update_cloud_extract_config_payload,
+            enabled=body.enabled,
+            qr_app=body.qr_app,
+            min_interval_seconds=body.min_interval_seconds,
+            source=_req_source(user),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/cloud/extract/cookie", tags=["115 Cloud Extract"])
+async def api_manage_cloud_extract_cookie(
+    body: ManageCloudExtractCookieRequest,
+    user: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(
+            manage_cloud_extract_cookie_payload,
+            action=body.action,
+            cookie=body.cookie,
+            dry_run=body.dry_run,
+            verify=body.verify,
+            auto_enable=body.auto_enable,
+            source=_req_source(user),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/cloud/extract/qr/start", tags=["115 Cloud Extract"])
+async def api_cloud_extract_qr_start(
+    request: Request,
+    body: Optional[CloudExtractQrStartRequest] = Body(default=None),
+    user: Dict = Depends(require_auth),
+):
+    try:
+        app_slot = body.app if body is not None else None
+        return await asyncio.to_thread(
+            start_cloud_extract_qr_payload,
+            app_slot,
+            client_ip=extract_client_ip(request),
+            source=_req_source(user),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/cloud/extract/qr/status/{session_id}", tags=["115 Cloud Extract"])
+async def api_cloud_extract_qr_status(session_id: str, _: Dict = Depends(require_auth)):
+    data = get_cloud_extract_qr_status_payload(session_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Cookie 扫码会话不存在或已过期")
+    return data
+
+
+@router.post("/cloud/extract/qr/cancel/{session_id}", tags=["115 Cloud Extract"])
+async def api_cloud_extract_qr_cancel(session_id: str, _: Dict = Depends(require_auth)):
+    return cancel_cloud_extract_qr_payload(session_id)
+
+
+@router.post("/cloud/extract/push", tags=["115 Cloud Extract"])
+async def api_cloud_extract_push(
+    body: CloudExtractPushRequest,
+    _: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(
+            push_cloud_extract_payload,
+            pick_code=body.pick_code,
+            secret=body.secret,
+            archive_name=body.archive_name,
+            size=body.size,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/cloud/extract/push-status", tags=["115 Cloud Extract"])
+async def api_cloud_extract_push_status(
+    pick_code: str = Query(..., description="压缩包 pick_code"),
+    _: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(get_cloud_extract_push_status_payload, pick_code)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/cloud/extract/entries", tags=["115 Cloud Extract"])
+async def api_cloud_extract_entries(
+    pick_code: str = Query(..., description="压缩包 pick_code"),
+    path: str = Query(default="", description="压缩包内相对目录路径"),
+    next_marker: str = Query(default="", description="分页游标"),
+    page_count: int = Query(default=200, ge=1, le=999),
+    _: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(
+            list_cloud_archive_entries_payload,
+            pick_code=pick_code,
+            path=path,
+            next_marker=next_marker,
+            page_count=page_count,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/cloud/extract/start", tags=["115 Cloud Extract"])
+async def api_cloud_extract_start(
+    body: CloudExtractStartRequest,
+    user: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(
+            start_cloud_extract_payload,
+            pick_code=body.pick_code,
+            to_pid=body.to_pid,
+            to_path=body.to_path,
+            files=body.files,
+            dirs=body.dirs,
+            dirname=body.dirname,
+            archive_name=body.archive_name,
+            source=_req_source(user),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@router.get("/cloud/extract/progress/{extract_id}", tags=["115 Cloud Extract"])
+async def api_cloud_extract_progress(extract_id: str, _: Dict = Depends(require_auth)):
+    try:
+        return await asyncio.to_thread(get_cloud_extract_progress_payload, extract_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/cloud/extract/active", tags=["115 Cloud Extract"])
+async def api_cloud_extract_active(
+    refresh: bool = Query(default=False, description="存在运行中任务时是否主动刷新上游进度"),
+    _: Dict = Depends(require_auth),
+):
+    return await asyncio.to_thread(get_active_cloud_extract_payload, refresh=refresh)
 
 
 # ── Settings & Logs ──────────────────────────────────────────────────────────

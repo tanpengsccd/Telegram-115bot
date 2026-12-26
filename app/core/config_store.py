@@ -180,7 +180,25 @@ DEFAULT_CONFIG: Dict = {
         "mask_sensitive": False,
         "token": "",
     },
+    "cloud_extract": {
+        "enabled": False,
+        "qr_app": "alipaymini",
+        "min_interval_seconds": 3,
+    },
 }
+
+VALID_CLOUD_EXTRACT_QR_APPS = ("alipaymini", "wechatmini", "tv", "qandroid", "web")
+_FORBIDDEN_CLOUD_EXTRACT_KEYS = frozenset({
+    "cookie",
+    "cookies",
+    "raw_cookie",
+    "cookie_str",
+    "uid",
+    "cid",
+    "seid",
+    "kid",
+    "secret",
+})
 
 
 def build_default_config() -> Dict:
@@ -424,6 +442,40 @@ def migrate_config_dict(raw: Optional[Dict]) -> Tuple[Dict, bool]:
         changed = True
     elif raw_mcp_token != raw_mcp_token.strip():
         mcp["token"] = raw_mcp_token.strip()
+        changed = True
+
+    # Ensure & normalize cloud_extract non-sensitive block (strictly strip any cookie/secret keys)
+    ce = merged.setdefault("cloud_extract", {})
+    if not isinstance(ce, dict):
+        ce = copy.deepcopy(build_default_config()["cloud_extract"])
+        merged["cloud_extract"] = ce
+        changed = True
+
+    for key in list(ce.keys()):
+        if str(key).strip().lower() in _FORBIDDEN_CLOUD_EXTRACT_KEYS:
+            ce.pop(key, None)
+            changed = True
+
+    norm_ce_enabled = _coerce_bool(ce.get("enabled"), False)
+    if ce.get("enabled") is not norm_ce_enabled:
+        ce["enabled"] = norm_ce_enabled
+        changed = True
+
+    raw_qr_app = str(ce.get("qr_app") or "").strip().lower()
+    if raw_qr_app not in VALID_CLOUD_EXTRACT_QR_APPS:
+        ce["qr_app"] = "alipaymini"
+        changed = True
+    elif ce.get("qr_app") != raw_qr_app:
+        ce["qr_app"] = raw_qr_app
+        changed = True
+
+    try:
+        raw_interval = int(ce.get("min_interval_seconds", 3))
+    except (TypeError, ValueError):
+        raw_interval = 3
+    norm_interval = max(1, min(60, raw_interval))
+    if ce.get("min_interval_seconds") != norm_interval or isinstance(ce.get("min_interval_seconds"), bool):
+        ce["min_interval_seconds"] = norm_interval
         changed = True
 
     # Auto-detect initialized status for existing configs / restored backups

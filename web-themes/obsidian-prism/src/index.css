@@ -552,3 +552,15 @@ html[data-reduce-motion="true"] .prism-thin-progress::after {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* Mobile bottom sheet safe height with 86vh fallback for older iOS Safari before 86dvh */
+.prism-mobile-sheet {
+  height: 86vh;
+  height: 86dvh;
+}
+
+@media (min-width: 640px) {
+  .prism-mobile-sheet {
+    height: 100%;
+  }
+}

@@ -29,6 +29,7 @@ ENV/
 .idea/
 .vscode/
 .claude/
+.stitch/
 *.swp
 *.swo
 
@@ -38,6 +39,7 @@ ENV/
 **/db.db
 *.db
 **/115_tokens.json
+**/115_cookie.json
 tmp/
 *.log
 **/qrcode.png
@@ -47,6 +49,7 @@ images/qrcode.png
 # Frontend
 web-frontend/node_modules/
 web-frontend/dist/
+web-themes/node_modules/
 
 # OS specific
 .DS_Store

@@ -14,6 +14,8 @@ import {
   RefreshCw,
   QrCode,
   Columns3,
+  Cloud,
+  FolderOpen,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { motion } from 'motion/react'
@@ -27,8 +29,13 @@ import {
   type CloudTaskItem,
   type CloudTasksResponse,
 } from '@shared/api/client'
-import type { RouteTab, SettingsSection } from '@shared/hooks/useUrlRouter'
+import {
+  scrollToSettingAnchor,
+  type RouteTab,
+  type SettingsSection,
+} from '@shared/hooks/useUrlRouter'
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
+import { SegmentedControl } from '@shared/components/SegmentedControl'
 import {
   maskLink,
   maskResourceName,
@@ -38,11 +45,42 @@ import {
 import { RefreshControlBar } from '../components/RefreshControlBar'
 import { PaginationBar } from '../components/PaginationBar'
 import { ColumnResizeHandle } from '../components/ColumnResizeHandle'
+import { CloudFilesBrowser } from '../components/CloudFilesBrowser'
 import { useColumnWidths, type ColumnWidthDef } from '../hooks/useColumnWidths'
+
+export type CloudSubView = 'tasks' | 'files'
 
 interface Props {
   onNavigate?: (tab: RouteTab, section?: SettingsSection) => void
   onTriggerQr?: () => void
+  requestedView?: { view: CloudSubView; nonce: number } | null
+}
+
+function readCloudSubViewFromLocation(): CloudSubView {
+  if (typeof window === 'undefined') return 'tasks'
+  try {
+    return new URLSearchParams(window.location.search).get('view') === 'files' ? 'files' : 'tasks'
+  } catch {
+    return 'tasks'
+  }
+}
+
+function syncCloudSubViewToUrl(view: CloudSubView) {
+  if (typeof window === 'undefined') return
+  try {
+    const url = new URL(window.location.href)
+    url.searchParams.set('tab', 'cloud')
+    if (view === 'files') {
+      url.searchParams.set('view', 'files')
+    } else {
+      url.searchParams.delete('view')
+      url.searchParams.delete('cid')
+    }
+    const nextHref = url.toString()
+    if (nextHref !== window.location.href) {
+      window.history.replaceState(window.history.state, '', nextHref)
+    }
+  } catch {}
 }
 
 type CloudColKey = 'status' | 'name' | 'progress' | 'added'
@@ -113,10 +151,37 @@ function CloudTableSkeleton() {
   )
 }
 
-export default function CloudPage({ onNavigate, onTriggerQr }: Props) {
+export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Props) {
   const { privacyMode } = usePrivacyMode()
+  const [subView, setSubView] = useState<CloudSubView>(() =>
+    requestedView?.view ?? readCloudSubViewFromLocation(),
+  )
   const initialPage = getLastCloudPage()
   const initialCache = getCachedCloudPage(initialPage)
+
+  const handleSubViewChange = (next: CloudSubView) => {
+    setSubView(next)
+    syncCloudSubViewToUrl(next)
+  }
+
+  useEffect(() => {
+    if (!requestedView) return
+    setSubView(requestedView.view)
+    syncCloudSubViewToUrl(requestedView.view)
+  }, [requestedView])
+
+  useEffect(() => {
+    const onPopState = () => {
+      setSubView(readCloudSubViewFromLocation())
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const handleOpenExtractSettings = () => {
+    onNavigate?.('settings', 'core')
+    scrollToSettingAnchor('cloud-extract-cookie')
+  }
 
   const [page, setPage] = useState(initialPage)
   const [data, setData] = useState<CloudTasksResponse | null>(initialCache)
@@ -224,10 +289,10 @@ export default function CloudPage({ onNavigate, onTriggerQr }: Props) {
   }
 
   useEffect(() => {
-    if (!getCachedCloudPage(initialPage)) {
-      void load(initialPage, false)
+    if (subView === 'tasks' && !getCachedCloudPage(page) && !data) {
+      void load(page, false)
     }
-  }, [])
+  }, [subView])
 
   const tasks = data?.tasks || []
   const visibleTasks = useMemo(() => {
@@ -438,73 +503,104 @@ export default function CloudPage({ onNavigate, onTriggerQr }: Props) {
       transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
       className="space-y-4"
     >
-      {/* Header & Safe Clear Toolbar */}
+      {/* Header + Sub-View Switcher (离线任务 | 网盘浏览与云解压) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg sm:text-xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-            115 云端离线任务
-          </h1>
-          <p className="text-xs mt-0.5 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-            总计 {data?.total_count ?? 0} 条 · 第 {data?.page ?? page} / {data?.page_count ?? 1} 页
-          </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <h1 className="text-lg sm:text-xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+              {subView === 'files' ? '115 网盘浏览与云解压' : '115 云端离线任务'}
+            </h1>
+            <p className="text-xs mt-0.5 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+              {subView === 'files'
+                ? '官方 OpenAPI 浏览网盘目录，按需预览并云端在线解压 .zip / .rar / .7z'
+                : `总计 ${data?.total_count ?? 0} 条 · 第 ${data?.page ?? page} / ${data?.page_count ?? 1} 页`}
+            </p>
+          </div>
+          <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
+            <SegmentedControl<CloudSubView>
+              ariaLabel="115 云端工作区视图切换"
+              size="sm"
+              value={subView}
+              onChange={handleSubViewChange}
+              options={[
+                { value: 'tasks', label: '离线任务', icon: <Cloud className="w-3.5 h-3.5" /> },
+                {
+                  value: 'files',
+                  label: '网盘浏览与云解压',
+                  icon: <FolderOpen className="w-3.5 h-3.5" />,
+                },
+              ]}
+            />
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={cloudUnavailable}
-            onClick={() => {
-              setBatchMode((v) => {
-                if (v) setSelected(new Set())
-                return !v
-              })
-            }}
-            className="em-coarse-target h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: batchMode ? 'var(--accent-soft)' : 'var(--bg-surface)',
-              color: batchMode ? 'var(--accent-ink)' : 'var(--text-primary)',
-              border: `1px solid ${batchMode ? 'var(--accent)' : 'var(--border-control)'}`,
-            }}
-          >
-            <ListChecks className="w-3.5 h-3.5 shrink-0" />
-            {batchMode ? '退出批量' : '批量选择'}
-          </button>
-          <button
-            type="button"
-            disabled={clearActionsDisabled}
-            onClick={() => requestClear(0)}
-            className="em-coarse-target h-8 px-2.5 rounded-lg text-xs font-medium transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: 'var(--success-soft)',
-              color: 'var(--success)',
-              border: '1px solid var(--success-border)',
-            }}
-          >
-            清空已完成
-          </button>
-          <button
-            type="button"
-            disabled={clearActionsDisabled}
-            onClick={() => requestClear(2)}
-            className="em-coarse-target h-8 px-2.5 rounded-lg text-xs font-medium transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: 'var(--warning-soft)',
-              color: 'var(--warning)',
-              border: '1px solid var(--warning-border)',
-            }}
-          >
-            清空失败
-          </button>
-          <button
-            type="button"
-            disabled={clearActionsDisabled}
-            onClick={() => requestClear(1)}
-            className="em-btn-danger em-coarse-target h-8 px-2.5 rounded-lg text-xs disabled:opacity-45"
-          >
-            清空全部记录
-          </button>
-        </div>
+        {subView === 'tasks' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={cloudUnavailable}
+              onClick={() => {
+                setBatchMode((v) => {
+                  if (v) setSelected(new Set())
+                  return !v
+                })
+              }}
+              className="em-coarse-target h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: batchMode ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                color: batchMode ? 'var(--accent-ink)' : 'var(--text-primary)',
+                border: `1px solid ${batchMode ? 'var(--accent)' : 'var(--border-control)'}`,
+              }}
+            >
+              <ListChecks className="w-3.5 h-3.5 shrink-0" />
+              {batchMode ? '退出批量' : '批量选择'}
+            </button>
+            <button
+              type="button"
+              disabled={clearActionsDisabled}
+              onClick={() => requestClear(0)}
+              className="em-coarse-target h-8 px-2.5 rounded-lg text-xs font-medium transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--success-soft)',
+                color: 'var(--success)',
+                border: '1px solid var(--success-border)',
+              }}
+            >
+              清空已完成
+            </button>
+            <button
+              type="button"
+              disabled={clearActionsDisabled}
+              onClick={() => requestClear(2)}
+              className="em-coarse-target h-8 px-2.5 rounded-lg text-xs font-medium transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--warning-soft)',
+                color: 'var(--warning)',
+                border: '1px solid var(--warning-border)',
+              }}
+            >
+              清空失败
+            </button>
+            <button
+              type="button"
+              disabled={clearActionsDisabled}
+              onClick={() => requestClear(1)}
+              className="em-btn-danger em-coarse-target h-8 px-2.5 rounded-lg text-xs disabled:opacity-45"
+            >
+              清空全部记录
+            </button>
+          </div>
+        )}
       </div>
+
+      {subView === 'files' ? (
+        <CloudFilesBrowser
+          onNavigate={onNavigate}
+          onTriggerQr={onTriggerQr}
+          onOpenExtractSettings={handleOpenExtractSettings}
+        />
+      ) : (
+        <>
 
       {/* Permanent >=12px flag=0/1/2 Safety Guardrail Note + Local Search */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -953,6 +1049,8 @@ export default function CloudPage({ onNavigate, onTriggerQr }: Props) {
         onConfirm={runConfirm}
         onCancel={() => setConfirmState(null)}
       />
+        </>
+      )}
     </motion.div>
   )
 }

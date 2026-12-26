@@ -39,7 +39,7 @@ export function ThemedCheckbox({
         onClick={() => {
           if (!disabled) onChange(!checked)
         }}
-        className="relative mt-0.5 inline-flex items-center justify-center w-[18px] h-[18px] rounded-[5px] shrink-0 transition-colors duration-150 active:scale-[0.95] disabled:cursor-not-allowed disabled:active:scale-100 after:content-[''] after:absolute after:-inset-2.5"
+        className="relative mt-0.5 inline-flex items-center justify-center w-[18px] h-[18px] rounded-[5px] shrink-0 transition-colors duration-150 active:scale-[0.95] disabled:cursor-not-allowed disabled:active:scale-100 after:content-[''] after:absolute after:-inset-[15px]"
         style={{
           backgroundColor: checked ? 'var(--accent-solid)' : 'var(--bg-subtle)',
           border: `1.5px solid ${

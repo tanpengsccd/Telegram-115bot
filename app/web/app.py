@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 import init
 from app.core.config_store import is_system_initialized
+from app.core.cloud_extract_115 import CloudExtractError
 from app.core.open_115 import RateLimitAPIError
 from app.handlers.menu_handler import BOT_VERSION
 from app.web.auth import SESSION_COOKIE_NAME, _verify_credentials, ensure_web_credentials, is_https_request
@@ -337,6 +338,24 @@ def create_web_app() -> FastAPI:
             },
         )
 
+    @app.exception_handler(CloudExtractError)
+    async def cloud_extract_exception_handler(request: Request, exc: CloudExtractError):
+        headers: Dict[str, str] = {}
+        retry_after = exc.extra.get("retry_after")
+        if exc.status_code == 429 and retry_after is not None:
+            headers["Retry-After"] = str(retry_after)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.message,
+                "error": exc.code,
+                "code": exc.code,
+                "message": exc.message,
+                **exc.extra,
+            },
+            headers=headers,
+        )
+
     @app.get("/__themes/{theme_id}/{asset_path:path}", include_in_schema=False)
     async def serve_theme_scoped_asset(theme_id: str, asset_path: str, request: Request):
         entry = resolve_theme_dir(theme_id)
@@ -366,7 +385,19 @@ def create_web_app() -> FastAPI:
             and norm_asset_rel in _ROOT_NON_SCRIPT_PWA_FILES
         )
 
-        if theme_id not in allowed_theme_ids and not is_official_public_pwa:
+        # Support direct authenticated `GET /?theme_preview=<id>` without setting any preview cookie
+        # (preserves P1-02 CSRF defense): allow same-site authenticated asset requests for installed/official
+        # themes while keeping anonymous & cross-site requests strictly blocked (403).
+        sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        is_authed_same_site_preview = (
+            sec_fetch_site != "cross-site" and _is_request_authenticated(request)
+        )
+
+        if (
+            theme_id not in allowed_theme_ids
+            and not is_official_public_pwa
+            and not is_authed_same_site_preview
+        ):
             raise HTTPException(status_code=403, detail="禁止访问未激活且未鉴权预览的皮肤资源")
 
         if not _is_allowed_scoped_theme_asset(target_file):
@@ -374,10 +405,18 @@ def create_web_app() -> FastAPI:
 
         if not os.path.isfile(target_file):
             raise HTTPException(status_code=404, detail="Theme asset not found")
+
+        private_headers: Optional[Dict[str, str]] = None
+        if theme_id != effective_id and not is_official_public_pwa:
+            private_headers = {
+                "Cache-Control": "private, no-cache",
+                "Vary": "Cookie, Authorization, X-API-Key",
+            }
         return _build_asset_file_response(
             target_file,
             asset_rel_path=asset_path,
             is_namespaced=True,
+            extra_headers=private_headers,
         )
 
     @app.get("/assets/{asset_path:path}", include_in_schema=False)

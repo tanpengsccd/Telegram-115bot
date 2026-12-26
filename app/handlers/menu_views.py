@@ -168,6 +168,7 @@ def build_help_text() -> str:
         "• <code>/status</code> - 查看账号、VIP、离线配额与重置时间、容量及已配置目录\n"
         "• <code>/tasks</code> - 统一任务队列（按状态筛选、点击查看逐条磁力明细与重试计划）\n"
         "• <code>/cloud_tasks</code> - 管理 115 官方云端磁力任务（分页、单删、批量清理）\n"
+        "• <code>/extract</code> - 115 网盘云端在线解压（浏览压缩包、折叠预览包内清单并云端解压）\n"
         "• <code>/log</code> - 导出运行日志（<code>115bot.log</code>，极简模式下也保留历史日志）\n"
         "• <code>/minimal</code> - 切换「对话极简模式」｜<code>/help</code> - 查看本说明"
     )

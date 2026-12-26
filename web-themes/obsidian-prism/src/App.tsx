@@ -28,6 +28,7 @@ import {
   ShieldCheck,
   AlertTriangle,
   RefreshCw,
+  FolderArchive,
 } from 'lucide-react'
 import { MotionConfig } from 'motion/react'
 import { Toaster, toast } from 'sonner'
@@ -55,6 +56,7 @@ import { ColorModeToggle } from './components/ColorModeToggle'
 import LoginPage from './pages/LoginPage'
 import SetupWizardPage from './pages/SetupWizardPage'
 import type { ObsidianThemeOptions } from './pages/ThemesPage'
+import type { CloudSubView } from './pages/CloudPage'
 
 // Lazy-load authenticated cockpit views so unauthenticated visitors pay zero dashboard JS cost
 const DashboardPage = lazy(() => import('./pages/DashboardPage'))
@@ -170,6 +172,11 @@ export default function App() {
   const [settingsDiscardNonce, setSettingsDiscardNonce] = useState(0)
   const [runtimePreview, setRuntimePreview] = useState(false)
   const [docsEnabled, setDocsEnabled] = useState(false)
+  const [cloudView, setCloudView] = useState<CloudSubView>(() => {
+    if (typeof window === 'undefined') return 'tasks'
+    const params = new URLSearchParams(window.location.search)
+    return params.get('tab') === 'cloud' && params.get('view') === 'files' ? 'files' : 'tasks'
+  })
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia
       ? window.matchMedia('(max-width: 767px)').matches
@@ -219,6 +226,39 @@ export default function App() {
       setSettingsTreeOpen(true)
     }
   }, [tab])
+
+  // Clean up ?view=files whenever navigating away from cloud tab & sync on browser popstate
+  useEffect(() => {
+    if (tab !== 'cloud') {
+      setCloudView('tasks')
+      try {
+        const url = new URL(window.location.href)
+        if (url.searchParams.has('view')) {
+          url.searchParams.delete('view')
+          window.history.replaceState(window.history.state, '', url.toString())
+        }
+      } catch {}
+    }
+  }, [tab])
+
+  useEffect(() => {
+    const onPopState = () => {
+      const params = new URLSearchParams(window.location.search)
+      setCloudView(params.get('tab') === 'cloud' && params.get('view') === 'files' ? 'files' : 'tasks')
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const syncCloudViewUrl = useCallback((nextView: CloudSubView) => {
+    setCloudView(nextView)
+    try {
+      const url = new URL(window.location.href)
+      if (nextView === 'files') url.searchParams.set('view', 'files')
+      else url.searchParams.delete('view')
+      window.history.replaceState(window.history.state, '', url.toString())
+    } catch {}
+  }, [])
 
   // Close flyout on Escape when collapsed rail flyout is open
   useEffect(() => {
@@ -505,10 +545,39 @@ export default function App() {
         id: 'nav-cloud',
         group: '导航页面',
         label: '115 云端离线任务',
-        breadcrumb: '115 云端',
+        breadcrumb: '115 云端 / 离线任务',
         keywords: ['cloud', '115', 'clear', '云端', '离线'],
         icon: <Cloud className="w-4 h-4" />,
-        onSelect: () => guardedNavigate('cloud'),
+        onSelect: () =>
+          guardedNavigate('cloud', undefined, false, undefined, () => {
+            syncCloudViewUrl('tasks')
+          }),
+      },
+      {
+        id: 'nav-cloud-files-extract',
+        group: '导航页面',
+        label: '网盘浏览与云端在线解压',
+        breadcrumb: '115 云端 / 网盘浏览与云解压',
+        keywords: [
+          'cloud',
+          'files',
+          'extract',
+          'unzip',
+          'archive',
+          'zip',
+          'rar',
+          '7z',
+          '网盘浏览',
+          '云端在线解压',
+          '在线解压',
+          '云解压',
+          '压缩包',
+        ],
+        icon: <FolderArchive className="w-4 h-4" />,
+        onSelect: () =>
+          guardedNavigate('cloud', undefined, false, undefined, () => {
+            syncCloudViewUrl('files')
+          }),
       },
       {
         id: 'nav-themes',
@@ -565,6 +634,27 @@ export default function App() {
         keywords: ['115', 'appid', 'open'],
         icon: <KeyRound className="w-4 h-4" />,
         onSelect: () => jumpToSetting('settings', 'core', 'app-id-115'),
+      },
+      {
+        id: 'set-cloud-extract-cookie',
+        group: '系统设置',
+        label: '115 云端解压 Cookie / 扫码通道',
+        breadcrumb: '系统设置 / 核心凭证',
+        keywords: [
+          'cookie',
+          'extract',
+          'unzip',
+          'qr',
+          'alipaymini',
+          'wechatmini',
+          'p115',
+          '云端解压',
+          '在线解压',
+          '扫码',
+          '凭证',
+        ],
+        icon: <KeyRound className="w-4 h-4" />,
+        onSelect: () => jumpToSetting('settings', 'core', 'cloud-extract-cookie'),
       },
       {
         id: 'set-mcp-service',
@@ -754,7 +844,7 @@ export default function App() {
         },
       },
     ]
-  }, [guardedNavigate, jumpToSetting, handleColorModeChange, handleTogglePrivacy, handleRequestQrAuth, privacyMode, docsEnabled])
+  }, [guardedNavigate, jumpToSetting, syncCloudViewUrl, handleColorModeChange, handleTogglePrivacy, handleRequestQrAuth, privacyMode, docsEnabled])
 
   // Breadcrumb generator synchronized with sidebar hierarchy & URL query
   const breadcrumbs = useMemo<Array<{ label: string; onClick?: () => void }>>(() => {
@@ -765,9 +855,15 @@ export default function App() {
         { label: child?.label || '常规运行' },
       ]
     }
+    if (tab === 'cloud' && cloudView === 'files') {
+      return [
+        { label: '115 云端', onClick: () => syncCloudViewUrl('tasks') },
+        { label: '网盘浏览与云解压' },
+      ]
+    }
     const found = PRIMARY_NAV.find((n) => n.id === tab)
     return [{ label: found?.label || '总览' }]
-  }, [tab, section, guardedNavigate])
+  }, [tab, section, cloudView, guardedNavigate, syncCloudViewUrl])
 
   const sidebarCollapsed = themeOptions.sidebar_collapsed
   const toasterPosition = isMobileViewport ? 'top-center' : 'bottom-right'
@@ -1331,6 +1427,8 @@ export default function App() {
               )}
               {tab === 'cloud' && (
                 <CloudPage
+                  view={cloudView}
+                  onViewChange={syncCloudViewUrl}
                   onNavigate={guardedNavigate}
                   onRequestQrAuth={handleRequestQrAuth}
                 />

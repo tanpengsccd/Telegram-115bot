@@ -25,6 +25,11 @@ DEFAULT_MCP_ALLOW_DESTRUCTIVE = False
 DEFAULT_MCP_MASK_SENSITIVE = False
 VALID_MCP_MODES = ("read_only", "full")
 
+DEFAULT_CLOUD_EXTRACT_ENABLED = False
+DEFAULT_CLOUD_EXTRACT_QR_APP = "alipaymini"
+DEFAULT_CLOUD_EXTRACT_MIN_INTERVAL = 3
+VALID_CLOUD_EXTRACT_QR_APPS = ("alipaymini", "wechatmini", "tv", "qandroid", "web")
+
 NOTIFY_TG_SETTING_KEY = "web_notify_tg_on_download"
 
 
@@ -154,4 +159,30 @@ def get_mcp_config() -> Dict:
         "allow_destructive": allow_destructive,
         "mask_sensitive": mask_sensitive,
         "token": token,
+    }
+
+
+def get_cloud_extract_config() -> Dict:
+    """Return non-sensitive `cloud_extract:` configuration from config.yaml (never includes cookies)."""
+    cfg = getattr(init, "bot_config", None) or {}
+    raw = cfg.get("cloud_extract") if isinstance(cfg, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    enabled = _parse_bool_flag(raw.get("enabled", DEFAULT_CLOUD_EXTRACT_ENABLED), DEFAULT_CLOUD_EXTRACT_ENABLED)
+    raw_app = str(raw.get("qr_app", DEFAULT_CLOUD_EXTRACT_QR_APP) or DEFAULT_CLOUD_EXTRACT_QR_APP).strip().lower()
+    qr_app = raw_app if raw_app in VALID_CLOUD_EXTRACT_QR_APPS else DEFAULT_CLOUD_EXTRACT_QR_APP
+    raw_interval = raw.get("min_interval_seconds", DEFAULT_CLOUD_EXTRACT_MIN_INTERVAL)
+    try:
+        if isinstance(raw_interval, bool):
+            interval = DEFAULT_CLOUD_EXTRACT_MIN_INTERVAL
+        else:
+            interval = max(1, min(60, int(raw_interval)))
+    except (TypeError, ValueError):
+        interval = DEFAULT_CLOUD_EXTRACT_MIN_INTERVAL
+
+    return {
+        "enabled": enabled,
+        "qr_app": qr_app,
+        "min_interval_seconds": interval,
     }

@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   AlertTriangle,
   RefreshCw,
+  FolderOpen,
 } from 'lucide-react'
 import { MotionConfig } from 'motion/react'
 import { Toaster, toast } from 'sonner'
@@ -56,6 +57,7 @@ import { ColorModeToggle } from './components/ColorModeToggle'
 import LoginPage from './pages/LoginPage'
 import SetupWizardPage from './pages/SetupWizardPage'
 import type { EmeraldDensity, EmeraldThemeOptions } from './pages/ThemesPage'
+import type { CloudSubView } from './pages/CloudPage'
 
 // Lazy-load authenticated workbench modules so unauthenticated visitors download zero admin JS
 const DashboardPage = lazy(() => import('./pages/DashboardPage'))
@@ -179,6 +181,7 @@ export default function App() {
   const [themeDisplayName, setThemeDisplayName] = useState('Emerald')
   const [cmdOpen, setCmdOpen] = useState(false)
   const [qrTriggerCount, setQrTriggerCount] = useState(0)
+  const [cloudViewTrigger, setCloudViewTrigger] = useState<{ view: CloudSubView; nonce: number } | null>(null)
   const [runtimePreview, setRuntimePreview] = useState(false)
   const [docsEnabled, setDocsEnabled] = useState(false)
 
@@ -211,10 +214,23 @@ export default function App() {
     }
   }, [])
 
-  // Reset dirty flag if user is not on settings tab
+  // Reset dirty flag if user is not on settings tab & clean cloud-only URL params when leaving cloud tab
   useEffect(() => {
     if (tab !== 'settings') {
       setSettingsDirty(false)
+    }
+    if (tab !== 'cloud') {
+      setCloudViewTrigger(null)
+      if (typeof window !== 'undefined') {
+        try {
+          const url = new URL(window.location.href)
+          if (url.searchParams.has('view') || url.searchParams.has('cid')) {
+            url.searchParams.delete('view')
+            url.searchParams.delete('cid')
+            window.history.replaceState(window.history.state, '', url.toString())
+          }
+        } catch {}
+      }
     }
   }, [tab])
 
@@ -427,6 +443,23 @@ export default function App() {
     [tab, section, settingsDirty, navigate],
   )
 
+  const openCloudSubView = useCallback(
+    (view: CloudSubView) => {
+      const leavingDirtySettings = tab === 'settings' && settingsDirty
+      const run = () => {
+        setSettingsDirty(false)
+        navigate('cloud')
+        setCloudViewTrigger((prev) => ({ view, nonce: (prev?.nonce ?? 0) + 1 }))
+      }
+      if (leavingDirtySettings) {
+        setPendingLeaveAction(() => run)
+        return
+      }
+      run()
+    },
+    [tab, settingsDirty, navigate],
+  )
+
   const handleTriggerQr = useCallback(() => {
     guardedNavigate('dashboard')
     setQrTriggerCount((c) => c + 1)
@@ -469,7 +502,29 @@ export default function App() {
         breadcrumb: '工作台 / 115 云端',
         keywords: ['cloud', '115', 'clear', '云端'],
         icon: <Cloud className="w-4 h-4" />,
-        onSelect: () => guardedNavigate('cloud'),
+        onSelect: () => openCloudSubView('tasks'),
+      },
+      {
+        id: 'nav-cloud-files',
+        group: '工作台页面',
+        label: '网盘浏览与云端在线解压',
+        breadcrumb: '工作台 / 115 云端 / 网盘浏览与云解压',
+        keywords: [
+          'cloud',
+          'files',
+          'extract',
+          'unzip',
+          'archive',
+          'zip',
+          'rar',
+          '7z',
+          '网盘浏览',
+          '云解压',
+          '在线解压',
+          '压缩包',
+        ],
+        icon: <FolderOpen className="w-4 h-4" />,
+        onSelect: () => openCloudSubView('files'),
       },
       {
         id: 'nav-themes',
@@ -524,6 +579,27 @@ export default function App() {
         keywords: ['115', 'appid', 'open'],
         icon: <KeyRound className="w-4 h-4" />,
         onSelect: () => jumpToSetting('settings', 'core', 'app-id-115'),
+      },
+      {
+        id: 'set-cloud-extract-cookie',
+        group: '系统设置',
+        label: '115 云端解压 Cookie / 扫码通道',
+        breadcrumb: '系统设置 / 核心凭证',
+        keywords: [
+          'cloud extract',
+          'cookie',
+          'qr',
+          'unzip',
+          'p115',
+          'alipaymini',
+          'wechatmini',
+          '云解压',
+          '在线解压',
+          '扫码',
+          '凭据',
+        ],
+        icon: <KeyRound className="w-4 h-4" />,
+        onSelect: () => jumpToSetting('settings', 'core', 'cloud-extract-cookie'),
       },
       {
         id: 'set-mcp-service',
@@ -737,6 +813,7 @@ export default function App() {
   }, [
     guardedNavigate,
     jumpToSetting,
+    openCloudSubView,
     handleColorModeChange,
     handleThemeOptionsChange,
     themeOptions.row_tint,
@@ -1205,7 +1282,11 @@ export default function App() {
               />
             )}
             {tab === 'cloud' && (
-              <CloudPage onNavigate={guardedNavigate} onTriggerQr={handleTriggerQr} />
+              <CloudPage
+                onNavigate={guardedNavigate}
+                onTriggerQr={handleTriggerQr}
+                requestedView={cloudViewTrigger}
+              />
             )}
             {tab === 'themes' && (
               <ThemesPage

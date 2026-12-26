@@ -26,6 +26,7 @@ def get_bot_menu():
         BotCommand("status", "查看账号、配额、容量与目录"),
         BotCommand("tasks", "查看任务队列与磁力明细"),
         BotCommand("cloud_tasks", "管理115官方云端磁力任务"),
+        BotCommand("extract", "115云端在线解压（预览后解压）"),
         BotCommand("log", "获取机器人运行日志文件"),
         BotCommand("minimal", "切换对话极简模式"),
         BotCommand("help", "完整使用说明"),
@@ -125,6 +126,7 @@ def send_start_message(version: str = "v3.2.13"):
 def _register_all_handlers(application: Application) -> None:
     from app.handlers.auth_handler import register_auth_handlers
     from app.handlers.av_download_handler import register_av_download_handlers
+    from app.handlers.cloud_extract_handler import register_cloud_extract_handlers
     from app.handlers.download_handler import register_download_handlers
     from app.handlers.menu_handler import register_fallback_handlers, register_menu_handlers
     from app.handlers.offline_task_handler import register_offline_task_handlers
@@ -136,6 +138,7 @@ def _register_all_handlers(application: Application) -> None:
     application.add_handler(TypeHandler(Update, react_on_incoming_message), group=-99)
     register_menu_handlers(application)
     register_auth_handlers(application)
+    register_cloud_extract_handlers(application)
     register_download_handlers(application)
     register_av_download_handlers(application)
     register_offline_task_handlers(application)

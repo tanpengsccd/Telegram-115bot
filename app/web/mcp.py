@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Request, Response
 
 import init
+from app.core.cloud_extract_115 import CloudExtractError
 from app.core.config_store import is_system_initialized, update_config_fields
 from app.core.open_115 import RateLimitAPIError
 from app.core.tg_bot_manager import tg_bot_manager
@@ -43,14 +44,19 @@ from app.web.services import (
     delete_cloud_task_payload,
     delete_group_payload,
     get_categories_list,
+    get_cloud_extract_push_status_payload,
     get_cloud_tasks_payload,
     get_effective_user_id,
     get_group_detail_payload,
     get_log_file_path,
     get_status_payload,
+    list_cloud_archive_entries_payload,
+    list_cloud_files_payload,
     list_unified_tasks_payload,
     parse_raw_text_payload,
+    push_cloud_extract_payload,
     retry_group_payload,
+    start_cloud_extract_payload,
     submit_download_payload,
 )
 from app.web.themes import (
@@ -372,7 +378,80 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
-    # ── Read-Write Tools (6, visible & callable only in `full` mode) ──
+    {
+        "name": "tg115_list_cloud_files",
+        "title": "浏览 115 网盘文件与识别压缩包",
+        "description": (
+            "通过官方 OpenAPI（零 Cookie 风控）分页浏览 115 网盘目录文件，自动识别 .zip/.rar/.7z 可解压压缩包"
+            "及分卷压缩包（.part1.rar/.r00/.z01/.7z.001/.zip.001 等）拦截原因。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cid": {
+                    "type": "string",
+                    "default": "0",
+                    "description": "目录 file_id（默认 0 表示根目录）",
+                },
+                "path": {
+                    "type": "string",
+                    "default": "",
+                    "description": "可选按绝对路径浏览（如 /影视/电影，传入时优先于 cid）",
+                },
+                "only_archives": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "是否仅返回压缩包条目",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 100,
+                    "description": "每页条数（1-500，默认 100）",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "分页偏移量（默认 0）",
+                },
+            },
+        },
+    },
+    {
+        "name": "tg115_preview_cloud_archive",
+        "title": "云端预览 115 压缩包内文件目录树",
+        "description": (
+            "对指定 pick_code 的网盘压缩包执行云解析预检（可选解压密码 secret）并预览包内文件与子目录树，"
+            "不执行实际解压写入；要求先在设置中启用云端在线解压并配置 115 Cookie。"
+        ),
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {
+            "type": "object",
+            "required": ["pick_code"],
+            "properties": {
+                "pick_code": {"type": "string", "description": "网盘压缩包 pick_code"},
+                "secret": {"type": "string", "default": "", "description": "可选解压密码"},
+                "path": {"type": "string", "default": "", "description": "压缩包内相对目录路径（留空查根目录）"},
+                "next_marker": {"type": "string", "default": "", "description": "分页游标"},
+                "page_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 999,
+                    "default": 200,
+                    "description": "每页返回条目数（1-999，默认 200）",
+                },
+                "skip_push": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "若已完成过预检，可传 true 直接列出包内子目录",
+                },
+            },
+        },
+    },
+    # ── Read-Write Tools (7, visible & callable only in `full` mode) ──
     {
         "name": "tg115_submit_download",
         "title": "提交 115 离线下载任务",
@@ -478,6 +557,36 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "tg115_extract_cloud_archive",
+        "title": "执行 115 网盘压缩包云端在线解压",
+        "description": (
+            "将已通过云端预检的 115 压缩包在线解压到指定网盘目录（支持 to_path 不存在时自动创建目录）；"
+            "受 MCP full 权限模式、全局单任务互斥锁、冷却间隔与操作审计严格约束。"
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        "inputSchema": {
+            "type": "object",
+            "required": ["pick_code"],
+            "properties": {
+                "pick_code": {"type": "string", "description": "压缩包 pick_code"},
+                "to_pid": {"type": "string", "default": "", "description": "目标目录 file_id（与 to_path 二选一）"},
+                "to_path": {"type": "string", "default": "", "description": "目标目录绝对路径（不存在时自动创建）"},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选指定解压的文件列表（省略则全部解压）",
+                },
+                "dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选指定解压的目录列表",
+                },
+                "dirname": {"type": "string", "default": "", "description": "可选包内相对子目录"},
+                "archive_name": {"type": "string", "default": "", "description": "可选压缩包文件名（用于审计展示）"},
+            },
+        },
+    },
 ]
 
 _MCP_TOOLS_BY_NAME: Dict[str, Dict[str, Any]] = {t["name"]: t for t in MCP_TOOLS}
@@ -496,7 +605,16 @@ _TASK_STATUS_FILTER_MAP = {
 _SECRET_KEYS_PATTERN = (
     r"bot_token|access_token|refresh_token|api_key|web_api_key|x-api-key|"
     r"password_hash|password|passwd|pwd|rpc_secret|session_secret|"
-    r"tg_api_hash|mcp_token|token|code_verifier|tg115_session"
+    r"tg_api_hash|mcp_token|token|code_verifier|tg115_session|"
+    r"115_cookie|raw_cookie|cookie_str|cookies|cookie|seid|kid|secret"
+)
+_P115_COOKIE_UID_RE = re.compile(
+    r'(["\']?\bUID["\']?\s*(?:=|:)\s*["\']?)\d+_[A-Za-z0-9]{1,4}_\d+(["\']?)',
+    re.IGNORECASE,
+)
+_P115_COOKIE_CID_RE = re.compile(
+    r'(["\']?\b(?:CID|SEID|KID)["\']?\s*(?:=|:)\s*["\']?)[A-Za-z0-9_-]{8,}(["\']?)',
+    re.IGNORECASE,
 )
 _SECRET_JSON_RE = re.compile(
     rf"""(["'](?:{_SECRET_KEYS_PATTERN})["']\s*:\s*)"""
@@ -560,13 +678,15 @@ _MEDIA_FILENAME_RE = re.compile(
 
 
 def redact_log_secrets(line: str) -> str:
-    """Always redact secrets/tokens/passwords from log text regardless of `mask_sensitive`."""
+    """Always redact secrets/tokens/passwords/115 Cookies from log text regardless of `mask_sensitive`."""
     s = str(line or "")
     s = _BEARER_RE.sub(r"\1[REDACTED]", s)
     s = _BASIC_AUTH_RE.sub(r"\1[REDACTED]", s)
     s = _T115_TOKEN_RE.sub("[REDACTED_TOKEN]", s)
     s = _PBKDF2_RE.sub("[REDACTED_HASH]", s)
     s = _TG_BOT_TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", s)
+    s = _P115_COOKIE_UID_RE.sub(r"\1[REDACTED]\2", s)
+    s = _P115_COOKIE_CID_RE.sub(r"\1[REDACTED]\2", s)
     s = _SECRET_JSON_RE.sub(r'\1"[REDACTED]"', s)
     s = _SECRET_KV_RE.sub(r"\1[REDACTED]", s)
     s = _SECRET_CN_RE.sub(r"\1[REDACTED]", s)
@@ -723,6 +843,30 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
         )
 
     elif tool_name == "tg115_retry_task_group":
+        if masked.get("message"):
+            masked["message"] = redact_log_privacy(str(masked["message"]))
+
+    elif tool_name == "tg115_list_cloud_files":
+        masked["path"] = _mask_path(masked.get("path"))
+        for item in masked.get("items") or []:
+            if isinstance(item, dict):
+                item["name"] = _mask_non_empty(item.get("name"), "[MASKED_FILE]")
+                item["pick_code"] = _mask_non_empty(item.get("pick_code"), "[MASKED_PC]")
+
+    elif tool_name == "tg115_preview_cloud_archive":
+        masked["pick_code"] = _mask_non_empty(masked.get("pick_code"), "[MASKED_PC]")
+        masked["path"] = _mask_path(masked.get("path"))
+        if masked.get("message"):
+            masked["message"] = redact_log_privacy(str(masked["message"]))
+        for entry in masked.get("entries") or []:
+            if isinstance(entry, dict):
+                entry["name"] = _mask_non_empty(entry.get("name"), "[MASKED_ENTRY]")
+                entry["path"] = _mask_path(entry.get("path"))
+
+    elif tool_name == "tg115_extract_cloud_archive":
+        masked["pick_code"] = _mask_non_empty(masked.get("pick_code"), "[MASKED_PC]")
+        masked["archive_name"] = _mask_non_empty(masked.get("archive_name"), "[MASKED_ARCHIVE]")
+        masked["target_path"] = _mask_path(masked.get("target_path"))
         if masked.get("message"):
             masked["message"] = redact_log_privacy(str(masked["message"]))
 
@@ -1031,6 +1175,78 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
             raise McpToolError("invalid_params", "参数 keyword 必须为字符串")
         payload = _read_recent_logs_sanitized(lines, raw_kw or "", mask_sensitive=mask_sensitive)
 
+    elif tool_name == "tg115_list_cloud_files":
+        raw_cid = args.get("cid", "0")
+        if raw_cid is not None and not isinstance(raw_cid, (str, int)):
+            raise McpToolError("invalid_params", "参数 cid 必须为字符串或整数")
+        raw_path = args.get("path", "")
+        if raw_path is not None and not isinstance(raw_path, str):
+            raise McpToolError("invalid_params", "参数 path 必须为字符串")
+        raw_only_arch = args.get("only_archives", False)
+        if not isinstance(raw_only_arch, bool):
+            raise McpToolError("invalid_params", "参数 only_archives 必须为布尔值")
+        limit = _parse_int_arg(args, "limit", 100, min_val=1, max_val=500)
+        offset = _parse_int_arg(args, "offset", 0, min_val=0, max_val=100000)
+        payload = list_cloud_files_payload(
+            cid=str(raw_cid if raw_cid is not None else "0"),
+            path=raw_path or "",
+            only_archives=raw_only_arch,
+            limit=limit,
+            offset=offset,
+        )
+
+    elif tool_name == "tg115_preview_cloud_archive":
+        pick_code = _require_non_empty_str(args, "pick_code")
+        raw_secret = args.get("secret", "")
+        if raw_secret is not None and not isinstance(raw_secret, str):
+            raise McpToolError("invalid_params", "参数 secret 必须为字符串")
+        raw_path = args.get("path", "")
+        if raw_path is not None and not isinstance(raw_path, str):
+            raise McpToolError("invalid_params", "参数 path 必须为字符串")
+        raw_marker = args.get("next_marker", "")
+        if raw_marker is not None and not isinstance(raw_marker, str):
+            raise McpToolError("invalid_params", "参数 next_marker 必须为字符串")
+        page_count = _parse_int_arg(args, "page_count", 200, min_val=1, max_val=999)
+        raw_skip_push = args.get("skip_push", False)
+        if not isinstance(raw_skip_push, bool):
+            raise McpToolError("invalid_params", "参数 skip_push 必须为布尔值")
+
+        push_status = None
+        if not raw_skip_push:
+            push_status = push_cloud_extract_payload(pick_code=pick_code, secret=raw_secret or "")
+            if not push_status.get("ready") and push_status.get("status") == "running":
+                for _ in range(3):
+                    time.sleep(0.5)
+                    push_status = get_cloud_extract_push_status_payload(pick_code)
+                    if push_status.get("ready") or push_status.get("status") in ("need_password", "failed"):
+                        break
+            if not push_status.get("ready"):
+                payload = {
+                    **push_status,
+                    "path": raw_path or "",
+                    "entries": [],
+                    "total_returned": 0,
+                    "has_more": False,
+                }
+            else:
+                listing = list_cloud_archive_entries_payload(
+                    pick_code=pick_code,
+                    path=raw_path or "",
+                    next_marker=raw_marker or "",
+                    page_count=page_count,
+                )
+                payload = {
+                    **listing,
+                    "push_status": push_status,
+                }
+        else:
+            payload = list_cloud_archive_entries_payload(
+                pick_code=pick_code,
+                path=raw_path or "",
+                next_marker=raw_marker or "",
+                page_count=page_count,
+            )
+
     elif tool_name == "tg115_submit_download":
         raw_text = args.get("raw_text")
         links = args.get("links")
@@ -1146,6 +1362,38 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
             status="ok",
         )
         payload = res
+
+    elif tool_name == "tg115_extract_cloud_archive":
+        pick_code = _require_non_empty_str(args, "pick_code")
+        to_pid = args.get("to_pid", "")
+        to_path = args.get("to_path", "")
+        if to_pid is not None and not isinstance(to_pid, (str, int)):
+            raise McpToolError("invalid_params", "参数 to_pid 必须为字符串或整数")
+        if to_path is not None and not isinstance(to_path, str):
+            raise McpToolError("invalid_params", "参数 to_path 必须为字符串")
+        files = args.get("files")
+        if files is not None and (not isinstance(files, list) or not all(isinstance(x, str) for x in files)):
+            raise McpToolError("invalid_params", "参数 files 必须为字符串数组")
+        dirs = args.get("dirs")
+        if dirs is not None and (not isinstance(dirs, list) or not all(isinstance(x, str) for x in dirs)):
+            raise McpToolError("invalid_params", "参数 dirs 必须为字符串数组")
+        dirname = args.get("dirname", "")
+        if dirname is not None and not isinstance(dirname, str):
+            raise McpToolError("invalid_params", "参数 dirname 必须为字符串")
+        archive_name = args.get("archive_name", "")
+        if archive_name is not None and not isinstance(archive_name, str):
+            raise McpToolError("invalid_params", "参数 archive_name 必须为字符串")
+
+        payload = start_cloud_extract_payload(
+            pick_code=pick_code,
+            to_pid=str(to_pid or ""),
+            to_path=to_path or "",
+            files=files,
+            dirs=dirs,
+            dirname=dirname or "",
+            archive_name=archive_name or "",
+            source="MCP",
+        )
 
     else:
         raise McpToolError("unknown_tool", f"未知 MCP 工具: {tool_name}")
@@ -1341,6 +1589,8 @@ async def _handle_single_rpc_message(
             ), None
         except RateLimitAPIError as e:
             err_payload = {"error": "rate_limited", "code": e.code, "message": str(e)}
+        except CloudExtractError as e:
+            err_payload = {"error": e.code, "message": e.message}
         except McpToolError as e:
             err_payload = {"error": e.code, "message": e.message}
         except (ThemeNotFoundError, ThemeProtectionError) as e:

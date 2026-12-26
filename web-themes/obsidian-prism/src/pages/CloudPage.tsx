@@ -13,6 +13,8 @@ import {
   RefreshCw,
   QrCode,
   ShieldCheck,
+  Cloud,
+  FolderArchive,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { motion } from 'motion/react'
@@ -25,8 +27,14 @@ import {
   type ClearCloudFlag,
   type CloudTasksResponse,
 } from '@shared/api/client'
-import type { RouteTab, SettingsSection, TaskFilter } from '@shared/hooks/useUrlRouter'
+import {
+  scrollToSettingAnchor,
+  type RouteTab,
+  type SettingsSection,
+  type TaskFilter,
+} from '@shared/hooks/useUrlRouter'
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
+import { SegmentedControl } from '@shared/components/SegmentedControl'
 import {
   maskLink,
   maskResourceName,
@@ -35,8 +43,13 @@ import {
 } from '@shared/hooks/usePrivacyMode'
 import { RefreshControlBar } from '../components/RefreshControlBar'
 import { PaginationBar } from '../components/PaginationBar'
+import { CloudFilesBrowser } from '../components/CloudFilesBrowser'
+
+export type CloudSubView = 'tasks' | 'files'
 
 interface Props {
+  view?: CloudSubView
+  onViewChange?: (next: CloudSubView) => void
   onNavigate?: (
     tab: RouteTab,
     section?: SettingsSection,
@@ -56,8 +69,32 @@ interface CloudConfirmAction {
   run: () => Promise<void>
 }
 
-export default function CloudPage({ onNavigate, onRequestQrAuth }: Props) {
+export default function CloudPage({ view, onViewChange, onNavigate, onRequestQrAuth }: Props) {
   const { privacyMode } = usePrivacyMode()
+  const [localView, setLocalView] = useState<CloudSubView>(() => {
+    if (view) return view
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('view') === 'files' ? 'files' : 'tasks'
+    }
+    return 'tasks'
+  })
+  const activeView: CloudSubView = view ?? localView
+
+  const handleSubViewChange = (next: CloudSubView) => {
+    if (next === activeView) return
+    if (onViewChange) {
+      onViewChange(next)
+      return
+    }
+    setLocalView(next)
+    try {
+      const url = new URL(window.location.href)
+      if (next === 'files') url.searchParams.set('view', 'files')
+      else url.searchParams.delete('view')
+      window.history.replaceState(window.history.state, '', url.toString())
+    } catch {}
+  }
+
   const initialPage = getLastCloudPage()
   const initialCache = getCachedCloudPage(initialPage)
 
@@ -145,10 +182,17 @@ export default function CloudPage({ onNavigate, onRequestQrAuth }: Props) {
   }
 
   useEffect(() => {
-    if (!getCachedCloudPage(initialPage)) {
-      void load(initialPage, false)
+    if (activeView === 'tasks' && !getCachedCloudPage(page) && !data) {
+      void load(page, false)
     }
-  }, [])
+  }, [activeView])
+
+  const handleOpenCookieSettings = () => {
+    if (onNavigate) {
+      onNavigate('settings', 'core')
+    }
+    scrollToSettingAnchor('cloud-extract-cookie')
+  }
 
   const tasks = data?.tasks || []
   const filteredTasks = useMemo(() => {
@@ -355,74 +399,99 @@ export default function CloudPage({ onNavigate, onRequestQrAuth }: Props) {
       transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
       className="space-y-5"
     >
-      {/* Header & Safe Clear Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
-            115 云端任务
-          </h1>
-          <p className="text-xs mt-1 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-            总计 {data?.total_count ?? 0} 条 · 第 {data?.page ?? page} / {data?.page_count ?? 1} 页
-          </p>
+      {/* Header, Sub-View Switcher & Safe Clear Actions */}
+      <div className="flex flex-col gap-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+              {activeView === 'files' ? '网盘浏览与云解压' : '115 云端任务'}
+            </h1>
+            <p className="text-xs mt-1 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+              {activeView === 'files'
+                ? '官方 OpenAPI 只读浏览网盘文件，按需启用 Cookie 通道在线预览并解压 .zip / .rar / .7z'
+                : `总计 ${data?.total_count ?? 0} 条 · 第 ${data?.page ?? page} / ${data?.page_count ?? 1} 页`}
+            </p>
+          </div>
+
+          <SegmentedControl<CloudSubView>
+            ariaLabel="115 云端子视图切换"
+            size="sm"
+            value={activeView}
+            onChange={handleSubViewChange}
+            options={[
+              { value: 'tasks', label: '离线任务', icon: <Cloud className="w-3.5 h-3.5" /> },
+              { value: 'files', label: '网盘浏览与云解压', icon: <FolderArchive className="w-3.5 h-3.5" /> },
+            ]}
+          />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isUnavailable || tasks.length === 0}
-            onClick={() => {
-              setBatchMode((v) => {
-                if (v) setSelected(new Set())
-                return !v
-              })
-            }}
-            className="h-8 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: batchMode ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-              color: batchMode ? 'var(--accent)' : 'var(--text-primary)',
-              border: `1px solid ${batchMode ? 'var(--accent-border)' : 'var(--border-control)'}`,
-            }}
-          >
-            <ListChecks className="w-3.5 h-3.5" />
-            {batchMode ? '退出批量' : '批量选择'}
-          </button>
-          {/* Neutral secondary button for Clear Completed (no misleading green background) */}
-          <button
-            type="button"
-            disabled={isUnavailable || loading}
-            onClick={() => requestClear(0)}
-            className="prism-btn-secondary h-8 px-3 rounded-xl text-xs disabled:opacity-45"
-          >
-            清空已完成
-          </button>
-          <button
-            type="button"
-            disabled={isUnavailable || loading}
-            onClick={() => requestClear(2)}
-            className="h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: 'var(--warning-soft)',
-              color: 'var(--warning)',
-              border: '1px solid var(--warning-border)',
-            }}
-          >
-            清空失败
-          </button>
-          <button
-            type="button"
-            disabled={isUnavailable || loading}
-            onClick={() => requestClear(1)}
-            className="h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: 'var(--danger-soft)',
-              color: 'var(--danger)',
-              border: '1px solid var(--danger-border)',
-            }}
-          >
-            清空全部记录
-          </button>
-        </div>
+        {activeView === 'tasks' && (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={isUnavailable || tasks.length === 0}
+              onClick={() => {
+                setBatchMode((v) => {
+                  if (v) setSelected(new Set())
+                  return !v
+                })
+              }}
+              className="h-8 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-[background-color,color,transform] duration-150 active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: batchMode ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                color: batchMode ? 'var(--accent)' : 'var(--text-primary)',
+                border: `1px solid ${batchMode ? 'var(--accent-border)' : 'var(--border-control)'}`,
+              }}
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              {batchMode ? '退出批量' : '批量选择'}
+            </button>
+            {/* Neutral secondary button for Clear Completed (no misleading green background) */}
+            <button
+              type="button"
+              disabled={isUnavailable || loading}
+              onClick={() => requestClear(0)}
+              className="prism-btn-secondary h-8 px-3 rounded-xl text-xs disabled:opacity-45"
+            >
+              清空已完成
+            </button>
+            <button
+              type="button"
+              disabled={isUnavailable || loading}
+              onClick={() => requestClear(2)}
+              className="h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--warning-soft)',
+                color: 'var(--warning)',
+                border: '1px solid var(--warning-border)',
+              }}
+            >
+              清空失败
+            </button>
+            <button
+              type="button"
+              disabled={isUnavailable || loading}
+              onClick={() => requestClear(1)}
+              className="h-8 px-3 rounded-xl text-xs font-medium cursor-pointer transition-transform active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--danger-soft)',
+                color: 'var(--danger)',
+                border: '1px solid var(--danger-border)',
+              }}
+            >
+              清空全部记录
+            </button>
+          </div>
+        )}
       </div>
+
+      {activeView === 'files' ? (
+        <CloudFilesBrowser
+          onOpenCookieSettings={handleOpenCookieSettings}
+          onRequestQrAuth={onRequestQrAuth}
+        />
+      ) : (
+        <>
 
       {/* Permanent >=12px Safe Flag Guardrail Explanation */}
       <div
@@ -807,6 +876,8 @@ export default function CloudPage({ onNavigate, onRequestQrAuth }: Props) {
         onConfirm={runConfirm}
         onCancel={() => setConfirmState(null)}
       />
+        </>
+      )}
     </motion.div>
   )
 }

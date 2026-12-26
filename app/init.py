@@ -115,6 +115,7 @@ STRATEGY_FILE = os.path.join(CONFIG, "crawling_strategy.yaml")
 TG_SESSION_FILE = os.path.join(CONFIG, "user_session.session")
 DB_FILE = os.path.join(CONFIG, "db.db")
 TOKEN_FILE = os.path.join(CONFIG, "115_tokens.json")
+COOKIE_FILE = os.path.join(CONFIG, "115_cookie.json")
 
 # 运行日志独立存放在 TEMP 目录（不污染 config/ 持久用户数据目录）
 LOG_FILE = os.path.join(TEMP, "115bot.log")

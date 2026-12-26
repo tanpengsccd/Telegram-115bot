@@ -65,6 +65,7 @@ import {
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { EmeraldSwitch } from '../components/EmeraldSwitch'
+import { CloudExtractCookieCard } from '../components/CloudExtractCookieCard'
 
 interface Props {
   section: SettingsSection
@@ -80,7 +81,7 @@ const SECTION_META: Record<SettingsSection, { title: string; subtitle: string }>
   },
   core: {
     title: '核心凭证与目录',
-    subtitle: 'Telegram 机器人热启停、115 AppID、MCP 服务接入与分类下载目录映射',
+    subtitle: 'Telegram 机器人热启停、115 AppID、115 云端在线解压 Cookie 通道、MCP 服务与分类目录映射',
   },
   media: {
     title: '媒体与清理',
@@ -1186,6 +1187,9 @@ export default function SettingsPage({
               </section>
             </>
           )}
+
+          {/* 115 Cloud Online Extract Optional Cookie & QR Channel */}
+          <CloudExtractCookieCard />
 
           {/* MCP Service Integration & Policy Management Panel */}
           <McpSettingsCard scrollMarginClassName="scroll-mt-28" />
