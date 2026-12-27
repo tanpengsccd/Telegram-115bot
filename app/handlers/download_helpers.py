@@ -2,14 +2,17 @@
 """Shared helpers, filters, path/folder sanitizers, STRM/Emby integration, and pending_tasks TTL store."""
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
-from typing import Tuple
+from typing import Dict, Optional, Tuple
+import uuid
 
 import requests
 from telegram.ext import filters
@@ -485,8 +488,68 @@ def _build_quota_summary_lines(link_count: int) -> Tuple[str, str]:
     return quota_info_text, quota_warning
 
 
+class StrmDirTreeLockManager:
+    """
+    Directory-tree mutex shared by `/sync` and `create_strm_file`.
+    Two resolved paths conflict if they are equal or one is an ancestor of the other.
+    Locks are acquired/released by the exact thread performing disk I/O.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._active: Dict[str, Tuple[Path, int]] = {}
+
+    @staticmethod
+    def _paths_overlap(a: Path, b: Path) -> bool:
+        return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+    def _has_conflict_locked(self, resolved: Path) -> bool:
+        for active_path, _ in self._active.values():
+            if self._paths_overlap(resolved, active_path):
+                return True
+        return False
+
+    def has_conflict(self, target_dir: Path) -> bool:
+        resolved = Path(target_dir).resolve()
+        with self._cond:
+            return self._has_conflict_locked(resolved)
+
+    def acquire(self, target_dir: Path, *, blocking: bool = True) -> Optional[str]:
+        resolved = Path(target_dir).resolve()
+        tid = threading.get_ident()
+        with self._cond:
+            while self._has_conflict_locked(resolved):
+                if not blocking:
+                    return None
+                self._cond.wait()
+            token = uuid.uuid4().hex
+            self._active[token] = (resolved, tid)
+            return token
+
+    def release(self, token: Optional[str]) -> None:
+        if not token:
+            return
+        with self._cond:
+            removed = self._active.pop(token, None)
+            if removed is not None:
+                self._cond.notify_all()
+
+    @contextmanager
+    def lock(self, target_dir: Path, *, blocking: bool = True):
+        token = self.acquire(target_dir, blocking=blocking)
+        if token is None:
+            raise BlockingIOError(f"STRM 目录树正在被其他任务占用: {target_dir}")
+        try:
+            yield token
+        finally:
+            self.release(token)
+
+
+STRM_TREE_LOCK_MANAGER = StrmDirTreeLockManager()
+
+
 def create_strm_file(new_name, file_list):
-    """安全创建 .strm 软链文件，严格校验解析路径位于 strm_root 与 mount_root 之下防路径穿越。"""
+    """安全创建 .strm 软链文件，严格校验解析路径位于 strm_root 与 mount_root 之下并持目录树锁防与 /sync 竞态。"""
     cfg = init.bot_config or {}
     if not cfg.get("create_strm", False):
         return
@@ -512,25 +575,26 @@ def create_strm_file(new_name, file_list):
             init.logger.warn(f"拒绝越界 strm 目标路径: strm_path={strm_path}, root={strm_root}")
             return
 
-        for raw_file in (file_list or []):
-            rel_file_str = str(raw_file or "").replace("\\", "/").lstrip("/")
-            if not rel_file_str:
-                continue
-            rel_file = Path(rel_file_str)
-            if rel_file.is_absolute() or ".." in rel_file.parts or not rel_file.name:
-                init.logger.warn(f"跳过非法文件名（防路径穿越）: {raw_file!r}")
-                continue
+        with STRM_TREE_LOCK_MANAGER.lock(strm_path, blocking=True):
+            for raw_file in (file_list or []):
+                rel_file_str = str(raw_file or "").replace("\\", "/").lstrip("/")
+                if not rel_file_str:
+                    continue
+                rel_file = Path(rel_file_str)
+                if rel_file.is_absolute() or ".." in rel_file.parts or not rel_file.name:
+                    init.logger.warn(f"跳过非法文件名（防路径穿越）: {raw_file!r}")
+                    continue
 
-            target_file = (strm_path / rel_file.parent / (rel_file.stem + ".strm")).resolve()
-            mkv_file = (cd2_mount_path / rel_file).resolve()
-            if not target_file.is_relative_to(strm_root) or not mkv_file.is_relative_to(cd2_mount_root):
-                init.logger.warn(f"跳过越界 strm 文件写入: {target_file}")
-                continue
+                target_file = (strm_path / rel_file.parent / (rel_file.stem + ".strm")).resolve()
+                mkv_file = (cd2_mount_path / rel_file).resolve()
+                if not target_file.is_relative_to(strm_root) or not mkv_file.is_relative_to(cd2_mount_root):
+                    init.logger.warn(f"跳过越界 strm 文件写入: {target_file}")
+                    continue
 
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            with target_file.open("w", encoding="utf-8") as f:
-                f.write(str(mkv_file))
-                init.logger.info(f"strm文件创建成功，{target_file} -> {mkv_file}")
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                with target_file.open("w", encoding="utf-8") as f:
+                    f.write(str(mkv_file))
+                    init.logger.info(f"strm文件创建成功，{target_file} -> {mkv_file}")
     except Exception as e:
         init.logger.info(f"Error creating .strm files: {e}")
 

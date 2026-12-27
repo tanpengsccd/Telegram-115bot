@@ -126,24 +126,20 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 
 def create_logger():
     """
-    创建全局日志对象
+    创建全局日志对象（对 None、非字符串或非法 log_level 安全兜底回退 'info' 并告警）
     :return:
     """
     global logger
     import logging
-    from typing import Dict
-    # 日志级别映射字典
-    LOG_LEVEL_MAP: Dict[str, int] = {
-        'debug': logging.DEBUG,
-        'info': logging.INFO,
-        'warning': logging.WARNING,
-        'error': logging.ERROR,
-        'critical': logging.CRITICAL
-    }
-    log_level = bot_config.get('log_level', 'info').lower()
-    log_level = LOG_LEVEL_MAP.get(log_level, logging.INFO)
+    from app.utils.logger import resolve_log_level
+
+    cfg = bot_config if isinstance(bot_config, dict) else {}
+    raw_level = cfg.get('log_level', 'info') if 'log_level' in cfg else 'info'
+    log_level, warn_msg = resolve_log_level(raw_level, default=logging.INFO)
     # 全局日志实例，输出到命令行和文件
     logger = Logger(level=log_level, debug_model=debug_mode)
+    if warn_msg:
+        logger.warn(warn_msg)
     logger.info("Logger init success!")
 
 
@@ -393,6 +389,15 @@ def init_db():
     except Exception as e:
         if logger:
             logger.warn(f"迁移旧版重试记录失败: {e}")
+
+    # 启动期扫描进程异常退出遗留的孤立 pending 子项（若 115 客户端已就绪则立即核对云端状态恢复）
+    try:
+        if openapi_115 is not None:
+            from app.core.batch_task_retry import recover_orphaned_pending_tasks
+            recover_orphaned_pending_tasks(startup=True)
+    except Exception as e:
+        if logger:
+            logger.warn(f"启动恢复孤立 pending 任务失败: {e}")
 
     # 仅在旧版本（old_ver < CONFIG_VERSION）且迁移标记未完成时执行一次同步，确立 config.yaml 为单真源
     if os.path.exists(CONFIG_FILE) and is_config_in_active_data_dir():

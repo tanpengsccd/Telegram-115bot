@@ -91,14 +91,14 @@ def test_targeted_offline_paging_and_cache():
         1: {
             "page_count": 30,
             "tasks": [
-                {"url": "magnet:?xt=urn:btih:111", "name": "A", "status": 2, "percentDone": 100, "info_hash": "h1"},
-                {"url": "magnet:?xt=urn:btih:222", "name": "B", "status": 1, "percentDone": 50, "info_hash": "h2"},
+                {"url": "magnet:?xt=urn:btih:111", "name": "A", "status": 2, "percentDone": 100, "info_hash": "111"},
+                {"url": "magnet:?xt=urn:btih:222", "name": "B", "status": 1, "percentDone": 50, "info_hash": "222"},
             ],
         },
         2: {
             "page_count": 30,
             "tasks": [
-                {"url": "magnet:?xt=urn:btih:333", "name": "C", "status": 2, "percentDone": 100, "info_hash": "h3"},
+                {"url": "magnet:?xt=urn:btih:333", "name": "C", "status": 2, "percentDone": 100, "info_hash": "333"},
             ],
         },
         3: {"page_count": 30, "tasks": []},
@@ -140,11 +140,14 @@ def test_batch_completion_single_deduped_notice_and_error_doc():
     # Case A: 2 links, both succeed -> exactly 1 quoted text notice, 0 legacy progress messages, 0 full get_offline_tasks calls
     fake_115 = MagicMock()
     fake_115.offline_download_specify_path_batch.return_value = True
-    fake_115.get_file_info.return_value = {"file_id": "cid_1"}
+    fake_115.get_file_info.return_value = {"file_id": "1001"}
     fake_115.get_file_list.return_value = []
-    fake_115.get_offline_tasks_for_links.return_value = [
-        {"url": "magnet:?xt=urn:btih:aaa", "name": "A.mp4", "status": 2, "percentDone": 100, "info_hash": "ha"},
-        {"url": "magnet:?xt=urn:btih:bbb", "name": "B.mp4", "status": 2, "percentDone": 100, "info_hash": "hb"},
+    fake_115.get_offline_tasks_for_links.side_effect = [
+        [],
+        [
+            {"url": "magnet:?xt=urn:btih:aaa", "name": "A.mp4", "status": 2, "percentDone": 100, "info_hash": "aaa"},
+            {"url": "magnet:?xt=urn:btih:bbb", "name": "B.mp4", "status": 2, "percentDone": 100, "info_hash": "bbb"},
+        ],
     ]
     fake_115.batch_process_downloads.return_value = {
         "A.mp4": {"path": "/dl/test/A.mp4", "files": ["A.mp4"]},
@@ -156,6 +159,7 @@ def test_batch_completion_single_deduped_notice_and_error_doc():
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_ok") as mock_create_grp, \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status"), \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.core.batch_task_manager.generate_magnet_txt_file", return_value=True), \
@@ -166,7 +170,7 @@ def test_batch_completion_single_deduped_notice_and_error_doc():
         )
 
     fake_115.get_offline_tasks.assert_not_called()
-    assert fake_115.get_offline_tasks_for_links.call_count == 1
+    assert fake_115.get_offline_tasks_for_links.call_count == 2  # 1 pre-submit snapshot + 1 poll
     assert mock_create_grp.call_args.kwargs["origin_message_id"] == 555
     assert mock_create_grp.call_args.kwargs["chat_id"] == 100
     assert mock_queue.call_count == 1
@@ -178,15 +182,19 @@ def test_batch_completion_single_deduped_notice_and_error_doc():
     # Case B: 7 links, all fail -> merged into 1 single send_document_via_bot with reply_to_message_id=666, 0 duplicate text notice
     links_fail = [{"link": f"magnet:?xt=urn:btih:{i:040x}"} for i in range(1, 8)]
     fake_115.get_offline_tasks_for_links.reset_mock()
-    fake_115.get_offline_tasks_for_links.return_value = [
-        {"url": item["link"], "name": f"F{i}", "status": -1, "percentDone": 0, "info_hash": f"hf{i}"}
-        for i, item in enumerate(links_fail, 1)
+    fake_115.get_offline_tasks_for_links.side_effect = [
+        [],
+        [
+            {"url": item["link"], "name": f"F{i}", "status": -1, "percentDone": 0, "info_hash": f"{i:040x}"}
+            for i, item in enumerate(links_fail, 1)
+        ],
     ]
     fake_115.batch_process_downloads.return_value = {}
 
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_fail"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status"), \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.core.batch_task_manager.generate_magnet_txt_file", return_value=True), \
@@ -402,7 +410,7 @@ def test_exponential_retry_doubling_until_cap():
         gid2 = btm.create_single_retry_group("", "magnet:?xt=urn:btih:4444444444444444444444444444444444444444", "/dl", chat_id=100, origin_message_id=654)
         fake_115.get_offline_tasks_for_links.return_value = [
             {"url": "magnet:?xt=urn:btih:4444444444444444444444444444444444444444", "name": "Got.mp4",
-             "status": 2, "percentDone": 100, "info_hash": "h4"},
+             "status": 2, "percentDone": 100, "info_hash": "4444444444444444444444444444444444444444"},
         ]
         with patch("app.core.batch_task_retry.time.sleep"), \
              patch("app.core.batch_task_retry.add_task_to_queue") as mock_q2:

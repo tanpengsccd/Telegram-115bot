@@ -1,288 +1,112 @@
 <div align="center">
-    <h1>115Bot - Telegram Bot</h1>
-    <p>English | <a href="./README.md">[简体中文]</a></p>
+
+# Telegram-115Bot
+
+**Full-Stack 115 Open Platform Assistant · Telegram Bot + Dual-Theme Web Console (PWA) + 25-Tool Native MCP Server**
+
+<sub>Evolved and security-hardened from <a href="https://github.com/qiqiandfei/Telegram-115bot">qiqiandfei/Telegram-115bot</a> — sincere thanks to the upstream author</sub>
+
+[![Python](https://img.shields.io/badge/Python-3.12%2B%20%7C%203.13-3776AB?style=flat-square&logo=python&logoColor=white)](docs/DEPLOY.md)
+[![115 OpenAPI](https://img.shields.io/badge/115-OpenAPI%20%2B%20Cloud%20Extract-10B981?style=flat-square)](docs/GUIDE.md)
+[![MCP Tools](https://img.shields.io/badge/MCP-25%20Native%20Tools-06B6D4?style=flat-square)](docs/AI-MCP.md)
+[![Web UI](https://img.shields.io/badge/Web%20UI-Dual%20Theme%20PWA-6366F1?style=flat-square)](THEME_DEVELOP.md)
+[![License](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)](LICENSE)
+
+[简体中文](README.md) · [Deployment](docs/DEPLOY.md) · [AI / MCP (25 Tools)](docs/AI-MCP.md) · [User Guide](docs/GUIDE.md) · [Architecture](docs/ARCHITECTURE.md)
+
 </div>
 
-A Python-based Telegram bot for managing and controlling 115 Network Disk, supporting offline downloads, video uploads, directory synchronization, and more.
+![Telegram-115Bot Dark and Light Dual-Theme Overview](docs/screenshots/hero-dual-theme.png)
+<p align="center"><sub>Obsidian Prism (Dark Left / Light Right) · Two-tier cache, manual-default refresh, full-site privacy masking</sub></p>
 
-## Tg group
+> [!NOTE]
+> This fork expands the original Telegram bot into a unified **Telegram Bot + Web PWA Console + Native MCP/REST API** suite. Two official themes (`Obsidian Prism` and `Emerald Command`) are bundled and verified; third-party themes can adapt to the latest file-parse and cloud-extract APIs via [THEME_DEVELOP.md](THEME_DEVELOP.md).
 
-Usage Issues & Bug Reports
+---
 
-[Join](https://t.me/+FTPNla_7SCc3ZWVl)
+## Signature Highlights
 
-## Update Log
-v3.2.1
-- Added crawling filter rule configuration, allowing precise scraping through title keyword regex. Matched resources can also be assigned to specific save directories for easy categorization. For rule configuration details, please refer to the instructions in "/config/crawling_strategy.yaml".
-- Optimized request strategies, significantly reducing API request frequency.
-- Code improvements and bug fixes.
+- **3-Way Unified Document & Archive Download-Link Extraction (TG Bot + Web + MCP/REST API)**: Extracts & deduplicates `magnet:` / `ed2k://` / `thunder://` / `.torrent` links from **8 document formats** (`.txt`, `.csv`, `.html`, `.htm`, `.xlsx`, `.xlsm`, `.xls`, `.torrent`) and **10 archive formats** (`.zip`, `.rar`, `.7z`, `.tar`, `.tgz`, `.tbz2`, `.txz`, `.tar.gz`, `.tar.bz2`, `.tar.xz`; up to `100MB` in TG, `10MB` in Web/MCP). **Whitelist text-only in-memory parsing** skips videos, executables, and nested archives, auto-guesses common/filename passwords (or accepts a password), and mirrors Bot filename-based subfolder naming.
+- **Polished Telegram Bot UX & Anti-Delete Guardrails**: Collapsible `<blockquote expandable>` panels for long batches, semantic colored action buttons, 30s auto-confirm countdowns, hard-locked `flag=0` record clearing (blocks `flag=4/5` source-file wipes), and safe post-download ad cleanup (default `100M` threshold) with magnet backup list upload.
+- **25-Tool Native MCP Server (Streamable HTTP + Stdio)**: Zero external MCP runtime dependencies; exposes **14 read-only + 11 write `tg115_*` tools** for AI agents — including `tg115_parse_file`, `tg115_submit_file_download`, cloud `mv`/`upload`/`delete` with dry-run & safety locks, and 115 Cloud Online Extract.
+- **115 Cloud Online Extract & Dual-Theme Plugin System**: Official OpenAPI file browsing with zero cookie risk plus optional `p115client` low-risk QR cookie channel for 3-step cloud archive tree preview & extraction; permanent `darkreader-lock`, `⌘K` command palette, and one-click Web/MCP privacy masking.
 
-v3.2.0
-- Added SeHua spider, crawl sehua data you specify and offline download them to 115 every midnight.
-- Updated interaction experience. Command "/dl", "/av" update to async model, offline download to 115 will not block. Both of the max download queue is 5.
-- Updated interaction flow. If you want to add a record to retry list, you must to specify the TMDB name. Once the retry succeeds, the bot will never ask for it again.
-- Added “/reload” command to reload configuration
-- Added a log file. By default, it will be saved in "/config/115bot.log" and overwritten when the container restarts.
-- Code optimization and bug fixes
+### Unified Document & Archive Whitelist Link Extraction
 
-v3.1.0
-- Removed AV subscription feature, added AV daily update functionality that automatically updates and downloads the latest resources to 115 daily, can be enabled or disabled in the configuration file. If the offline download fails, the bot will retry every 6 hours until successful.
-- Added direct AV number offline download feature, input 'av ipz-266' to automatically download to 115, eliminating the need to search for magnet links
-- A new “Retry List” feature has been added. When offline access fails, you can add it to the retry list, and the robot will attempt offline access again after a fixed interval. When you no longer need it, you can clear this list at any time.
-- Added bot menu
-- Code optimization and bug fixes
+![Archive and Text Whitelist Link Extraction](docs/screenshots/feature-archive-link-extract.png)
 
-v3.0.0
-- Refactored underlying interface, all 115 requests now use the open platform API for faster and more stable performance!
-- Optimized video file upload, supporting large video uploads
-- Temporarily disabled AV subscription feature, will update when a stable and reliable interface is found
+### 25-Tool Native Streamable HTTP MCP Panel
 
-v2.3.7
-- Fixed the bug where subscription wasn't automatically cancelled after manually downloading subscribed movies
+![25-Tool Native MCP Service Panel](docs/screenshots/feature-mcp-25-tools.png)
 
-v2.3.6
-- Fixed error with subscribe movie download
-- Due to the triggering of JAVDB's anti-crawling mechanism, the crawling failed and the AV subscription function was temporarily closed. A stable solution will be updated later.
+### Emerald Command Workspace · 115 Cloud Online Extract · Mobile PWA
 
-v2.3.5
-- Fixed escaping errors in MarkdownV2 formatting for offline download timeout alert messages  
-- Optimized movie subscription download logic  
+![Emerald Command Light Workspace](docs/screenshots/emerald-workspace-light.png)
 
-v2.3.4
-- bug fix
+![115 Cloud Online Extract Tree Preview](docs/screenshots/feature-cloud-extract.png)
 
-v2.3.3
-- bug fix
+<p align="center">
+  <img src="docs/screenshots/mobile-obsidian-dark.png" alt="Mobile Obsidian Prism Dark PWA" width="320" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/mobile-emerald-light.png" alt="Mobile Emerald Command Light PWA" width="320" />
+</p>
 
-v2.3.2
-- bug fix
+---
 
-v2.3.1
-- When the actress subscription offline download failed, bot will try to change the magnet link
+## 15-Second Architecture
 
-v2.3.0
-- Added movie subscription feature
-- Fixed various bugs
-
-v2.2.0
-- Fixed various bugs
-
-## Background
-This project originated from the need to optimize personal daily viewing experience. As a movie enthusiast, I use the combination of 115 Network Disk + CloudDrive2 + Emby to manage and watch media content.
-
-Imagine this scenario:
-
-While commuting, you come across an interesting movie. Simply send the magnet link to the TG bot, and it will:
-- Automatically download the movie to the specified category directory in 115 Network Disk
-- Intelligently clean up advertisement files
-- Automatically create STRM files and notify Emby for media library scanning
-
-When you return home after work, just prepare some snacks and drinks, open Emby, and enjoy a well-organized viewing experience. Let a good movie wash away your daily fatigue and help you relax.
-
-## Known Issues
-- Limited support for TV series. Downloading series directly may cause unexpected issues
-- Directory synchronization will clear the entire folder, including metadata (quite aggressive)
-
-If you'd like to help improve this project, welcome to [join](https://t.me/qiqiandfei)!
-
-## Features
-
-- � **115 Account Management**
-  - Based on 115 Open Platform
-  - Uses official API for stable and reliable service
-
-- ⬇️ **Offline Download**
-  - Support multiple download protocols: Magnet links, Thunder, ed2k, FTP, HTTPS
-  - Intelligent automatic category storage
-  - Advertisement file cleanup
-  - Automatic STRM file creation
-
-- 🎬 **AV Number Download**
-  - Input AV number to automatically download offline
-  - Intelligent advertisement file cleanup
-
-- 🎭 **Movie Subscription**
-  - Support automatic movie resource subscription
-  - Automatic offline download when new resources are available
-  - Intelligent advertisement file cleanup
-  - Automatic STRM file creation
-
-- 🔄 **Directory Synchronization**
-  - Automatic local symlink creation
-  - STRM file batch generation
-  - Seamless Emby media library integration
-
-- � **Video Processing**
-  - Support automatic video file upload to 115 Network Disk (Note: Consumes VPS/proxy traffic, use with caution)
-
-## Quick Start
-
-### Requirements
-
-- Docker environment
-- Python 3.12+
-- Accessible Telegram network environment
-
-### Installation
-
-1. **Clone Project**
-   ```bash
-   git clone https://github.com/qiqiandfei/Telegram-115bot.git
-   cd 115bot
-   ```
-
-2. **Configure Settings**
-   - Copy configuration template
-     ```bash
-     cp config/config.yaml.example config/config.yaml
-     ```
-   - Edit `config.yaml`, fill in necessary configurations:
-     - Telegram Bot Token
-     - Telegram authorized user
-     - 115 Network Disk configuration
-     - Directory mapping settings
-
-3. **Docker Deployment**
-
-   **Local**
-   ```bash
-   # Build base image
-   docker build -t 115bot:base -f Dockerfile.base .
-   
-   # Build application image
-   docker build -t 115bot:latest .
-   
-   # Run container
-   docker run -d \
-     --name tg-bot-115 \
-     --restart unless-stopped \
-     -e TZ=Asia/Shanghai \
-     -v /path/to/config:/config \
-     -v /path/to/tmp:/tmp \
-     -v /path/to/media:/media \
-     -v /path/to/CloudNAS:/CloudNAS:rslave \
-     115bot:latest
-   ```
-   
-   **Docker Compose (Recommended)**
-   ```yaml
-   version: '3.8'
-   services:
-    115-bot:
-      container_name: tg-bot-115
-      environment:
-        TZ: Asia/Shanghai
-      image: qiqiandfei/115-bot:latest
-      # privileged: True
-      restart: unless-stopped
-      volumes:
-        - /path/to/config:/config  # Configuration path
-        - /path/to/tmp:/tmp        # Temp path
-        - /path/to/media:/media    # Emby media library directory (symlink directory)
-        - /path/to/CloudNAS:/CloudNAS:rslave # CloudDrive2 mount directory
-   ```
-
-## Configuration
-
-Please refer to the comments in `config/config.yaml.example` for configuration details.
-
-### Directory Structure
-```
-.
-├── app
-│   ├── 115bot.py                 # Entry point script
-│   ├── config.yaml.example       # Template of configuration
-│   ├── core                      # Core functions
-│   ├── handlers                  # Telegram handlers
-│   ├── images                    # Images
-│   ├── init.py                   # Init script
-│   └── utils                     # Utils
-├── build.sh                      # local build shell
-├── config                        # dir of configuration
-├── create_tg_session_file.py     # create tg_session file
-├── docker-compose.yaml           # docker-compose
-├── Dockerfile                    
-├── Dockerfile.base
-├── legacy                        
-├── LICENSE
-├── README_EN.md
-├── README.md
-├── requirements.txt              
+```mermaid
+flowchart LR
+    TG["Telegram Bot<br/>Collapsible UI · Archive Parser"] --> CORE["Single-Container Telegram-115Bot<br/>Whitelist Link Engine · Queue · Account Lock"]
+    WEB["Web Console (PWA)<br/>Dual Themes · Privacy Mode"] --> CORE
+    AI["AI Agents (MCP)<br/>25 Streamable HTTP Tools"] --> CORE
+    CORE -->|Official OpenAPI| O115["115 Open Platform<br/>Offline · Files · Move · Upload"]
+    CORE -->|Optional Low-Risk Cookie| P115["115 Cloud Extract<br/>Preview Tree · Mutex Lock"]
 ```
 
-## Usage Guide
+1. **Where does it run?** A single Docker container or Python 3.12+ host with embedded SQLite and bundled themes — no external DB needed.
+2. **Where does data go?** Direct to Telegram and 115 official APIs only; configs, task history, and logs remain strictly on your local `config/` volume.
+3. **How do clients connect?** TG Bot polls outbound (no inbound port required); Web & MCP share one FastAPI service with manual-default refresh to protect 115 rate limits.
+4. **What safety guards exist?** Account fingerprint & token-version locking against cross-account TOCTOU, one-time server nonces on destructive TG buttons, MCP `read_only`/`full` + destructive double-locks, and Web/MCP privacy masking.
 
-### Basic Commands
+---
 
-- `/start`   - Show help information
-- `/auth`    - 115 authorization setup
-- `/reload`  - reload the configuration
-- `/dl`      - Add offline download
-- `/rl`      - Retry list
-- `/av`      - AV number download
-- `/sync`    - Sync directory and create symlinks
-- `/sm`      - Subscribe to movies
-- `/q`       - Cancel current session
+## 30-Second Quick Start
 
-### 115 Open Platform Application
-
-**Strongly recommend applying for 115 Open Platform for better user experience**
-- Application URL: [115 Open Platform](https://open.115.com/)
-- After approval, fill in the `115_app_id` in the configuration file
-
-If you don't want to use the 115 Open Platform, please use the previous image version `qiqiandfei/115-bot:v2.3.7`
-
-### Video Download Configuration
-
-Due to Telegram Bot API limitations, videos larger than 20MB cannot be downloaded. To download large videos, please configure the Telegram client:
-
-#### Configuration
-Telegram API application address: [Telegram Development Platform](https://my.telegram.org/auth)
-
-When your application is successful, you will receive a “tg_api_id” and “tg_api_hash”.
-
-Ensure that these three parameters are correct:
-```
-# bot_name
-bot_name: "@yourbotname"
-
-# telegram api info
-tg_api_id: 1122334
-tg_api_hash: 1yh3j4k9dsk0fj3jdufnwrhf62j1k33f
+```bash
+docker compose up -d
+# Open http://198.51.100.10:8115 and complete the 3-step Web setup wizard & 115 QR login
 ```
 
-> **Note**: If you don't configure this step, the bot will still work normally, but cannot handle video files larger than 20MB.
+<details>
+<summary>Expand: Host Python 3.12+, MCP Client JSON & Test Suite</summary>
 
-### Important Warning
-
-⚠️ **Synchronization Function Warning**: The `/sync` command will **delete all files in the target directory**, including metadata. Large-scale synchronization operations may trigger 115 Network Disk's risk control mechanism, please use with caution!
-
-### License
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python app/115bot.py
 ```
-MIT License
 
-Copyright (c) 2025 qiqiandfei
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+```json
+{
+  "mcpServers": {
+    "telegram-115bot": {
+      "type": "streamable-http",
+      "url": "https://panel.example.com/mcp",
+      "headers": { "Authorization": "Bearer demo_token_placeholder" }
+    }
+  }
+}
 ```
-## Disclaimer
-This project is intended solely for educational and research purposes. Please comply with all applicable laws and regulations, and refrain from using it for commercial purposes. Users assume all risks associated with its use!
 
-If this project has been helpful to you, please give it a ⭐!
+```bash
+.venv/bin/pytest -q --ignore=test_txt_handler.py && .venv/bin/python test_txt_handler.py
+```
+</details>
 
+---
+
+## Documentation & Credits
+
+- Detailed Guides (Chinese): [docs/DEPLOY.md](docs/DEPLOY.md) · [docs/AI-MCP.md](docs/AI-MCP.md) · [docs/GUIDE.md](docs/GUIDE.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Theme Plugin Contract: [THEME_DEVELOP.md](THEME_DEVELOP.md)
+- Credits: Upstream [qiqiandfei/Telegram-115bot](https://github.com/qiqiandfei/Telegram-115bot) & [p115client](https://github.com/ChenyangGao/p115client) · [MIT License](LICENSE)

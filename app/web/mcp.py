@@ -49,6 +49,7 @@ from app.web.config import (
 from app.web.services import (
     MAX_UPLOAD_FILE_BYTES,
     VALID_FOLDER_STRATEGIES,
+    _capture_active_115_account_snapshot,
     _validate_cloud_item_name,
     clear_cloud_tasks_payload,
     delete_cloud_files_payload,
@@ -164,13 +165,33 @@ def reset_mcp_auth_rate_limiter() -> None:
         _mcp_auth_rl_state.clear()
 
 
+def _get_current_web_api_key_for_isolation() -> str:
+    """Read current `web.api_key` from config/auth to enforce strict MCP token isolation."""
+    cfg_key = ""
+    raw_cfg = getattr(init, "bot_config", None)
+    if isinstance(raw_cfg, dict):
+        web_blk = raw_cfg.get("web")
+        if isinstance(web_blk, dict):
+            cfg_key = str(web_blk.get("api_key") or "").strip()
+    if cfg_key:
+        return cfg_key
+    try:
+        return str(get_api_key() or "").strip()
+    except Exception:
+        return ""
+
+
 def validate_custom_mcp_token(token: Any) -> str:
-    """Validate optional custom MCP token: empty means reuse Web API key; non-empty requires >= 24 chars."""
+    """Validate independent MCP token: must be >= 24 chars when non-empty and MUST NOT equal `web.api_key`."""
     tok = str(token or "").strip()
     if tok and len(tok) < MIN_CUSTOM_MCP_TOKEN_LENGTH:
         raise ValueError(
-            f"自定义 MCP Token 长度不能少于 {MIN_CUSTOM_MCP_TOKEN_LENGTH} 个字符（留空表示回退复用 Web API Key）"
+            f"自定义 MCP Token 长度不能少于 {MIN_CUSTOM_MCP_TOKEN_LENGTH} 个字符"
         )
+    if tok:
+        web_key = _get_current_web_api_key_for_isolation()
+        if web_key and hmac.compare_digest(tok.encode("utf-8"), web_key.encode("utf-8")):
+            raise ValueError("MCP Token 不得与 Web API Key 相同，请使用独立令牌")
     return tok
 
 
@@ -665,12 +686,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "可选指定解压的文件列表（省略则全部解压）",
+                    "description": "可选指定解压的文件列表（当 files 与 dirs 均为空时须显式传 extract_all=true 才全量解压）",
                 },
                 "dirs": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "可选指定解压的目录列表",
+                },
+                "extract_all": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "显式确认解压整个压缩包全部内容（files 与 dirs 均为空时必须显式设为 true）",
                 },
                 "dirname": {"type": "string", "default": "", "description": "可选包内相对子目录"},
                 "archive_name": {"type": "string", "default": "", "description": "可选压缩包文件名（用于审计展示）"},
@@ -904,7 +930,16 @@ _BASIC_AUTH_RE = re.compile(
 )
 _T115_TOKEN_RE = re.compile(r'\bt115_(?:mcp_)?[A-Za-z0-9_-]{4,}\b')
 _PBKDF2_RE = re.compile(r'pbkdf2_sha256\$[^\s"\',;}\]]+')
-_TG_BOT_TOKEN_RE = re.compile(r'\b\d{6,12}:[A-Za-z0-9_-]{16,}\b')
+_TG_BOT_TOKEN_RE = re.compile(r'(?<!\d)\d{6,15}:[A-Za-z0-9_-]{20,}|\b\d{6,12}:[A-Za-z0-9_-]{16,}\b')
+_URL_EMBEDDED_CRED_RE = re.compile(
+    r'(\b(?:https?|socks5h?|socks4a?|socks4|ftp)://)([^\s/@\'"<>]+:[^\s/@\'"<>]+@)',
+    re.IGNORECASE,
+)
+_URL_SENSITIVE_QUERY_RE = re.compile(
+    r'([?&](?:passkey|token|apikey|api_key|key|secret|auth|authorization|sig|signature|'
+    r'password|passwd|pwd|access_token|refresh_token|x-emby-token)=)([^&\s\'"<>#)\]}]+)',
+    re.IGNORECASE,
+)
 
 _MAGNET_LINK_RE = re.compile(r'magnet:\?[^\s\'"<>)}\]]+', re.IGNORECASE)
 _ED2K_LINK_RE = re.compile(r'ed2k://[^\s\'"<>)}\]]+', re.IGNORECASE)
@@ -946,8 +981,10 @@ _MEDIA_FILENAME_RE = re.compile(
 
 
 def redact_log_secrets(line: str) -> str:
-    """Always redact secrets/tokens/passwords/115 Cookies from log text regardless of `mask_sensitive`."""
+    """Always redact secrets/tokens/passwords/115 Cookies/URL credentials & sensitive query params from log text."""
     s = str(line or "")
+    s = _URL_EMBEDDED_CRED_RE.sub(r"\1[REDACTED]@", s)
+    s = _URL_SENSITIVE_QUERY_RE.sub(r"\1[REDACTED]", s)
     s = _BEARER_RE.sub(r"\1[REDACTED]", s)
     s = _BASIC_AUTH_RE.sub(r"\1[REDACTED]", s)
     s = _T115_TOKEN_RE.sub("[REDACTED_TOKEN]", s)
@@ -961,9 +998,16 @@ def redact_log_secrets(line: str) -> str:
     return s
 
 
+_PICK_CODE_KV_RE = re.compile(
+    r"""(["']?\b(?:pick_code|file_name|fn|pc)\b["']?\s*(?:=|:)\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
+    re.IGNORECASE,
+)
+
+
 def redact_log_privacy(line: str) -> str:
-    """Additional privacy redaction (paths, filenames, links, URLs, IPs, handles, hashes, user IDs) when `mask_sensitive=True`."""
+    """Additional privacy redaction (paths, filenames, links, URLs, IPs, handles, hashes, user IDs, pick_code) when `mask_sensitive=True`."""
     s = redact_log_secrets(line)
+    s = _PICK_CODE_KV_RE.sub(r"\1[MASKED]", s)
     s = _MAGNET_LINK_RE.sub("magnet:?[MASKED]", s)
     s = _ED2K_LINK_RE.sub("ed2k://[MASKED]", s)
     s = _THUNDER_LINK_RE.sub("thunder://[MASKED]", s)
@@ -1102,6 +1146,8 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
 
     elif tool_name == "tg115_get_recent_logs":
         masked["log_path"] = _mask_path(masked.get("log_path"))
+        if masked.get("keyword"):
+            masked["keyword"] = "[MASKED_KEYWORD]"
 
     elif tool_name == "tg115_submit_download":
         masked["save_path"] = _mask_path(masked.get("save_path"))
@@ -1126,6 +1172,14 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
         masked["path"] = _mask_path(masked.get("path"))
         if masked.get("message"):
             masked["message"] = redact_log_privacy(str(masked["message"]))
+        ps = masked.get("push_status")
+        if isinstance(ps, dict):
+            if "pick_code" in ps:
+                ps["pick_code"] = _mask_non_empty(ps.get("pick_code"), "[MASKED_PC]")
+            if "archive_name" in ps:
+                ps["archive_name"] = _mask_non_empty(ps.get("archive_name"), "[MASKED_ARCHIVE]")
+            if ps.get("message"):
+                ps["message"] = redact_log_privacy(str(ps["message"]))
         for entry in masked.get("entries") or []:
             if isinstance(entry, dict):
                 entry["name"] = _mask_non_empty(entry.get("name"), "[MASKED_ENTRY]")
@@ -1213,14 +1267,49 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
                 item["pick_code"] = _mask_non_empty(item.get("pick_code"), "[MASKED_PC]")
 
     elif tool_name == "tg115_upload_cloud_file":
+        existing_raw = payload.get("existing_same_name") if isinstance(payload.get("existing_same_name"), dict) else {}
+        raw_names_to_scrub = [
+            str(x)
+            for x in (
+                payload.get("temp_file_name"),
+                payload.get("backup_file_name"),
+                payload.get("file_name"),
+                existing_raw.get("name"),
+                existing_raw.get("pick_code"),
+                (payload.get("rollback") or {}).get("backup_file_name")
+                if isinstance(payload.get("rollback"), dict)
+                else None,
+            )
+            if isinstance(x, str) and x.strip()
+        ]
+        # Replace longest names first so prefixed temp/backup names don't leave partial fragments
+        raw_names_to_scrub.sort(key=len, reverse=True)
+
+        def _scrub_upload_text(text: Any) -> str:
+            s = str(text or "")
+            for rn in raw_names_to_scrub:
+                if rn in s:
+                    s = s.replace(rn, "[MASKED_FILE]")
+            return redact_log_privacy(s)
+
         masked["file_name"] = _mask_non_empty(masked.get("file_name"), "[MASKED_FILE]")
         if "temp_file_name" in masked:
             masked["temp_file_name"] = _mask_non_empty(masked.get("temp_file_name"), "[MASKED_FILE]")
+        if "backup_file_name" in masked:
+            masked["backup_file_name"] = _mask_non_empty(masked.get("backup_file_name"), "[MASKED_FILE]")
         masked["target_path"] = _mask_path(masked.get("target_path"))
         if masked.get("error"):
-            masked["error"] = redact_log_privacy(str(masked["error"]))
+            masked["error"] = _scrub_upload_text(masked["error"])
         if masked.get("warning"):
-            masked["warning"] = redact_log_privacy(str(masked["warning"]))
+            masked["warning"] = _scrub_upload_text(masked["warning"])
+        rb = masked.get("rollback")
+        if isinstance(rb, dict):
+            if "backup_file_name" in rb:
+                rb["backup_file_name"] = _mask_non_empty(rb.get("backup_file_name"), "[MASKED_FILE]")
+            if "recovery_file" in rb:
+                rb["recovery_file"] = _mask_path(rb.get("recovery_file"))
+            if rb.get("error"):
+                rb["error"] = _scrub_upload_text(rb["error"])
         existing = masked.get("existing_same_name")
         if isinstance(existing, dict):
             existing["name"] = _mask_non_empty(existing.get("name"), "[MASKED_FILE]")
@@ -1244,14 +1333,37 @@ def _mask_token_for_display(token: str) -> str:
 
 
 def get_effective_mcp_token(mcp_cfg: Optional[Dict] = None) -> Tuple[str, bool]:
-    """Return `(effective_token, using_web_api_key)` without mutating uninitialized config."""
+    """
+    Return `(effective_token, using_web_api_key)`.
+    Enforces strict credential isolation: NEVER falls back to `web.api_key` when `mcp.token` is empty.
+    """
     if not is_system_initialized():
-        return "", True
+        return "", False
     cfg = mcp_cfg if isinstance(mcp_cfg, dict) else get_mcp_config()
     custom = str(cfg.get("token") or "").strip()
     if custom:
         return custom, False
-    return str(get_api_key() or "").strip(), True
+    return "", False
+
+
+def verify_mcp_token(provided_token: str, mcp_cfg: Optional[Dict] = None) -> Tuple[bool, str]:
+    """
+    Verify an incoming MCP Bearer/X-API-Key token strictly against the independent `mcp.token`.
+    Rejects authentication when `mcp.token` is empty/unconfigured OR equals `web.api_key`.
+    """
+    expected_token, _ = get_effective_mcp_token(mcp_cfg)
+    if not expected_token:
+        return False, "Unauthorized: MCP token is not configured; please generate an independent MCP token first"
+    web_key = _get_current_web_api_key_for_isolation()
+    if web_key and hmac.compare_digest(str(expected_token).encode("utf-8"), web_key.encode("utf-8")):
+        return False, "Unauthorized: MCP token must be distinct from web.api_key; please rotate MCP token"
+    if not provided_token:
+        return False, "Unauthorized: invalid or missing MCP token"
+    if web_key and hmac.compare_digest(str(provided_token).encode("utf-8"), web_key.encode("utf-8")):
+        return False, "Unauthorized: web.api_key cannot be used to authenticate MCP requests"
+    if not hmac.compare_digest(str(provided_token).encode("utf-8"), str(expected_token).encode("utf-8")):
+        return False, "Unauthorized: invalid or missing MCP token"
+    return True, ""
 
 
 def get_mcp_settings_payload() -> Dict[str, Any]:
@@ -1259,7 +1371,7 @@ def get_mcp_settings_payload() -> Dict[str, Any]:
     cfg = get_mcp_config()
     mode = cfg["mode"]
     effective_token, using_web_api_key = get_effective_mcp_token(cfg)
-    has_custom_token = not using_web_api_key
+    has_custom_token = bool(effective_token)
 
     tools_summary: List[Dict[str, Any]] = []
     read_only_count = 0
@@ -1291,6 +1403,7 @@ def get_mcp_settings_payload() -> Dict[str, Any]:
         "allow_destructive": bool(cfg["allow_destructive"]),
         "mask_sensitive": bool(cfg["mask_sensitive"]),
         "has_custom_token": has_custom_token,
+        "token_configured": has_custom_token,
         "token_masked": _mask_token_for_display(effective_token),
         "effective_token": effective_token,
         "using_web_api_key": using_web_api_key,
@@ -1315,6 +1428,14 @@ def update_mcp_settings_payload(
     mask_sensitive: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Validate and atomically update `mcp.*` settings in `config.yaml`."""
+    for fname, fval in (
+        ("enabled", enabled),
+        ("allow_destructive", allow_destructive),
+        ("mask_sensitive", mask_sensitive),
+    ):
+        if fval is not None and not isinstance(fval, bool):
+            raise ValueError(f"mcp.{fname} 必须为布尔值（true/false）")
+
     validated_mode: Optional[str] = None
     if mode is not None:
         if not isinstance(mode, str) or mode.strip().lower() not in VALID_MCP_MODES:
@@ -1324,13 +1445,13 @@ def update_mcp_settings_payload(
     def _mut(cfg: Dict) -> None:
         mcp = cfg.setdefault("mcp", {})
         if enabled is not None:
-            mcp["enabled"] = bool(enabled)
+            mcp["enabled"] = enabled
         if validated_mode is not None:
             mcp["mode"] = validated_mode
         if allow_destructive is not None:
-            mcp["allow_destructive"] = bool(allow_destructive)
+            mcp["allow_destructive"] = allow_destructive
         if mask_sensitive is not None:
-            mcp["mask_sensitive"] = bool(mask_sensitive)
+            mcp["mask_sensitive"] = mask_sensitive
 
     if any(x is not None for x in (enabled, validated_mode, allow_destructive, mask_sensitive)):
         update_config_fields(_mut)
@@ -1339,8 +1460,10 @@ def update_mcp_settings_payload(
 
 
 def rotate_mcp_token_payload(*, use_web_api_key: bool = False) -> Dict[str, Any]:
-    """Generate a new independent `t115_mcp_<40hex>` token, or clear it to reuse `web.api_key`."""
-    new_token = "" if use_web_api_key else f"t115_mcp_{secrets.token_hex(20)}"
+    """Generate a new independent `t115_mcp_<40hex>` token (reusing `web.api_key` is forbidden)."""
+    if use_web_api_key:
+        raise ValueError("出于安全隔离要求，MCP 已禁止复用 Web API Key，请生成并使用独立的 MCP Token")
+    new_token = f"t115_mcp_{secrets.token_hex(20)}"
 
     def _mut(cfg: Dict) -> None:
         cfg.setdefault("mcp", {})["token"] = new_token
@@ -1545,7 +1668,7 @@ def _decode_mcp_cloud_upload_args(args: Dict[str, Any]) -> Tuple[str, bytes, str
     return (
         safe_file_name,
         raw_bytes,
-        str(raw_to_cid if raw_to_cid is not None else "").strip(),
+        str(raw_to_cid) if (raw_to_cid is not None and raw_to_cid != "") else "",
         (raw_to_path or "").strip(),
         raw_create_dir,
         raw_overwrite,
@@ -1596,7 +1719,21 @@ def _read_recent_logs_sanitized(lines: int, keyword: str, *, mask_sensitive: boo
     }
 
 
-def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, Any]) -> Dict[str, Any]:
+_PRE_SNAPSHOT_CLOUD_TOOLS = frozenset({
+    "tg115_clear_cloud_tasks",
+    "tg115_delete_cloud_task",
+    "tg115_mv_cloud_file",
+    "tg115_delete_cloud_files",
+    "tg115_upload_cloud_file",
+})
+
+
+def _execute_tool_sync(
+    tool_name: str,
+    args: Dict[str, Any],
+    mcp_cfg: Dict[str, Any],
+    pre_account_snapshot: Optional[Tuple[Any, str, int, str]] = None,
+) -> Dict[str, Any]:
     mask_sensitive = bool(mcp_cfg.get("mask_sensitive", False))
 
     if tool_name == "tg115_get_overview":
@@ -1915,6 +2052,7 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
                 notify_tg=notify_tg,
                 remember_path=effective_remember,
                 force_subfolder=bool(resolved_folder),
+                folder_strategy=parsed["folder_strategy"],
             )
             record_operation(
                 "MCP",
@@ -2000,7 +2138,7 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
                 "invalid_flag",
                 "flag 仅允许 0(已完成记录)、1(全部记录) 或 2(失败任务)；严禁传入 4/5 等删除网盘源文件的危险标记",
             )
-        res = clear_cloud_tasks_payload(flag)
+        res = clear_cloud_tasks_payload(flag, account_snapshot=pre_account_snapshot)
         label = {
             0: "已完成任务记录（不删源文件）",
             1: "全部任务记录（不删源文件）",
@@ -2032,7 +2170,7 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
                 "当前未开启破坏性操作权限（mcp.allow_destructive=false），已拒绝同时删除 115 网盘源文件；"
                 "如需放行请在 Web 设置页显式开启 allow_destructive",
             )
-        res = delete_cloud_task_payload(info_hash, del_src)
+        res = delete_cloud_task_payload(info_hash, del_src, account_snapshot=pre_account_snapshot)
         mode_text = "含源文件" if del_src else "仅删记录"
         record_operation(
             "MCP",
@@ -2074,6 +2212,9 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
         archive_name = args.get("archive_name", "")
         if archive_name is not None and not isinstance(archive_name, str):
             raise McpToolError("invalid_params", "参数 archive_name 必须为字符串")
+        extract_all = args.get("extract_all", None)
+        if extract_all is not None and not isinstance(extract_all, bool):
+            raise McpToolError("invalid_params", "参数 extract_all 必须为布尔值")
 
         payload = start_cloud_extract_payload(
             pick_code=pick_code,
@@ -2083,6 +2224,7 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
             dirs=dirs,
             dirname=dirname or "",
             archive_name=archive_name or "",
+            extract_all=extract_all,
             source="MCP",
         )
 
@@ -2108,11 +2250,12 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
         res = mv_cloud_files_payload(
             file_ids=file_ids_arg,
             source_paths=source_paths_arg,
-            to_cid=str(raw_to_cid if raw_to_cid is not None else "").strip(),
+            to_cid=str(raw_to_cid) if (raw_to_cid is not None and raw_to_cid != "") else "",
             to_path=raw_to_path or "",
             new_name=raw_new_name if raw_new_name is not None else "",
             create_dir=raw_create_dir,
             dry_run=raw_dry_run,
+            account_snapshot=pre_account_snapshot,
         )
         if not raw_dry_run:
             action_label = {
@@ -2158,6 +2301,7 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
             file_ids=file_ids_arg,
             paths=paths_arg,
             dry_run=raw_dry_run,
+            account_snapshot=pre_account_snapshot,
         )
         if raw_dry_run:
             res["allowed_to_execute"] = allow_destructive
@@ -2203,6 +2347,7 @@ def _execute_tool_sync(tool_name: str, args: Dict[str, Any], mcp_cfg: Dict[str, 
             create_dir=create_dir_arg,
             overwrite=overwrite_arg,
             dry_run=dry_run_arg,
+            account_snapshot=pre_account_snapshot,
         )
         if dry_run_arg and overwrite_arg:
             res["allowed_to_execute"] = allow_destructive
@@ -2313,6 +2458,7 @@ async def _handle_single_rpc_message(
     *,
     request: Request,
     mcp_cfg: Dict[str, Any],
+    initial_account_snapshot: Optional[Tuple[Any, str, int, str]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Process one JSON-RPC 2.0 message. Returns `(response_dict_or_None, negotiated_protocol_version)`."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
@@ -2412,7 +2558,26 @@ async def _handle_single_rpc_message(
             ), None
 
         try:
-            output = await asyncio.to_thread(_execute_tool_sync, tool_name, tool_args, mcp_cfg)
+            # R10 R7-P0-01: Prefer immutable 115 account snapshot captured synchronously at HTTP
+            # request arrival (BEFORE `verify_mcp_token` / threadpool queueing!); never re-capture
+            # a newly authorized Account B!
+            if tool_name in _PRE_SNAPSHOT_CLOUD_TOOLS:
+                pre_snap = (
+                    initial_account_snapshot
+                    if initial_account_snapshot is not None
+                    else getattr(request.state, "initial_115_account_snapshot", None)
+                )
+                if pre_snap is None:
+                    pre_snap = _capture_active_115_account_snapshot()
+            else:
+                pre_snap = None
+            output = await asyncio.to_thread(
+                _execute_tool_sync,
+                tool_name,
+                tool_args,
+                mcp_cfg,
+                pre_snap,
+            )
             return _jsonrpc_success(
                 msg_id,
                 {
@@ -2507,6 +2672,12 @@ async def mcp_options_cors(request: Request):
 
 @mcp_router.post("/mcp", include_in_schema=False)
 async def mcp_post_rpc(request: Request):
+    # R10 R7-P0-01: Capture immutable 115 account snapshot synchronously BEFORE `verify_mcp_token`
+    # `asyncio.to_thread()` queueing (preferring outermost ASGI middleware snapshot if present)!
+    req_account_snapshot = getattr(request.state, "initial_115_account_snapshot", None)
+    if req_account_snapshot is None:
+        req_account_snapshot = _capture_active_115_account_snapshot()
+
     req_proto = (request.headers.get("MCP-Protocol-Version") or "").strip()
     protocol_version = req_proto if req_proto in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
     cors_headers = _build_mcp_cors_headers(request)
@@ -2540,8 +2711,8 @@ async def mcp_post_rpc(request: Request):
         )
 
     provided_token = _extract_mcp_bearer_or_key(request)
-    expected_token, _ = await asyncio.to_thread(get_effective_mcp_token, mcp_cfg)
-    if not provided_token or not expected_token or not hmac.compare_digest(provided_token, expected_token):
+    auth_ok, auth_err = await asyncio.to_thread(verify_mcp_token, provided_token, mcp_cfg)
+    if not auth_ok:
         locked_for = record_mcp_auth_failure(client_ip)
         if locked_for is not None:
             try:
@@ -2554,7 +2725,7 @@ async def mcp_post_rpc(request: Request):
             except Exception:
                 pass
         return _json_response(
-            _jsonrpc_error(None, -32001, "Unauthorized: invalid or missing MCP token"),
+            _jsonrpc_error(None, -32001, auth_err or "Unauthorized: invalid or missing MCP token"),
             status_code=401,
             protocol_version=protocol_version,
             cors_headers=cors_headers,
@@ -2627,7 +2798,10 @@ async def mcp_post_rpc(request: Request):
         negotiated_ver = protocol_version
         for item in payload:
             resp_obj, item_ver = await _handle_single_rpc_message(
-                item, request=request, mcp_cfg=mcp_cfg
+                item,
+                request=request,
+                mcp_cfg=mcp_cfg,
+                initial_account_snapshot=req_account_snapshot,
             )
             if item_ver:
                 negotiated_ver = item_ver
@@ -2646,7 +2820,10 @@ async def mcp_post_rpc(request: Request):
         )
 
     resp_obj, negotiated_ver = await _handle_single_rpc_message(
-        payload, request=request, mcp_cfg=mcp_cfg
+        payload,
+        request=request,
+        mcp_cfg=mcp_cfg,
+        initial_account_snapshot=req_account_snapshot,
     )
     effective_ver = negotiated_ver or protocol_version
     if resp_obj is None:

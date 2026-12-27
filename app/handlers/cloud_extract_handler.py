@@ -52,20 +52,120 @@ from app.utils.tg_ui import (
 )
 
 _SESSION_LOCK = threading.RLock()
-_SESSIONS: Dict[int, Dict[str, Any]] = {}
+_SESSIONS: Dict[Tuple[int, int], Dict[str, Any]] = {}
+_AWAITING_PWD_SESSIONS: Dict[Tuple[int, int], Dict[str, Any]] = {}
+_SESSION_VERSION_SEQ: int = 0
+_AWAITING_PWD_TTL_SECONDS = 300.0
 _MAX_DISPLAY_BROWSER_ITEMS = 12
 _PREVIEW_ENTRY_PAGE_COUNT = 200
 
 
+def _session_key(chat_id: int, user_id: Optional[int] = None) -> Tuple[int, int]:
+    """Scope `/extract` session strictly to `(chat_id, user_id)` so group-chat users never collide."""
+    return (int(chat_id), int(user_id) if user_id is not None else 0)
+
+
+def _next_session_version_locked() -> int:
+    global _SESSION_VERSION_SEQ
+    _SESSION_VERSION_SEQ += 1
+    return _SESSION_VERSION_SEQ
+
+
 def reset_extract_tg_sessions() -> None:
-    """Clear per-chat `/extract` UI sessions (for unit tests)."""
+    """Clear per-(chat, user) `/extract` UI sessions and password-awaiting states (for unit tests)."""
+    global _SESSION_VERSION_SEQ
     with _SESSION_LOCK:
         _SESSIONS.clear()
+        _AWAITING_PWD_SESSIONS.clear()
+        _SESSION_VERSION_SEQ = 0
 
 
-def _get_session(chat_id: int) -> Dict[str, Any]:
+def _prune_expired_password_waiters_locked(now: Optional[float] = None) -> None:
+    cur = time.time() if now is None else now
+    stale = [
+        k
+        for k, entry in _AWAITING_PWD_SESSIONS.items()
+        if (float(entry.get("expires_at") or 0.0) if isinstance(entry, dict) else float(entry or 0.0)) <= cur
+    ]
+    for k in stale:
+        _AWAITING_PWD_SESSIONS.pop(k, None)
+
+
+def _is_awaiting_password(chat_id: int, user_id: int) -> bool:
+    """Return True iff `(chat_id, user_id)` is actively awaiting an archive password and not expired."""
+    now = time.time()
     with _SESSION_LOCK:
-        sess = _SESSIONS.get(chat_id)
+        _prune_expired_password_waiters_locked(now)
+        entry = _AWAITING_PWD_SESSIONS.get((int(chat_id), int(user_id)))
+        if isinstance(entry, dict):
+            return float(entry.get("expires_at") or 0.0) > now
+        return bool(entry is not None and float(entry) > now)
+
+
+def _set_awaiting_password(
+    chat_id: int,
+    user_id: Optional[int],
+    context: Optional[ContextTypes.DEFAULT_TYPE],
+    enabled: bool,
+    *,
+    session_version: Optional[int] = None,
+    archive_item: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Atomically toggle password-awaiting state strictly bound to `(chat_id, user_id)` and `session_version`."""
+    if user_id is None:
+        return
+    key = _session_key(chat_id, user_id)
+    with _SESSION_LOCK:
+        _prune_expired_password_waiters_locked()
+        sess = _SESSIONS.get(key)
+        if enabled:
+            if sess is not None:
+                sess["awaiting_password"] = True
+                ver = int(session_version) if session_version is not None else int(sess.get("session_version") or 0)
+                snap_archive = dict(archive_item) if isinstance(archive_item, dict) else (
+                    dict(sess["selected_archive"]) if isinstance(sess.get("selected_archive"), dict) else None
+                )
+            else:
+                ver = int(session_version or 0)
+                snap_archive = dict(archive_item) if isinstance(archive_item, dict) else None
+            _AWAITING_PWD_SESSIONS[key] = {
+                "expires_at": time.time() + _AWAITING_PWD_TTL_SECONDS,
+                "owner_user_id": int(user_id),
+                "session_version": ver,
+                "archive_item": snap_archive,
+            }
+        else:
+            if sess is not None and int(sess.get("owner_user_id") or 0) == int(user_id):
+                sess["awaiting_password"] = False
+            _AWAITING_PWD_SESSIONS.pop(key, None)
+
+    if context is not None and isinstance(getattr(context, "user_data", None), dict):
+        if enabled:
+            context.user_data["cext_await_pwd"] = True
+        else:
+            context.user_data.pop("cext_await_pwd", None)
+
+
+class _AwaitingExtractPasswordFilter(filters.MessageFilter):
+    """Only match plain text when `(chat_id, user_id)` is actively awaiting an `/extract` password."""
+
+    def filter(self, message) -> bool:
+        if message is None or not getattr(message, "text", None):
+            return False
+        chat = getattr(message, "chat", None)
+        user = getattr(message, "from_user", None)
+        if chat is None or user is None:
+            return False
+        return _is_awaiting_password(chat.id, user.id)
+
+
+_AWAITING_EXTRACT_PASSWORD_FILTER = _AwaitingExtractPasswordFilter()
+
+
+def _get_session(chat_id: int, user_id: Optional[int] = None) -> Dict[str, Any]:
+    key = _session_key(chat_id, user_id)
+    with _SESSION_LOCK:
+        sess = _SESSIONS.get(key)
         if sess is None:
             sess = {
                 "cid": "0",
@@ -76,18 +176,32 @@ def _get_session(chat_id: int) -> Dict[str, Any]:
                 "selected_archive": None,
                 "entries_data": None,
                 "awaiting_password": False,
+                "owner_user_id": int(user_id) if user_id is not None else 0,
+                "session_version": _next_session_version_locked(),
                 "target_choices": [],
                 "active_extract_id": "",
                 "updated_at": time.time(),
             }
-            _SESSIONS[chat_id] = sess
+            _SESSIONS[key] = sess
         sess["updated_at"] = time.time()
         return sess
 
 
-def _clear_session(chat_id: int, context: Optional[ContextTypes.DEFAULT_TYPE] = None) -> None:
+def _clear_session(
+    chat_id: int,
+    context: Optional[ContextTypes.DEFAULT_TYPE] = None,
+    user_id: Optional[int] = None,
+) -> None:
     with _SESSION_LOCK:
-        _SESSIONS.pop(chat_id, None)
+        if user_id is not None:
+            key = _session_key(chat_id, user_id)
+            _SESSIONS.pop(key, None)
+            _AWAITING_PWD_SESSIONS.pop(key, None)
+        else:
+            for k in [k for k in _SESSIONS if k[0] == int(chat_id)]:
+                _SESSIONS.pop(k, None)
+            for k in [k for k in _AWAITING_PWD_SESSIONS if k[0] == int(chat_id)]:
+                _AWAITING_PWD_SESSIONS.pop(k, None)
     if context is not None and isinstance(getattr(context, "user_data", None), dict):
         context.user_data.pop("cext_await_pwd", None)
 
@@ -155,9 +269,10 @@ def build_cloud_browser_view(
     cid: Optional[str] = None,
     path: Optional[str] = None,
     only_archives: Optional[bool] = None,
+    user_id: Optional[int] = None,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Build directory/archive browser view via official OpenAPI (zero Cookie calls)."""
-    sess = _get_session(chat_id)
+    sess = _get_session(chat_id, user_id)
     target_cid = sess["cid"] if cid is None else str(cid)
     target_path = "" if path is None else str(path)
     filter_arch = sess["only_archives"] if only_archives is None else bool(only_archives)
@@ -246,6 +361,8 @@ def build_archive_preview_view(
     chat_id: int,
     archive_item: Dict[str, Any],
     entries_data: Dict[str, Any],
+    *,
+    user_id: Optional[int] = None,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """
     Build archive preview view with `<blockquote expandable>` collapsible file list
@@ -257,7 +374,7 @@ def build_archive_preview_view(
     dir_cnt = int(entries_data.get("dir_count") or 0)
     file_cnt = int(entries_data.get("file_count") or 0)
     has_more = bool(entries_data.get("has_more"))
-    sess = _get_session(chat_id)
+    sess = _get_session(chat_id, user_id)
     cur_path = str(sess.get("path") or "/")
 
     header_lines = [
@@ -344,6 +461,7 @@ def _push_and_preview_sync(
     archive_item: Dict[str, Any],
     *,
     secret: str = "",
+    user_id: Optional[int] = None,
 ) -> Tuple[str, str, InlineKeyboardMarkup]:
     """
     Synchronous helper performing push_extract -> short poll -> list_archive_entries.
@@ -419,11 +537,11 @@ def _push_and_preview_sync(
 
     entries_data = list_archive_entries(pc, path="", next_marker="", page_count=_PREVIEW_ENTRY_PAGE_COUNT)
     with _SESSION_LOCK:
-        sess = _get_session(chat_id)
+        sess = _get_session(chat_id, user_id)
         sess["selected_archive"] = archive_item
         sess["entries_data"] = entries_data
         sess["awaiting_password"] = False
-    text, markup = build_archive_preview_view(chat_id, archive_item, entries_data)
+    text, markup = build_archive_preview_view(chat_id, archive_item, entries_data, user_id=user_id)
     return "ready", text, markup
 
 
@@ -458,8 +576,8 @@ async def extract_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     raw_arg = " ".join(context.args or []).strip() if getattr(context, "args", None) else ""
-    _clear_session(chat_id, context)
-    sess = _get_session(chat_id)
+    _clear_session(chat_id, context, user_id=user_id)
+    sess = _get_session(chat_id, user_id)
     if raw_arg:
         norm_p = "/" + raw_arg.strip("/") if raw_arg != "/" else "/"
         sess["path"] = norm_p
@@ -472,6 +590,7 @@ async def extract_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             cid="0",
             path=raw_arg,
             only_archives=False,
+            user_id=user_id,
         )
         await send_panel_result(context.bot, chat_id, text, reply_markup=markup)
         await refresh_bottom_panel_if_exists(context.bot, chat_id)
@@ -482,33 +601,84 @@ async def extract_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def handle_extract_password_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Receive user-typed archive extraction password without logging plaintext secrets."""
+    """Receive user-typed archive extraction password strictly scoped to `(chat_id, user_id, session_version)`."""
     msg = update.message
     if not msg or not update.effective_user or not update.effective_chat:
-        return
-    if not context.user_data.get("cext_await_pwd"):
         return
 
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
+    if not (_is_awaiting_password(chat_id, user_id) or context.user_data.get("cext_await_pwd")):
+        return
+
     if not init.check_user(user_id):
         return
 
     secret = (msg.text or "").strip()
-    context.user_data.pop("cext_await_pwd", None)
-    with _SESSION_LOCK:
-        sess = _get_session(chat_id)
-        sess["awaiting_password"] = False
-        archive_item = sess.get("selected_archive")
+    key = _session_key(chat_id, user_id)
+    archive_item = None
+    bound_version = 0
 
-    # Best-effort delete user's plaintext password message from chat history
+    # Atomically verify original owner & session_version inside `_SESSION_LOCK` BEFORE consuming password state!
+    with _SESSION_LOCK:
+        _prune_expired_password_waiters_locked()
+        waiter = _AWAITING_PWD_SESSIONS.get(key)
+        sess = _SESSIONS.get(key)
+        if waiter is None and not context.user_data.get("cext_await_pwd"):
+            return
+        if sess is None:
+            _AWAITING_PWD_SESSIONS.pop(key, None)
+            if isinstance(getattr(context, "user_data", None), dict):
+                context.user_data.pop("cext_await_pwd", None)
+            archive_item = None
+        else:
+            owner_uid = sess.get("owner_user_id")
+            if owner_uid is not None and int(owner_uid) != int(user_id):
+                return
+            sess_ver = int(sess.get("session_version") or 0)
+            if isinstance(waiter, dict):
+                waiter_owner = waiter.get("owner_user_id")
+                waiter_ver = int(waiter.get("session_version") or 0)
+                if waiter_owner is not None and int(waiter_owner) != int(user_id):
+                    return
+                if waiter_ver and sess_ver and waiter_ver != sess_ver:
+                    _AWAITING_PWD_SESSIONS.pop(key, None)
+                    if isinstance(getattr(context, "user_data", None), dict):
+                        context.user_data.pop("cext_await_pwd", None)
+                    archive_item = None
+                else:
+                    archive_item = waiter.get("archive_item") or sess.get("selected_archive")
+                    bound_version = sess_ver
+            else:
+                archive_item = sess.get("selected_archive")
+                bound_version = sess_ver
+
+            sess["awaiting_password"] = False
+            _AWAITING_PWD_SESSIONS.pop(key, None)
+
+    if isinstance(getattr(context, "user_data", None), dict):
+        context.user_data.pop("cext_await_pwd", None)
+
+    # Best-effort delete user's plaintext password message; warn user if deletion fails
+    deleted_pwd_msg = False
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=msg.message_id)
+        deleted_pwd_msg = True
     except Exception:
-        pass
+        deleted_pwd_msg = False
+
+    delete_warn_html = (
+        ""
+        if deleted_pwd_msg
+        else "\n\n<i>💡 提示：机器人无法自动删除您刚发送的密码消息（可能缺少消息删除权限），建议手动删除以保护隐私。</i>"
+    )
 
     if not archive_item:
-        await send_panel_result(context.bot, chat_id, "⚠️ 解压会话已过期，请重新发送 <code>/extract</code>。")
+        await send_panel_result(
+            context.bot,
+            chat_id,
+            f"⚠️ 解压会话已过期，请重新发送 <code>/extract</code>。{delete_warn_html}",
+        )
         return
 
     try:
@@ -517,15 +687,25 @@ async def handle_extract_password_message(update: Update, context: ContextTypes.
             chat_id,
             archive_item,
             secret=secret,
+            user_id=user_id,
         )
         if state == "need_password":
-            context.user_data["cext_await_pwd"] = True
-            with _SESSION_LOCK:
-                _get_session(chat_id)["awaiting_password"] = True
-        await send_panel_result(context.bot, chat_id, text, reply_markup=markup)
+            _set_awaiting_password(
+                chat_id,
+                user_id,
+                context,
+                True,
+                session_version=bound_version,
+                archive_item=archive_item,
+            )
+        await send_panel_result(context.bot, chat_id, f"{text}{delete_warn_html}", reply_markup=markup)
         await refresh_bottom_panel_if_exists(context.bot, chat_id)
     except (CloudExtractError, RateLimitAPIError, ValueError) as e:
-        await send_panel_result(context.bot, chat_id, f"❌ 密码解析失败：{html.escape(str(e))}")
+        await send_panel_result(
+            context.bot,
+            chat_id,
+            f"❌ 密码解析失败：{html.escape(str(e))}{delete_warn_html}",
+        )
 
 
 async def _poll_extract_progress_bg(bot, chat_id: int, query, extract_id: str, archive_name: str, target_path: str) -> None:
@@ -615,7 +795,7 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
 
     try:
         if action == "cext:cancel":
-            _clear_session(chat_id, context)
+            _clear_session(chat_id, context, user_id=user_id)
             await _safe_edit_or_send(query, "🛑 已取消 115 云端在线解压会话。", None, bot=context.bot, chat_id=chat_id)
             return
 
@@ -624,11 +804,11 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
             await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 
-        sess = _get_session(chat_id)
+        sess = _get_session(chat_id, user_id)
 
         if action == "cext:refresh" or action == "cext:back_dir":
-            context.user_data.pop("cext_await_pwd", None)
-            text, markup = await asyncio.to_thread(build_cloud_browser_view, chat_id, cid=sess["cid"])
+            _set_awaiting_password(chat_id, user_id, context, False)
+            text, markup = await asyncio.to_thread(build_cloud_browser_view, chat_id, cid=sess["cid"], user_id=user_id)
             await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 
@@ -638,6 +818,7 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
                 chat_id,
                 cid=sess["cid"],
                 only_archives=not sess.get("only_archives", False),
+                user_id=user_id,
             )
             await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
@@ -651,7 +832,7 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
                 sess["path_stack"] = stack
                 sess["cid"] = parent_cid
                 sess["path"] = parent_path
-            text, markup = await asyncio.to_thread(build_cloud_browser_view, chat_id, cid=parent_cid)
+            text, markup = await asyncio.to_thread(build_cloud_browser_view, chat_id, cid=parent_cid, user_id=user_id)
             await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 
@@ -673,7 +854,7 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
             with _SESSION_LOCK:
                 sess["path_stack"] = [*(sess.get("path_stack") or [("0", "/")]), (item["file_id"], next_path)]
                 sess["path"] = next_path
-            text, markup = await asyncio.to_thread(build_cloud_browser_view, chat_id, cid=item["file_id"])
+            text, markup = await asyncio.to_thread(build_cloud_browser_view, chat_id, cid=item["file_id"], user_id=user_id)
             await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 
@@ -708,16 +889,26 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
 
             with _SESSION_LOCK:
                 sess["selected_archive"] = item
-            state, text, markup = await asyncio.to_thread(_push_and_preview_sync, chat_id, item)
+                sess["owner_user_id"] = int(user_id)
+                sess["session_version"] = _next_session_version_locked()
+                sel_ver = int(sess["session_version"])
+            state, text, markup = await asyncio.to_thread(_push_and_preview_sync, chat_id, item, user_id=user_id)
             if state == "need_password":
-                context.user_data["cext_await_pwd"] = True
-                with _SESSION_LOCK:
-                    sess["awaiting_password"] = True
+                _set_awaiting_password(
+                    chat_id,
+                    user_id,
+                    context,
+                    True,
+                    session_version=sel_ver,
+                    archive_item=item,
+                )
             await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 
         if action in ("cext:poll_push", "cext:repreview"):
-            archive_item = sess.get("selected_archive")
+            with _SESSION_LOCK:
+                archive_item = sess.get("selected_archive")
+                sel_ver = int(sess.get("session_version") or 0)
             if not archive_item:
                 await _safe_edit_or_send(query, "⚠️ 未选中压缩包，请重新浏览目录。", None, bot=context.bot, chat_id=chat_id)
                 return
@@ -731,12 +922,17 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
                     next_marker="",
                     page_count=_PREVIEW_ENTRY_PAGE_COUNT,
                 )
-                text, markup = build_archive_preview_view(chat_id, archive_item, entries_data)
+                text, markup = build_archive_preview_view(chat_id, archive_item, entries_data, user_id=user_id)
                 await _safe_edit_or_send(query, text, markup, bot=context.bot, chat_id=chat_id)
             elif push_res.get("status") == "need_password":
-                context.user_data["cext_await_pwd"] = True
-                with _SESSION_LOCK:
-                    sess["awaiting_password"] = True
+                _set_awaiting_password(
+                    chat_id,
+                    user_id,
+                    context,
+                    True,
+                    session_version=sel_ver,
+                    archive_item=archive_item,
+                )
                 await _safe_edit_or_send(
                     query,
                     f"<b>🔐 需要解压密码</b>\n\n{html.escape(str(push_res.get('message') or '请发送解压密码'))}",
@@ -889,12 +1085,15 @@ async def handle_extract_callback(update: Update, context: ContextTypes.DEFAULT_
 
 
 def register_cloud_extract_handlers(application) -> None:
-    """Register `/extract` command, `cext:` callbacks, and password reply handler."""
+    """Register `/extract` command, `cext:` callbacks, and strictly scoped password reply handler."""
     application.add_handler(CommandHandler("extract", extract_command))
     application.add_handler(CallbackQueryHandler(handle_extract_callback, pattern=r"^cext:"))
     application.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND & filters.UpdateType.MESSAGE,
+            filters.TEXT
+            & ~filters.COMMAND
+            & filters.UpdateType.MESSAGE
+            & _AWAITING_EXTRACT_PASSWORD_FILTER,
             handle_extract_password_message,
         ),
         group=1,

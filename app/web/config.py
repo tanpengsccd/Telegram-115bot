@@ -20,7 +20,7 @@ DEFAULT_THEME_STORE_URL = ""
 VALID_THEME_MODES = ("system", "dark", "light")
 
 DEFAULT_MCP_ENABLED = True
-DEFAULT_MCP_MODE = "full"
+DEFAULT_MCP_MODE = "read_only"
 DEFAULT_MCP_ALLOW_DESTRUCTIVE = False
 DEFAULT_MCP_MASK_SENSITIVE = False
 VALID_MCP_MODES = ("read_only", "full")
@@ -54,9 +54,17 @@ def get_web_config() -> Dict:
     except (TypeError, ValueError):
         port = DEFAULT_WEB_PORT
 
-    username = str(os.getenv("WEB_USERNAME", raw.get("username", DEFAULT_WEB_USERNAME)) or DEFAULT_WEB_USERNAME).strip()
-    password = str(os.getenv("WEB_PASSWORD", raw.get("password", "")) or "").strip()
-    api_key = str(os.getenv("WEB_API_KEY", raw.get("api_key", "")) or "").strip()
+    def _strict_str_cfg(env_key: str, raw_val, default: str = "") -> str:
+        env_v = os.getenv(env_key)
+        if env_v is not None:
+            return env_v.strip() or default
+        if type(raw_val) is str:
+            return raw_val.strip() or default
+        return default
+
+    username = _strict_str_cfg("WEB_USERNAME", raw.get("username"), DEFAULT_WEB_USERNAME)
+    password = _strict_str_cfg("WEB_PASSWORD", raw.get("password"), "")
+    api_key = _strict_str_cfg("WEB_API_KEY", raw.get("api_key"), "")
     notify_tg_default = _parse_bool_flag(
         raw.get("notify_tg_on_web_download", DEFAULT_NOTIFY_TG_ON_WEB_DOWNLOAD),
         DEFAULT_NOTIFY_TG_ON_WEB_DOWNLOAD,
@@ -151,7 +159,12 @@ def get_mcp_config() -> Dict:
         os.getenv("MCP_MASK_SENSITIVE", raw.get("mask_sensitive", DEFAULT_MCP_MASK_SENSITIVE)),
         DEFAULT_MCP_MASK_SENSITIVE,
     )
-    token = str(os.getenv("MCP_TOKEN", raw.get("token", "")) or "").strip()
+    env_tok = os.getenv("MCP_TOKEN")
+    if env_tok is not None:
+        token = env_tok.strip()
+    else:
+        raw_tok = raw.get("token", "")
+        token = raw_tok.strip() if type(raw_tok) is str else ""
 
     return {
         "enabled": enabled,

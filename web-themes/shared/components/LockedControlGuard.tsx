@@ -10,6 +10,8 @@ export interface LockedControlGuardProps {
   actionLabel?: string
   /** Optional handler for the quick action button. */
   onAction?: () => void
+  /** Disable the quick action button while an action is already in flight. */
+  actionDisabled?: boolean
   /** Compact inline mode for tightly grouped controls. */
   compact?: boolean
   /** Optional extra classes on outer wrapper. */
@@ -29,6 +31,7 @@ export function LockedControlGuard({
   reason,
   actionLabel,
   onAction,
+  actionDisabled = false,
   compact = false,
   className = '',
   children,
@@ -65,8 +68,9 @@ export function LockedControlGuard({
         {actionLabel && onAction && (
           <button
             type="button"
+            disabled={actionDisabled}
             onClick={onAction}
-            className="min-h-[28px] px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition-transform active:scale-[0.97]"
+            className="min-h-[28px] px-2.5 py-1 rounded-lg text-xs font-medium shrink-0 transition-transform active:scale-[0.97] disabled:opacity-55 disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--bg-surface)',
               color: 'var(--accent)',

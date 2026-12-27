@@ -131,6 +131,7 @@ def mcp_env(tmp_path, monkeypatch):
     init.openapi_115 = fake_115
 
     from app.core.config_store import build_default_config, save_config_atomic
+    from app.web import mcp as mcp_mod
     from app.web import themes as themes_mod
     from app.web.auth import hash_password
     from app.web.services import reset_web_caches
@@ -139,8 +140,10 @@ def mcp_env(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     monkeypatch.setattr(themes_mod, "OFFICIAL_THEMES_DIR", str(official_dir))
+    mcp_mod.reset_mcp_auth_rate_limiter()
 
     web_api_key = "t115_web_master_key_abcdef1234567890"
+    mcp_token = "t115_mcp_server_test_token_abcdef123456"
     cfg = build_default_config()
     cfg.update({
         "allowed_user": [555666777],
@@ -178,7 +181,7 @@ def mcp_env(tmp_path, monkeypatch):
         "mode": "full",
         "allow_destructive": False,
         "mask_sensitive": False,
-        "token": "",
+        "token": mcp_token,
     })
     save_config_atomic(cfg, config_file=init.CONFIG_FILE)
     init.init_db()
@@ -192,12 +195,14 @@ def mcp_env(tmp_path, monkeypatch):
         yield {
             "client": client,
             "web_api_key": web_api_key,
+            "mcp_token": mcp_token,
             "web_headers": web_headers,
             "fake_115": fake_115,
             "log_file": str(tmp_dir / "115bot.log"),
             "cfg_file": str(cfg_dir / "config.yaml"),
         }
     finally:
+        mcp_mod.reset_mcp_auth_rate_limiter()
         reset_web_caches()
         task_tracker.clear_tasks()
         (
@@ -241,7 +246,7 @@ def _call_tool(client, token: str, name: str, arguments=None):
 
 def test_01_protocol_lifecycle_http_methods_icon_and_limits(mcp_env):
     client = mcp_env["client"]
-    tok = mcp_env["web_api_key"]
+    tok = mcp_env["mcp_token"]
 
     # 1. Public icon SVG (GET & HEAD, no auth required)
     r_icon = client.get("/mcp/icon.svg")
@@ -343,9 +348,14 @@ def test_01_protocol_lifecycle_http_methods_icon_and_limits(mcp_env):
 
 
 def test_02_authentication_and_independent_token_rotation(mcp_env):
+    from app.core.config_store import update_config_fields
+    from app.web import mcp as mcp_mod
+
     client = mcp_env["client"]
     web_key = mcp_env["web_api_key"]
+    initial_mcp_token = mcp_env["mcp_token"]
     whdr = mcp_env["web_headers"]
+    mcp_mod.reset_mcp_auth_rate_limiter()
 
     # 1. Missing credentials -> 401 with WWW-Authenticate
     r_no_auth = _rpc(client, "ping")
@@ -356,16 +366,21 @@ def test_02_authentication_and_independent_token_rotation(mcp_env):
     assert _rpc(client, "ping", token="t115_wrong_token_0000").status_code == 401
     assert _rpc(client, "ping", token="t115_wrong_token_0000", use_x_api_key=True).status_code == 401
 
-    # 3. Default reuses Web API Key (both Bearer and X-API-Key accepted)
-    assert _rpc(client, "ping", token=web_key).status_code == 200
-    assert _rpc(client, "ping", token=web_key, use_x_api_key=True).status_code == 200
+    # 3. Web API Key MUST be rejected on /mcp (both Bearer and X-API-Key), while independent MCP token is accepted
+    assert _rpc(client, "ping", token=web_key).status_code == 401
+    assert _rpc(client, "ping", token=web_key, use_x_api_key=True).status_code == 401
+    # 5 consecutive 401 failures above trigger per-IP brute-force lockout; reset limiter before valid token checks
+    mcp_mod.reset_mcp_auth_rate_limiter()
+    assert _rpc(client, "ping", token=initial_mcp_token).status_code == 200
+    assert _rpc(client, "ping", token=initial_mcp_token, use_x_api_key=True).status_code == 200
 
-    # 4. Rotate to independent MCP token -> old Web API Key REJECTED on /mcp, new token ACCEPTED
+    # 4. Rotate to a fresh independent MCP token -> old token & Web API Key REJECTED, new token ACCEPTED
     r_rot = client.post("/api/v1/mcp/token/rotate", json={"use_web_api_key": False}, headers=whdr)
     assert r_rot.status_code == 200
     rot_data = r_rot.json()
     custom_token = rot_data["effective_token"]
     assert custom_token.startswith("t115_mcp_") and len(custom_token) == len("t115_mcp_") + 40
+    assert custom_token != initial_mcp_token
     assert rot_data["has_custom_token"] is True
     assert rot_data["using_web_api_key"] is False
     assert "****" in rot_data["token_masked"]
@@ -374,26 +389,27 @@ def test_02_authentication_and_independent_token_rotation(mcp_env):
     disk_cfg = yaml.safe_load(open(mcp_env["cfg_file"], "r", encoding="utf-8"))
     assert disk_cfg["mcp"]["token"] == custom_token
 
-    # Old Web API key now rejected on /mcp, custom token succeeds
+    # Old MCP token and Web API key rejected on /mcp, new independent token succeeds
+    assert _rpc(client, "ping", token=initial_mcp_token).status_code == 401
     assert _rpc(client, "ping", token=web_key).status_code == 401
     assert _rpc(client, "ping", token=custom_token).status_code == 200
     assert _rpc(client, "ping", token=custom_token, use_x_api_key=True).status_code == 200
 
-    # 5. Switch back to reusing Web API Key -> custom token rejected, Web API Key works again
+    # 5. Attempting to fall back to Web API Key (use_web_api_key=True) MUST be rejected with HTTP 422
     r_back = client.post("/api/v1/mcp/token/rotate", json={"use_web_api_key": True}, headers=whdr)
-    assert r_back.status_code == 200
-    back_data = r_back.json()
-    assert back_data["has_custom_token"] is False
-    assert back_data["using_web_api_key"] is True
-    assert back_data["effective_token"] == web_key
+    assert r_back.status_code == 422
 
+    # 6. When mcp.token is empty, /mcp MUST NOT fall back to web.api_key (returns 401)
+    update_config_fields(lambda cfg: cfg.setdefault("mcp", {}).__setitem__("token", ""))
+    r_empty = _rpc(client, "ping", token=web_key)
+    assert r_empty.status_code == 401
+    assert "not configured" in r_empty.json()["error"]["message"]
     assert _rpc(client, "ping", token=custom_token).status_code == 401
-    assert _rpc(client, "ping", token=web_key).status_code == 200
 
 
 def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
     client = mcp_env["client"]
-    tok = mcp_env["web_api_key"]
+    tok = mcp_env["mcp_token"]
     whdr = mcp_env["web_headers"]
 
     # 1. Disable MCP -> HTTP 503 with exact disabled error
@@ -471,7 +487,7 @@ def test_03_enabled_toggle_and_mode_scope_filtering(mcp_env):
 
 def test_04_tools_execution_safety_boundaries_and_audit_logs(mcp_env):
     client = mcp_env["client"]
-    tok = mcp_env["web_api_key"]
+    tok = mcp_env["mcp_token"]
     whdr = mcp_env["web_headers"]
     fake_115 = mcp_env["fake_115"]
 
@@ -503,6 +519,7 @@ def test_04_tools_execution_safety_boundaries_and_audit_logs(mcp_env):
         "super_secret_tg_api_hash",
         "super_secret_emby_key",
         mcp_env["web_api_key"],
+        mcp_env["mcp_token"],
         "pbkdf2_sha256",
     ):
         assert secret not in ov_text, f"Secret leaked in tg115_get_overview: {secret}"
@@ -638,7 +655,7 @@ def test_04_tools_execution_safety_boundaries_and_audit_logs(mcp_env):
 
 def test_05_mask_sensitive_privacy_redaction_across_tools(mcp_env):
     client = mcp_env["client"]
-    tok = mcp_env["web_api_key"]
+    tok = mcp_env["mcp_token"]
     whdr = mcp_env["web_headers"]
 
     from app.core import batch_task_manager as btm
@@ -832,19 +849,24 @@ def test_07_stdio_bridge_forwarding():
     bridge = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bridge)
 
-    # 1. Normal 200 response -> single-line JSON string
+    # 1. Normal 200 response -> single-line JSON string, Authorization set ONLY as unredirected header
     fake_200 = MagicMock()
     fake_200.status = 200
     fake_200.read.return_value = b'{"jsonrpc": "2.0", "id": 1, "result": {}}'
     fake_200.__enter__.return_value = fake_200
     fake_200.__exit__.return_value = False
 
-    with patch.object(bridge.urllib.request, "urlopen", return_value=fake_200) as mock_open:
+    fake_opener_200 = MagicMock()
+    fake_opener_200.open.return_value = fake_200
+    with patch.object(bridge, "_build_safe_opener", return_value=fake_opener_200) as mock_builder:
         out = bridge.forward_message('{"jsonrpc":"2.0","id":1,"method":"ping"}', "http://127.0.0.1:8115/mcp", "tok_abc", 10.0)
         assert json.loads(out) == {"jsonrpc": "2.0", "id": 1, "result": {}}
         assert "\n" not in out
-        req_obj = mock_open.call_args.args[0]
-        assert req_obj.headers.get("Authorization") == "Bearer tok_abc"
+        mock_builder.assert_called_once_with(allow_same_origin=False)
+        req_obj = fake_opener_200.open.call_args.args[0]
+        assert req_obj.get_header("Authorization") == "Bearer tok_abc"
+        assert "Authorization" in req_obj.unredirected_hdrs
+        assert "Authorization" not in req_obj.headers
 
     # 2. HTTP 202 notification -> None (nothing written to stdout)
     fake_202 = MagicMock()
@@ -853,7 +875,9 @@ def test_07_stdio_bridge_forwarding():
     fake_202.__enter__.return_value = fake_202
     fake_202.__exit__.return_value = False
 
-    with patch.object(bridge.urllib.request, "urlopen", return_value=fake_202):
+    fake_opener_202 = MagicMock()
+    fake_opener_202.open.return_value = fake_202
+    with patch.object(bridge, "_build_safe_opener", return_value=fake_opener_202):
         out_notif = bridge.forward_message(
             '{"jsonrpc":"2.0","method":"notifications/initialized"}',
             "http://127.0.0.1:8115/mcp",
@@ -861,6 +885,14 @@ def test_07_stdio_bridge_forwarding():
             10.0,
         )
         assert out_notif is None
+
+    # 2b. _SafeRedirectHandler blocks redirects by default to protect Bearer credentials
+    handler = bridge._SafeRedirectHandler(allow_same_origin=False)
+    sample_req = bridge.urllib.request.Request("https://127.0.0.1:8115/mcp", method="POST")
+    with pytest.raises(bridge.urllib.error.HTTPError) as exc_redir:
+        handler.redirect_request(sample_req, None, 302, "Found", {}, "https://evil.example.com/steal")
+    assert exc_redir.value.code == 302
+    assert "Redirect blocked" in str(exc_redir.value.reason)
 
     # 3. Invalid JSON input -> JSON-RPC -32700 parse error
     bad_out = bridge.forward_message("{broken", "http://127.0.0.1:8115/mcp", "tok_abc", 10.0)

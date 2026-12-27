@@ -1,5 +1,6 @@
 import React from 'react'
 import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react'
+import { getPrivacySafeMessage, usePrivacyMode } from '../hooks/usePrivacyMode'
 
 interface Props {
   src?: string
@@ -29,19 +30,26 @@ export function QrSafeFrame({
   onRetry,
   retrying = false,
 }: Props) {
+  const { privacyMode } = usePrivacyMode()
   const effectiveState: 'loading' | 'ready' | 'error' =
     state ?? (src ? 'ready' : 'loading')
+  const safeErrorMessage = getPrivacySafeMessage(
+    '二维码加载失败或已过期，请重新生成',
+    errorMessage,
+    privacyMode,
+  )
   const frameOuter = size + 34 // 208 + 32px padding (p-4) + 2px border = 242px
 
   return (
-    <div className="inline-flex flex-col items-center gap-2">
+    <div className="inline-flex flex-col items-center gap-2 max-w-full">
       {effectiveState === 'ready' && src ? (
         <div
           data-darkreader-ignore=""
-          className="rounded-2xl p-4 shadow-md flex items-center justify-center shrink-0"
+          className="rounded-2xl p-3 sm:p-4 shadow-md flex items-center justify-center shrink-0 max-w-full aspect-square"
           style={{
-            width: `${frameOuter}px`,
-            height: `${frameOuter}px`,
+            width: `min(${frameOuter}px, 100%)`,
+            height: 'auto',
+            maxHeight: `${frameOuter}px`,
             backgroundColor: '#ffffff',
             colorScheme: 'light',
             isolation: 'isolate',
@@ -55,10 +63,9 @@ export function QrSafeFrame({
             width={size}
             height={size}
             data-darkreader-ignore=""
-            className="block rounded-lg select-none"
+            className="block rounded-lg select-none max-w-full h-auto aspect-square"
             style={{
-              width: `${size}px`,
-              height: `${size}px`,
+              width: `min(${size}px, 100%)`,
               backgroundColor: '#ffffff',
               filter: 'none',
               imageRendering: 'pixelated',
@@ -67,10 +74,10 @@ export function QrSafeFrame({
         </div>
       ) : effectiveState === 'error' ? (
         <div
-          className="rounded-2xl p-5 flex flex-col items-center justify-center gap-3 text-center shrink-0"
+          className="rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-center gap-3 text-center shrink-0 max-w-full aspect-square"
           style={{
-            width: `${frameOuter}px`,
-            height: `${frameOuter}px`,
+            width: `min(${frameOuter}px, 100%)`,
+            maxHeight: `${frameOuter}px`,
             backgroundColor: 'var(--danger-soft)',
             border: '1px solid var(--danger-border)',
             color: 'var(--danger)',
@@ -78,13 +85,13 @@ export function QrSafeFrame({
           role="alert"
         >
           <AlertTriangle className="w-7 h-7 shrink-0" />
-          <div className="text-xs leading-relaxed font-medium">{errorMessage}</div>
+          <div className="text-xs leading-relaxed font-medium">{safeErrorMessage}</div>
           {onRetry && (
             <button
               type="button"
               disabled={retrying}
               onClick={onRetry}
-              className="min-h-[36px] min-w-[116px] px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-transform active:scale-[0.97] disabled:opacity-50"
+              className="min-h-[44px] sm:min-h-[36px] min-w-[116px] px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-transform active:scale-[0.97] disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-primary)',
@@ -101,10 +108,10 @@ export function QrSafeFrame({
         </div>
       ) : (
         <div
-          className="rounded-2xl p-5 flex flex-col items-center justify-center gap-3 text-center shrink-0"
+          className="rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-center gap-3 text-center shrink-0 max-w-full aspect-square"
           style={{
-            width: `${frameOuter}px`,
-            height: `${frameOuter}px`,
+            width: `min(${frameOuter}px, 100%)`,
+            maxHeight: `${frameOuter}px`,
             backgroundColor: 'var(--bg-subtle)',
             border: '1px solid var(--border-subtle)',
             color: 'var(--text-secondary)',

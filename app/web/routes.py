@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from app.utils.operation_log import clear_operation_logs, list_recent_operations, record_operation
 from app.utils.task_tracker import get_tracker_version
@@ -32,7 +32,14 @@ from app.web.auth import (
     set_session_cookie,
     update_web_password,
 )
-from app.web.qr_auth import QrRateLimitError, cancel_qr_session, get_qr_session_status, start_qr_session
+from app.web.qr_auth import (
+    QrRateLimitError,
+    cancel_qr_session,
+    cancel_reserved_web_oauth_session,
+    get_qr_session_status,
+    reserve_web_oauth_session,
+    start_qr_session,
+)
 from app.core.config_store import is_system_initialized
 from app.core.open_115 import RateLimitAPIError
 from app.core.tg_bot_manager import tg_bot_manager
@@ -63,6 +70,8 @@ from app.web.mcp import (
     update_mcp_settings_payload,
 )
 from app.web.services import (
+    ConfigValidationError,
+    ExtractSelectionRequiredError,
     batch_delete_cloud_tasks_payload,
     batch_delete_groups_payload,
     batch_retry_groups_payload,
@@ -197,7 +206,7 @@ class ClearCloudRequest(BaseModel):
 
 class BatchCloudDeleteRequest(BaseModel):
     info_hashes: List[str] = Field(..., min_length=1, description="要批量删除的 115 云端任务 info_hash 列表")
-    delete_source: bool = Field(default=False, description="是否同时删除网盘源文件")
+    delete_source: StrictBool = Field(default=False, description="是否同时删除网盘源文件")
 
 
 class BatchGroupsRequest(BaseModel):
@@ -205,10 +214,11 @@ class BatchGroupsRequest(BaseModel):
 
 
 class UpdateSettingsRequest(BaseModel):
-    auto_retry_enabled: Optional[bool] = None
-    retry_max_wait_hours: Optional[int] = None
-    notify_tg_on_web_download: Optional[bool] = None
-    default_save_path: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+    auto_retry_enabled: Optional[StrictBool] = None
+    retry_max_wait_hours: Optional[StrictInt] = None
+    notify_tg_on_web_download: Optional[StrictBool] = None
+    default_save_path: Optional[StrictStr] = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -225,7 +235,7 @@ class SetupCompleteRequest(BaseModel):
     username: str = Field(default="admin")
     password: str = Field(..., min_length=6)
     app_id_115: str = ""
-    tg_enabled: bool = True
+    tg_enabled: StrictBool = True
     bot_token: str = ""
     allowed_users: Optional[object] = None
     default_save_path: str = ""
@@ -256,18 +266,21 @@ class UpdateThemeStoreUrlRequest(BaseModel):
 
 
 class UpdateMcpSettingsRequest(BaseModel):
-    enabled: Optional[bool] = Field(default=None, description="是否启用 MCP 服务端")
+    enabled: Optional[StrictBool] = Field(default=None, description="是否启用 MCP 服务端")
     mode: Optional[str] = Field(default=None, description="权限模式：read_only | full")
-    allow_destructive: Optional[bool] = Field(default=None, description="是否允许通过 MCP 删除云端任务时同时删除网盘源文件")
-    mask_sensitive: Optional[bool] = Field(default=None, description="是否对 MCP 工具输出中的个人敏感信息自动脱敏")
+    allow_destructive: Optional[StrictBool] = Field(default=None, description="是否允许通过 MCP 删除云端任务时同时删除网盘源文件")
+    mask_sensitive: Optional[StrictBool] = Field(default=None, description="是否对 MCP 工具输出中的个人敏感信息自动脱敏")
 
 
 class RotateMcpTokenRequest(BaseModel):
-    use_web_api_key: bool = Field(default=False, description="为 true 时清空独立 MCP Token 并回退复用 Web API Key")
+    use_web_api_key: StrictBool = Field(
+        default=False,
+        description="已废弃参数（安全隔离要求禁止复用 Web API Key；传入 true 将返回 HTTP 422 拒绝）",
+    )
 
 
 class UpdateCloudExtractConfigRequest(BaseModel):
-    enabled: Optional[bool] = Field(default=None, description="是否启用 115 云端在线解压")
+    enabled: Optional[StrictBool] = Field(default=None, description="是否启用 115 云端在线解压")
     qr_app: Optional[str] = Field(default=None, description="默认扫码客户端槽位：alipaymini | wechatmini | tv | qandroid | web")
     min_interval_seconds: Optional[int] = Field(default=None, description="最小操作冷却间隔（1-60 秒）")
 
@@ -275,9 +288,9 @@ class UpdateCloudExtractConfigRequest(BaseModel):
 class ManageCloudExtractCookieRequest(BaseModel):
     action: str = Field(default="save", description="save | test | clear")
     cookie: Optional[str] = Field(default=None, description="手动粘贴的 115 Cookie（绝不写入 config.yaml 或明文回传）")
-    dry_run: bool = Field(default=False, description="为 true 时仅执行在线有效性预检，不落盘覆盖现有凭据")
-    verify: bool = Field(default=True, description="保存前是否先在线校验 Cookie 有效性")
-    auto_enable: Optional[bool] = Field(default=None, description="保存成功时是否自动开启 cloud_extract.enabled")
+    dry_run: StrictBool = Field(default=False, description="为 true 时仅执行在线有效性预检，不落盘覆盖现有凭据")
+    verify: StrictBool = Field(default=True, description="保存前是否先在线校验 Cookie 有效性")
+    auto_enable: Optional[StrictBool] = Field(default=None, description="保存成功时是否自动开启 cloud_extract.enabled")
 
 
 class CloudExtractQrStartRequest(BaseModel):
@@ -295,10 +308,11 @@ class CloudExtractStartRequest(BaseModel):
     pick_code: str = Field(..., description="压缩包的 115 pick_code")
     to_pid: str = Field(default="", description="解压目标目录 file_id（与 to_path 二选一）")
     to_path: str = Field(default="", description="解压目标网盘路径（不存在时通过官方 OpenAPI 自动创建）")
-    files: Optional[List[str]] = Field(default=None, description="可选指定解压的文件列表（留空则全部解压）")
+    files: Optional[List[str]] = Field(default=None, description="可选指定解压的文件列表")
     dirs: Optional[List[str]] = Field(default=None, description="可选指定解压的目录列表")
     dirname: str = Field(default="", description="可选压缩包内相对子目录")
     archive_name: str = Field(default="", description="可选压缩包名称（用于任务跟踪与审计记录）")
+    extract_all: StrictBool = Field(default=False, description="当未指定 files 与 dirs 时，必须显式设为 true 才允许全量解压")
 
 
 # ── Public Health, Setup Wizard & Auth ───────────────────────────────────────
@@ -313,13 +327,41 @@ async def api_setup_status():
     return await asyncio.to_thread(get_setup_status_payload)
 
 
+async def _run_qr_start_with_cancel_guard(
+    app_id_override: Optional[str],
+    *,
+    client_ip: str,
+) -> Dict:
+    """
+    Reserve unified OAuth version, cancel event, and deadline synchronously BEFORE dispatching
+    `asyncio.to_thread(start_qr_session, ...)`. On `asyncio.CancelledError` or ANY `BaseException`,
+    immediately invalidates the reserved session so the worker thread cannot register/commit tokens (R5 R3-P1-02).
+    """
+    oauth_ver, cancel_evt, deadline = reserve_web_oauth_session()
+    completed = False
+    try:
+        res = await asyncio.to_thread(
+            start_qr_session,
+            app_id_override,
+            client_ip=client_ip,
+            pre_reserved_oauth_version=oauth_ver,
+            pre_reserved_cancel_event=cancel_evt,
+            pre_reserved_deadline=deadline,
+        )
+        completed = True
+        return res
+    except BaseException:
+        if not completed:
+            cancel_reserved_web_oauth_session(oauth_ver, cancel_evt)
+        raise
+
+
 @router.post("/setup/qr/start", tags=["Setup Wizard"])
 async def api_setup_qr_start(request: Request, body: SetupQrStartRequest):
     if is_system_initialized():
         raise HTTPException(status_code=409, detail="系统已完成初始化，请登录后在控制台扫码")
     try:
-        return await asyncio.to_thread(
-            start_qr_session,
+        return await _run_qr_start_with_cancel_guard(
             body.app_id_115,
             client_ip=extract_client_ip(request),
         )
@@ -415,7 +457,13 @@ async def login(request: Request, body: LoginRequest, response: Response):
 async def logout(request: Request, response: Response):
     # Rotate `web.session_secret` atomically on authenticated logout to revoke ALL sessions across devices
     if _is_request_authenticated(request):
-        await asyncio.to_thread(rotate_session_secret)
+        try:
+            await asyncio.to_thread(rotate_session_secret)
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"轮换会话密钥失败，登出未能生效，请检查配置文件写权限: {e}",
+            )
         try:
             record_operation("Web", "退出登录", "已轮换会话密钥并吊销全端活跃会话")
         except Exception:
@@ -462,7 +510,10 @@ async def api_clear_operations(_: Dict = Depends(require_auth)):
 @router.post("/115/qr/start", tags=["115 QR Auth"])
 async def api_qr_start(request: Request, _: Dict = Depends(require_auth)):
     try:
-        return await asyncio.to_thread(start_qr_session, client_ip=extract_client_ip(request))
+        return await _run_qr_start_with_cancel_guard(
+            None,
+            client_ip=extract_client_ip(request),
+        )
     except RateLimitAPIError:
         raise
     except QrRateLimitError as e:
@@ -569,6 +620,7 @@ async def api_submit_file(
             custom_folder_name=resolved_folder,
             notify_tg=notify_tg,
             force_subfolder=bool(resolved_folder),
+            folder_strategy=parsed["folder_strategy"],
         )
         result["doc_kind"] = parsed["doc_kind"]
         result["file_name"] = parsed["file_name"]
@@ -628,7 +680,7 @@ async def api_submit_download(body: SubmitDownloadRequest, user: Dict = Depends(
 @router.get("/tasks", tags=["Task Queue"])
 async def api_list_tasks(
     filter: str = Query(default="all", description="all | run | retry | done | fail"),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=200, ge=1, le=500),
     _: Dict = Depends(require_auth),
 ):
     return await asyncio.to_thread(list_unified_tasks_payload, filter, limit)
@@ -725,16 +777,49 @@ async def api_cloud_tasks(
     return await asyncio.to_thread(get_cloud_tasks_payload, page, force)
 
 
+def _require_request_115_snapshot(request: Request, operation_label: str):
+    """
+    R10 R7-P0-01: Validate the immutable 115 account snapshot captured synchronously at HTTP
+    request arrival (BEFORE sync `require_auth` threadpool queueing!). Never re-captures a newly
+    authorized Account B if the request arrived while 115 credentials were empty!
+    """
+    from app.web.services import _is_authenticated_115_snapshot, _require_authenticated_115_snapshot
+
+    req_snap = getattr(request.state, "initial_115_account_snapshot", None)
+    if req_snap is None:
+        return _require_authenticated_115_snapshot(operation_label)
+    start_client, start_fp, start_ver, start_scope = req_snap
+    if start_client is None:
+        raise RuntimeError("115 客户端尚未初始化，请先在首页完成 115 扫码授权")
+    if not _is_authenticated_115_snapshot(start_client, start_fp, start_ver):
+        raise RuntimeError(
+            f"115 账号尚未授权或凭据快照为空（fp/version 无效），已拒绝执行{operation_label}，请先完成 115 扫码授权"
+        )
+    return start_client, start_fp, start_ver, start_scope
+
+
 @router.post("/cloud/tasks/batch-delete", tags=["115 Cloud Tasks"])
-async def api_batch_delete_cloud_tasks(body: BatchCloudDeleteRequest, user: Dict = Depends(require_auth)):
+async def api_batch_delete_cloud_tasks(
+    request: Request,
+    body: BatchCloudDeleteRequest,
+    user: Dict = Depends(require_auth),
+):
     try:
-        res = await asyncio.to_thread(batch_delete_cloud_tasks_payload, body.info_hashes, body.delete_source)
+        # R10 R7-P0-01: Use immutable account snapshot captured at request arrival (pre-auth)!
+        acct_snap = _require_request_115_snapshot(request, "批量删除云端离线任务")
+        res = await asyncio.to_thread(
+            batch_delete_cloud_tasks_payload,
+            body.info_hashes,
+            body.delete_source,
+            acct_snap,
+        )
         mode = "含源文件" if body.delete_source else "仅删记录"
+        switched_suffix = "（中途检测到账号切换已中止剩余条目）" if res.get("account_switched") else ""
         record_operation(
             _req_source(user),
             "批量删除115云端任务",
-            f"共 {res['total']} 条（{mode}）：成功 {res['deleted']}，失败 {res['failed']}",
-            status="ok" if res["failed"] == 0 else "warn",
+            f"共 {res['total']} 条（{mode}）：成功 {res['deleted']}，失败 {res['failed']}{switched_suffix}",
+            status="ok" if (res.get("ok") and res["failed"] == 0 and not res.get("account_switched")) else "warn",
         )
         return res
     except ValueError as e:
@@ -743,25 +828,79 @@ async def api_batch_delete_cloud_tasks(body: BatchCloudDeleteRequest, user: Dict
         raise HTTPException(status_code=503, detail=str(e))
 
 
+def _parse_strict_query_bool(raw: Optional[str], field_name: str, default: bool = False) -> bool:
+    """
+    Strictly parse exact query boolean literals (`"true"` / `"false"` ONLY — no case folding or
+    whitespace stripping!); reject `"TRUE"`, `" true "`, `"yes"`, `"1"`, `"on"` with HTTP 422.
+    """
+    if raw is None:
+        return default
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise HTTPException(
+        status_code=422,
+        detail=f"参数 {field_name} 仅允许精确字面量 \"true\" 或 \"false\"，收到 {raw!r}",
+    )
+
+
 @router.delete("/cloud/tasks/{info_hash}", tags=["115 Cloud Tasks"])
 async def api_delete_cloud_task(
     info_hash: str,
-    delete_source: bool = Query(default=False),
+    request: Request,
+    delete_source: Optional[str] = Query(default=None),
+    delete_source_file: Optional[str] = Query(default=None),
     user: Dict = Depends(require_auth),
 ):
+    ds_vals = request.query_params.getlist("delete_source")
+    dsf_vals = request.query_params.getlist("delete_source_file")
+    if len(ds_vals) > 1:
+        raise HTTPException(status_code=422, detail="参数 delete_source 不可重复传递")
+    if len(dsf_vals) > 1:
+        raise HTTPException(status_code=422, detail="参数 delete_source_file 不可重复传递")
+
+    raw_ds = ds_vals[0] if ds_vals else delete_source
+    raw_dsf = dsf_vals[0] if dsf_vals else delete_source_file
+
+    if raw_ds is not None and raw_dsf is not None:
+        b1 = _parse_strict_query_bool(raw_ds, "delete_source", default=False)
+        b2 = _parse_strict_query_bool(raw_dsf, "delete_source_file", default=False)
+        if b1 != b2:
+            raise HTTPException(status_code=422, detail="delete_source 与 delete_source_file 参数值冲突")
+        eff_delete_source = b1
+    elif raw_dsf is not None:
+        eff_delete_source = _parse_strict_query_bool(raw_dsf, "delete_source_file", default=False)
+    else:
+        eff_delete_source = _parse_strict_query_bool(raw_ds, "delete_source", default=False)
     try:
-        res = await asyncio.to_thread(delete_cloud_task_payload, info_hash, delete_source)
-        mode = "含源文件" if delete_source else "仅删记录"
+        # R10 R7-P0-01: Use immutable account snapshot captured at request arrival (pre-auth)!
+        acct_snap = _require_request_115_snapshot(request, "删除云端离线任务")
+        res = await asyncio.to_thread(delete_cloud_task_payload, info_hash, eff_delete_source, acct_snap)
+        mode = "含源文件" if eff_delete_source else "仅删记录"
         record_operation(_req_source(user), "删除115云端任务", f"{info_hash[:12]}...（{mode}）", status="ok" if res["ok"] else "error")
         return res
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.post("/cloud/tasks/clear", tags=["115 Cloud Tasks"])
-async def api_clear_cloud_tasks(body: ClearCloudRequest, user: Dict = Depends(require_auth)):
+async def api_clear_cloud_tasks(
+    request: Request,
+    body: ClearCloudRequest,
+    user: Dict = Depends(require_auth),
+):
+    if isinstance(body.flag, bool) or body.flag not in (0, 1, 2):
+        raise HTTPException(
+            status_code=400,
+            detail="flag 必须为 0(已完成任务记录)、1(全部任务记录) 或 2(失败任务)，禁止通过清空接口删除源文件",
+        )
     try:
-        res = await asyncio.to_thread(clear_cloud_tasks_payload, body.flag)
+        # R10 R7-P0-01: Use immutable account snapshot captured at request arrival (pre-auth)!
+        acct_snap = _require_request_115_snapshot(request, "清空云端离线任务")
+        res = await asyncio.to_thread(clear_cloud_tasks_payload, body.flag, acct_snap)
         label = {
             0: "已完成任务记录（不删源文件）",
             1: "全部任务记录（不删源文件）",
@@ -938,8 +1077,11 @@ async def api_cloud_extract_start(
             dirs=body.dirs,
             dirname=body.dirname,
             archive_name=body.archive_name,
+            extract_all=body.extract_all,
             source=_req_source(user),
         )
+    except ExtractSelectionRequiredError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
@@ -971,13 +1113,16 @@ async def api_get_settings(_: Dict = Depends(require_auth)):
 
 @router.patch("/settings", tags=["Settings & Logs"])
 async def api_update_settings(body: UpdateSettingsRequest, user: Dict = Depends(require_auth)):
-    res = await asyncio.to_thread(
-        update_settings_payload,
-        auto_retry_enabled=body.auto_retry_enabled,
-        retry_max_wait_hours=body.retry_max_wait_hours,
-        notify_tg_on_web_download=body.notify_tg_on_web_download,
-        default_save_path=body.default_save_path,
-    )
+    try:
+        res = await asyncio.to_thread(
+            update_settings_payload,
+            auto_retry_enabled=body.auto_retry_enabled,
+            retry_max_wait_hours=body.retry_max_wait_hours,
+            notify_tg_on_web_download=body.notify_tg_on_web_download,
+            default_save_path=body.default_save_path,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     parts = []
     if body.auto_retry_enabled is not None:
         parts.append(f"自动重试={'开启' if body.auto_retry_enabled else '关闭'}")
@@ -1057,6 +1202,11 @@ async def api_change_password(
         await asyncio.to_thread(update_web_password, body.new_password, body.new_username)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"保存新密码配置失败，凭据未变更，请检查配置文件写权限: {e}",
+        )
     new_user = get_web_username()
     set_session_cookie(response, new_user, request=request)
     record_operation(_req_source(user), "修改登录密码", f"更新 Web 账号「{new_user}」登录凭据")
@@ -1065,7 +1215,13 @@ async def api_change_password(
 
 @router.post("/settings/api-key/rotate", tags=["Settings & Logs"])
 async def api_rotate_key(user: Dict = Depends(require_auth)):
-    new_key = await asyncio.to_thread(rotate_api_key)
+    try:
+        new_key = await asyncio.to_thread(rotate_api_key)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"轮换 API Key 持久化失败，旧凭据保持不变: {e}",
+        )
     record_operation(_req_source(user), "轮换 API Key", "重新生成外部 REST API 密钥")
     return {"ok": True, "api_key": new_key}
 
@@ -1083,6 +1239,8 @@ async def api_save_full_config(body: Dict, user: Dict = Depends(require_auth)):
         res = await asyncio.to_thread(save_full_config_payload, body)
         record_operation(_req_source(user), "保存全量配置", "原子保存 config.yaml 并同步运行状态")
         return res
+    except ConfigValidationError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1094,7 +1252,11 @@ async def api_tg_status(_: Dict = Depends(require_auth)):
 
 @router.post("/tg/restart", tags=["Telegram Bot"])
 async def api_tg_restart(user: Dict = Depends(require_auth)):
-    st = await asyncio.to_thread(tg_bot_manager.sync_with_config)
+    restart_fn = getattr(tg_bot_manager, "restart", None)
+    if callable(restart_fn):
+        st = await asyncio.to_thread(restart_fn)
+    else:
+        st = await asyncio.to_thread(tg_bot_manager.sync_with_config)
     record_operation(_req_source(user), "热重启 TG Bot", f"当前状态：{st.get('state')}")
     return st
 
@@ -1102,7 +1264,7 @@ async def api_tg_restart(user: Dict = Depends(require_auth)):
 @router.get("/config/export", tags=["Configuration"])
 async def api_export_config(user: Dict = Depends(require_auth)):
     yaml_text = await asyncio.to_thread(export_config_yaml_payload)
-    record_operation(_req_source(user), "导出配置", "导出版本化 config.yaml")
+    record_operation(_req_source(user), "导出配置", "导出版本化 config.yaml（已自动脱敏凭据）")
     return Response(
         content=yaml_text,
         media_type="application/x-yaml; charset=utf-8",
@@ -1129,6 +1291,8 @@ async def api_import_config(
         return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/logs", tags=["Settings & Logs"])
@@ -1421,11 +1585,11 @@ async def api_rotate_mcp_token(
     user: Dict = Depends(require_auth),
 ):
     use_web = bool(body.use_web_api_key) if body is not None else False
-    res = await asyncio.to_thread(rotate_mcp_token_payload, use_web_api_key=use_web)
-    if use_web:
-        record_operation(_req_source(user), "切换MCP令牌", "已清空独立 MCP Token 并回退复用 Web API Key")
-    else:
-        record_operation(_req_source(user), "轮换MCP令牌", "已生成新的独立 MCP Token")
+    try:
+        res = await asyncio.to_thread(rotate_mcp_token_payload, use_web_api_key=use_web)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    record_operation(_req_source(user), "轮换MCP令牌", "已生成新的独立 MCP Token")
     return res
 
 
@@ -1459,7 +1623,7 @@ async def api_events_stream(
                         break
                 cur_ver = get_tracker_version()
                 if cur_ver != last_ver or (now - last_push) >= 5.0:
-                    snapshot = await asyncio.to_thread(list_unified_tasks_payload, "all", 100)
+                    snapshot = await asyncio.to_thread(list_unified_tasks_payload, "all", 200)
                     last_ver = cur_ver
                     last_push = now
                     yield f"event: tasks\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"

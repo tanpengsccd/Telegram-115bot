@@ -33,7 +33,9 @@ import { Toaster, toast } from 'sonner'
 import {
   ApiError,
   api,
+  clearAccountScopedCaches,
   clearAllClientCache,
+  markAuthSessionActive,
   setUnauthorizedHandler,
   type ThemeMode,
 } from '@shared/api/client'
@@ -41,7 +43,12 @@ import {
   THEME_MODE_STORAGE_KEY,
   useColorMode,
 } from '@shared/hooks/useColorMode'
-import { maskAccount, usePrivacyMode } from '@shared/hooks/usePrivacyMode'
+import {
+  getPrivacySafeErrorMessage,
+  maskAccount,
+  readStoredPrivacyMode,
+  usePrivacyMode,
+} from '@shared/hooks/usePrivacyMode'
 import {
   scrollToSettingAnchor,
   useUrlRouter,
@@ -180,16 +187,74 @@ export default function App() {
   const [themeOptions, setThemeOptions] = useState<EmeraldThemeOptions>(() => readLocalOptions())
   const [themeDisplayName, setThemeDisplayName] = useState('Emerald')
   const [cmdOpen, setCmdOpen] = useState(false)
-  const [qrTriggerCount, setQrTriggerCount] = useState(0)
+  const [autoOpenQr, setAutoOpenQr] = useState(false)
+  const [settingsDiscardNonce, setSettingsDiscardNonce] = useState(0)
   const [cloudViewTrigger, setCloudViewTrigger] = useState<{ view: CloudSubView; nonce: number } | null>(null)
   const [runtimePreview, setRuntimePreview] = useState(false)
   const [docsEnabled, setDocsEnabled] = useState(false)
 
   // Unsaved settings navigation guard (replaces window.confirm with DangerConfirmModal)
   const [settingsDirty, setSettingsDirty] = useState(false)
+  const [settingsSaveBarHeight, setSettingsSaveBarHeight] = useState(0)
+  const [topNavClearance, setTopNavClearance] = useState(68)
+  const desktopHeaderRef = useRef<HTMLElement | null>(null)
+  const mobileHeaderRef = useRef<HTMLElement | null>(null)
+  const settingsSubbarRef = useRef<HTMLDivElement | null>(null)
   const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null)
+  // P2-R01: Align mobile/tablet viewport breakpoint to 1024px (lg) so Toaster matches bottom nav & sticky save bar
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(max-width: 1023px)').matches
+      : false,
+  )
 
   const optionsDebounceRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(max-width: 1023px)')
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches)
+    setIsMobileViewport(mq.matches)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    mq.addListener(onChange)
+    return () => mq.removeListener(onChange)
+  }, [])
+
+  // P2-05: Measure actual sticky top header + settings sub-bar height so top-center/top-right Toasts never overlap nav chrome
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const fallback = tab === 'settings' ? 124 : 68
+    const measure = () => {
+      const nodes = [desktopHeaderRef.current, mobileHeaderRef.current, settingsSubbarRef.current]
+      let maxBottom = 0
+      for (const el of nodes) {
+        if (!el) continue
+        const r = el.getBoundingClientRect()
+        if (r.height > 0 && r.bottom > 0 && r.top >= -1 && r.bottom <= 240) {
+          maxBottom = Math.max(maxBottom, Math.ceil(r.bottom))
+        }
+      }
+      setTopNavClearance(maxBottom > 0 ? maxBottom + 12 : fallback)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    window.addEventListener('scroll', measure, { passive: true })
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure)
+      if (desktopHeaderRef.current) ro.observe(desktopHeaderRef.current)
+      if (mobileHeaderRef.current) ro.observe(mobileHeaderRef.current)
+      if (settingsSubbarRef.current) ro.observe(settingsSubbarRef.current)
+    }
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('scroll', measure)
+      ro?.disconnect()
+    }
+  }, [tab, isMobileViewport, username, initialized])
 
   const isPreviewMode =
     runtimePreview ||
@@ -218,6 +283,7 @@ export default function App() {
   useEffect(() => {
     if (tab !== 'settings') {
       setSettingsDirty(false)
+      setSettingsSaveBarHeight(0)
     }
     if (tab !== 'cloud') {
       setCloudViewTrigger(null)
@@ -366,6 +432,7 @@ export default function App() {
       nextSection?: SettingsSection,
       replace = false,
       nextTaskFilter?: TaskFilter,
+      after?: () => void,
     ) => {
       const leavingDirtySettings =
         tab === 'settings' &&
@@ -375,11 +442,14 @@ export default function App() {
       if (leavingDirtySettings) {
         setPendingLeaveAction(() => () => {
           setSettingsDirty(false)
+          setSettingsDiscardNonce((n) => n + 1)
           navigate(nextTab, nextSection, replace, nextTaskFilter)
+          after?.()
         })
         return
       }
       navigate(nextTab, nextSection, replace, nextTaskFilter)
+      after?.()
     },
     [tab, section, settingsDirty, navigate],
   )
@@ -387,16 +457,23 @@ export default function App() {
   const executeLogout = useCallback(async () => {
     if (loggingOut) return
     setLoggingOut(true)
+    let serverRevoked = false
     try {
       await api.logout()
+      serverRevoked = true
     } catch {
-      // Clear local session even if server cookie already expired
+      serverRevoked = false
     } finally {
+      clearAccountScopedCaches()
       clearAllClientCache()
       setSettingsDirty(false)
       setUsername(null)
       setLoggingOut(false)
-      toast.success('已安全退出登录')
+      if (serverRevoked) {
+        toast.success('已安全退出登录')
+      } else {
+        toast.warning('本地已清理，但服务端会话吊销未确认，请检查网络后重新登录或再次退出')
+      }
     }
   }, [loggingOut])
 
@@ -405,6 +482,7 @@ export default function App() {
     if (tab === 'settings' && settingsDirty) {
       setPendingLeaveAction(() => () => {
         setSettingsDirty(false)
+        setSettingsDiscardNonce((n) => n + 1)
         void executeLogout()
       })
       return
@@ -432,6 +510,7 @@ export default function App() {
       if (leavingDirtySettings) {
         setPendingLeaveAction(() => () => {
           setSettingsDirty(false)
+          setSettingsDiscardNonce((n) => n + 1)
           navigate(targetTab, targetSection)
           scrollToSettingAnchor(settingId)
         })
@@ -448,6 +527,7 @@ export default function App() {
       const leavingDirtySettings = tab === 'settings' && settingsDirty
       const run = () => {
         setSettingsDirty(false)
+        setSettingsDiscardNonce((n) => n + 1)
         navigate('cloud')
         setCloudViewTrigger((prev) => ({ view, nonce: (prev?.nonce ?? 0) + 1 }))
       }
@@ -461,9 +541,14 @@ export default function App() {
   )
 
   const handleTriggerQr = useCallback(() => {
-    guardedNavigate('dashboard')
-    setQrTriggerCount((c) => c + 1)
+    guardedNavigate('dashboard', undefined, false, undefined, () => {
+      setAutoOpenQr(true)
+    })
   }, [guardedNavigate])
+
+  const handleAutoOpenQrConsumed = useCallback(() => {
+    setAutoOpenQr(false)
+  }, [])
 
   // Command Palette bilingual index
   const commandItems = useMemo<CommandItem[]>(() => {
@@ -881,7 +966,7 @@ export default function App() {
               控制台服务暂时无法连接
             </h1>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              {bootError}
+              {getPrivacySafeErrorMessage(bootError, '服务连接暂不可用，请检查服务状态后重试', privacyMode)}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
@@ -917,6 +1002,7 @@ export default function App() {
           colorMode={mode}
           onColorModeChange={handleColorModeChange}
           onComplete={(u) => {
+            markAuthSessionActive()
             setInitialized(true)
             setUsername(u)
             toast.success('初始化完成，欢迎使用 Emerald Command')
@@ -934,8 +1020,9 @@ export default function App() {
           colorMode={mode}
           onColorModeChange={handleColorModeChange}
           onSuccess={(u) => {
+            markAuthSessionActive()
             setUsername(u)
-            toast.success(`欢迎回来，${maskAccount(u, privacyMode)}`)
+            toast.success(`欢迎回来，${maskAccount(u, readStoredPrivacyMode())}`)
           }}
         />
         <Toaster position="bottom-right" richColors theme={resolved} />
@@ -944,14 +1031,22 @@ export default function App() {
   }
 
   const badgeText = isPreviewMode ? '预览' : themeDisplayName
-  const mobileToastBottom = tab === 'settings' && settingsDirty ? 140 : 78
-  const desktopToastBottom = tab === 'settings' && settingsDirty ? 72 : 20
+  // P2-R01 & P1-1: Desktop (>= 1024px) sticky save bar clearance from viewport bottom (+ 16px breathing room);
+  // on very tall viewports with short collapsed settings content, switch Toaster to top-right to prevent collision or top clipping
+  const desktopToastBottom =
+    tab === 'settings' && settingsDirty ? Math.max(84, settingsSaveBarHeight + 16) : 20
+  const useTopRightForShortSettings =
+    !isMobileViewport &&
+    tab === 'settings' &&
+    settingsDirty &&
+    typeof window !== 'undefined' &&
+    desktopToastBottom > Math.floor(window.innerHeight * 0.45)
 
   return (
     <MotionConfig reducedMotion={themeOptions.reduce_motion ? 'always' : 'user'}>
       <div className="min-h-screen em-canvas flex flex-col">
         {/* DESKTOP SINGLE-TIER 56px COMMAND BAR (>= 1024px lg, z-40) */}
-        <header className="hidden lg:block sticky top-0 z-40 shrink-0">
+        <header ref={desktopHeaderRef} className="hidden lg:block sticky top-0 z-40 shrink-0">
           <div
             className="h-14"
             style={{
@@ -1038,7 +1133,7 @@ export default function App() {
                   <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
                   <span className="hidden xl:inline">搜索命令…</span>
                   <kbd
-                    className="hidden xl:inline-flex px-1.5 py-0.5 text-[11px] font-mono rounded"
+                    className="hidden xl:inline-flex px-1.5 py-0.5 text-xs font-mono rounded"
                     style={{
                       backgroundColor: 'var(--bg-subtle)',
                       color: 'var(--text-secondary)',
@@ -1097,17 +1192,18 @@ export default function App() {
 
         {/* COMPACT & MOBILE STICKY TOP BAR (< 1024px lg, solid opaque surface) */}
         <header
+          ref={mobileHeaderRef}
           className="em-mobile-topbar lg:hidden sticky top-0 z-40"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderBottom: '1px solid var(--border-strong)',
           }}
         >
-          <div className="em-mobile-topbar-inner h-14 safe-px flex items-center justify-between gap-2">
+          <div className="em-mobile-topbar-inner h-14 safe-px flex items-center justify-between gap-1.5">
             <button
               type="button"
               onClick={() => guardedNavigate('dashboard')}
-              className="em-mobile-brand flex items-center gap-2 min-w-0 min-h-[44px]"
+              className="em-mobile-brand flex items-center gap-1.5 sm:gap-2 min-w-0 min-h-[44px]"
             >
               <EmeraldBrandMark size={28} />
               <div className="flex items-center gap-1.5 min-w-0">
@@ -1129,17 +1225,21 @@ export default function App() {
               </div>
             </button>
 
-            <div className="em-mobile-topbar-actions flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <div className="em-mobile-topbar-actions flex items-center gap-0.5 sm:gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
                 aria-label="打开命令面板"
-                className="em-btn-secondary w-10 h-10 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center"
-                style={{ color: 'var(--accent)' }}
+                className="w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 active:scale-[0.97] transition-transform"
               >
-                <Search className="w-4 h-4" />
+                <span
+                  className="em-btn-secondary w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <Search className="w-4 h-4" />
+                </span>
               </button>
-              {/* Compact single cycling toggle on narrow phones (<640px) so 4-char page title never truncates */}
+              {/* Compact single cycling toggle on narrow phones (<640px) with genuine 44x44px hit area and zero overlap */}
               <button
                 type="button"
                 onClick={() => {
@@ -1148,16 +1248,20 @@ export default function App() {
                 }}
                 aria-label={`切换外观模式（当前：${mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '跟随系统'}）`}
                 title={`点击切换浅/深/系统（当前：${mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '跟随系统'}）`}
-                className="sm:hidden em-btn-secondary w-10 h-10 rounded-xl flex items-center justify-center"
-                style={{ color: 'var(--accent)' }}
+                className="sm:hidden w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 active:scale-[0.97] transition-transform"
               >
-                {mode === 'light' ? (
-                  <Sun className="w-4 h-4" />
-                ) : mode === 'dark' ? (
-                  <Moon className="w-4 h-4" />
-                ) : (
-                  <Monitor className="w-4 h-4" />
-                )}
+                <span
+                  className="em-btn-secondary w-9 h-9 rounded-xl flex items-center justify-center"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  {mode === 'light' ? (
+                    <Sun className="w-4 h-4" />
+                  ) : mode === 'dark' ? (
+                    <Moon className="w-4 h-4" />
+                  ) : (
+                    <Monitor className="w-4 h-4" />
+                  )}
+                </span>
               </button>
               <div className="hidden sm:inline-flex">
                 <ColorModeToggle mode={mode} onChange={handleColorModeChange} />
@@ -1172,14 +1276,18 @@ export default function App() {
                 disabled={loggingOut}
                 onClick={handleLogout}
                 aria-label={loggingOut ? '退出中…' : '退出登录'}
-                className="em-btn-secondary w-10 h-10 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center disabled:opacity-60"
-                style={{ color: 'var(--text-secondary)' }}
+                className="w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 active:scale-[0.97] transition-transform disabled:opacity-60"
               >
-                {loggingOut ? (
-                  <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
-                ) : (
-                  <LogOut className="w-4 h-4" />
-                )}
+                <span
+                  className="em-btn-secondary w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {loggingOut ? (
+                    <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
+                  ) : (
+                    <LogOut className="w-4 h-4" />
+                  )}
+                </span>
               </button>
             </div>
           </div>
@@ -1188,6 +1296,7 @@ export default function App() {
         {/* SETTINGS-ONLY DOMAIN SUB-BAR (Breadcrumbs + 4 Setting Domains; unsticks at max-height: 500px) */}
         {tab === 'settings' && (
           <div
+            ref={settingsSubbarRef}
             className="em-settings-subbar sticky top-14 z-30"
             style={{
               backgroundColor: 'var(--bg-subbar)',
@@ -1268,7 +1377,8 @@ export default function App() {
             {tab === 'dashboard' && (
               <DashboardPage
                 onNavigate={guardedNavigate}
-                qrTriggerCount={qrTriggerCount}
+                autoOpenQr={autoOpenQr}
+                onAutoOpenQrConsumed={handleAutoOpenQrConsumed}
                 docsEnabled={docsEnabled}
               />
             )}
@@ -1299,6 +1409,11 @@ export default function App() {
                 section={section}
                 onSectionChange={(sec) => guardedNavigate('settings', sec)}
                 onDirtyChange={setSettingsDirty}
+                onSaveBarHeightChange={setSettingsSaveBarHeight}
+                onUsernameChange={(nextUser) => {
+                  setUsername((prev) => (prev ? nextUser : prev))
+                }}
+                discardSignal={settingsDiscardNonce}
                 docsEnabled={docsEnabled}
               />
             )}
@@ -1365,13 +1480,19 @@ export default function App() {
           onCancel={() => setPendingLeaveAction(null)}
         />
 
-        {/* Top-Center Rich Sonner Toaster (Never collides with bottom save bars OR top-right controls/sub-tabs) */}
+        {/* Responsive Sonner Toaster: Desktop bottom-right (or top-right below full header/subbar on short tall pages), Tablet/Mobile top-center below active header */}
         <Toaster
-          position="top-center"
+          position={isMobileViewport ? 'top-center' : useTopRightForShortSettings ? 'top-right' : 'bottom-right'}
           richColors
           theme={resolved}
-          offset={{ top: 12 }}
-          mobileOffset={{ top: 62, left: 12, right: 12 }}
+          offset={
+            isMobileViewport
+              ? { top: topNavClearance, left: 12, right: 12 }
+              : useTopRightForShortSettings
+              ? { top: topNavClearance, right: 16 }
+              : { bottom: desktopToastBottom, right: 16 }
+          }
+          mobileOffset={{ top: topNavClearance, left: 12, right: 12 }}
         />
       </div>
     </MotionConfig>

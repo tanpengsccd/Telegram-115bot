@@ -6,12 +6,43 @@
 """
 
 import init
+import os
+import re
 import sqlite3
 import uuid
 import time
 from datetime import datetime, timedelta
+from app.utils.file_link_parser import canonicalize_download_link
 from app.utils.sqlitelib import SqlLiteLib
 from typing import List, Dict, Optional
+
+PATH_UNCONFIRMED_STATUS = "path_unconfirmed"
+_CONFIRMED_GROUP_STATUSES_SQL = "('pending', 'partial', 'completed', 'failed')"
+_VALID_INITIAL_STATUSES = frozenset({"pending", PATH_UNCONFIRMED_STATUS})
+
+
+def normalize_cloud_path(path: Optional[str]) -> str:
+    """规范化 115 云盘路径（统一正斜杠、折叠重复斜杠、去末尾斜杠但保留根 '/'）。"""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    raw = re.sub(r"/+", "/", raw)
+    if raw != "/":
+        raw = raw.rstrip("/")
+    return raw
+
+
+def join_cloud_path(parent_path: Optional[str], folder_name: Optional[str]) -> str:
+    """按明确父目录 + 子目录名语义拼接完整目标路径（绝不使用 endswith 猜测父目录是否已含子目录）。"""
+    norm_parent = normalize_cloud_path(parent_path)
+    norm_folder = str(folder_name or "").strip().replace("\\", "/").strip("/")
+    if norm_parent and norm_folder:
+        if norm_parent == "/":
+            return f"/{norm_folder}"
+        return f"{norm_parent}/{norm_folder}"
+    if norm_parent:
+        return norm_parent
+    return f"/{norm_folder}" if norm_folder else ""
 
 
 def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] = None, run_migration: bool = True):
@@ -28,16 +59,19 @@ def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] =
         if reset_sql:
             conn.execute_sql("DROP TABLE IF EXISTS batch_task_group")
             conn.execute_sql("DROP TABLE IF EXISTS batch_task_item")
+            conn.execute_sql("DROP TABLE IF EXISTS ownership_quarantine")
             if getattr(init, "logger", None):
                 init.logger.info("🗑️ 已清理旧的批量任务数据库表（RESET_SQL=True）")
 
-        # 批量任务组表（使用整数时间戳，记录原始消息ID以便后台重试完成后引用）
+        # 批量任务组表（使用整数时间戳，记录原始消息ID、实际生效目标路径与目录 CID）
         create_group_table = """
         CREATE TABLE IF NOT EXISTS batch_task_group (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             group_id TEXT UNIQUE NOT NULL,
             folder_name TEXT NOT NULL,
             save_path TEXT NOT NULL,
+            effective_target_path TEXT DEFAULT '',
+            target_cid TEXT DEFAULT '',
             total_count INTEGER NOT NULL,
             success_count INTEGER DEFAULT 0,
             failed_count INTEGER DEFAULT 0,
@@ -50,7 +84,7 @@ def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] =
         """
         conn.execute_sql(create_group_table)
 
-        # 兼容旧库：若缺少 chat_id / origin_message_id 字段则自动迁移补列
+        # 兼容旧库：若缺少 chat_id / origin_message_id / target_cid / effective_target_path 字段则自动迁移补列
         existing_cols = {
             row.get("name") for row in (conn.query_all("PRAGMA table_info(batch_task_group)") or [])
             if isinstance(row, dict)
@@ -59,8 +93,12 @@ def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] =
             conn.execute_sql("ALTER TABLE batch_task_group ADD COLUMN chat_id INTEGER")
         if "origin_message_id" not in existing_cols:
             conn.execute_sql("ALTER TABLE batch_task_group ADD COLUMN origin_message_id INTEGER")
+        if "target_cid" not in existing_cols:
+            conn.execute_sql("ALTER TABLE batch_task_group ADD COLUMN target_cid TEXT DEFAULT ''")
+        if "effective_target_path" not in existing_cols:
+            conn.execute_sql("ALTER TABLE batch_task_group ADD COLUMN effective_target_path TEXT DEFAULT ''")
 
-        # 批量任务项表（使用整数时间戳）
+        # 批量任务项表（使用整数时间戳，持久化归属标记、目录 CID、云端哈希与 task_id 供重试/孤儿恢复安全校验）
         create_item_table = """
         CREATE TABLE IF NOT EXISTS batch_task_item (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,18 +111,48 @@ def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] =
             last_retry_at INTEGER,
             next_retry_at INTEGER,
             completed_at INTEGER,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            owned_by_current_submit INTEGER DEFAULT 0,
+            cloud_wp_path_id TEXT DEFAULT '',
+            cloud_info_hash TEXT DEFAULT '',
+            task_id TEXT DEFAULT '',
+            account_fingerprint TEXT DEFAULT '',
+            account_token_version INTEGER DEFAULT 0
         )
         """
         conn.execute_sql(create_item_table)
 
-        # 兼容旧库：补充「本轮等待时长」字段（用于 2 倍指数退避重试）
+        # 兼容旧库：补充「本轮等待时长」与「提交归属/目标目录 CID/云端哈希/task_id/账号指纹与版本」字段
         item_cols = {
             row.get("name") for row in (conn.query_all("PRAGMA table_info(batch_task_item)") or [])
             if isinstance(row, dict)
         }
         if "current_wait" not in item_cols:
             conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN current_wait INTEGER")
+        if "owned_by_current_submit" not in item_cols:
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN owned_by_current_submit INTEGER DEFAULT 0")
+        if "cloud_wp_path_id" not in item_cols:
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN cloud_wp_path_id TEXT DEFAULT ''")
+        if "cloud_info_hash" not in item_cols:
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN cloud_info_hash TEXT DEFAULT ''")
+        if "task_id" not in item_cols:
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN task_id TEXT DEFAULT ''")
+        if "account_fingerprint" not in item_cols:
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN account_fingerprint TEXT DEFAULT ''")
+        if "account_token_version" not in item_cols:
+            conn.execute_sql("ALTER TABLE batch_task_item ADD COLUMN account_token_version INTEGER DEFAULT 0")
+
+        # 独立持久化归属隔离表（P1-06：当 batch_task_item UPDATE 被阻断或 sidecar 写失败时仍保留跨重启隔离记录；item_id=0 表示全局 fail-closed 锁）
+        conn.execute_sql(
+            """
+            CREATE TABLE IF NOT EXISTS ownership_quarantine (
+                item_id INTEGER PRIMARY KEY,
+                group_id TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
 
         # 幂等创建热路径查询索引（按 group_id 查明细 + 按 status/next_retry_at 扫描到期重试任务）
         conn.execute_sql("CREATE INDEX IF NOT EXISTS idx_bti_group_id ON batch_task_item(group_id)")
@@ -143,6 +211,8 @@ def create_batch_task_group(
     chat_id: Optional[int] = None,
     origin_message_id: Optional[int] = None,
     created_at: Optional[int] = None,
+    *,
+    initial_status: str = "pending",
 ) -> str:
     """
     创建任务组（批量或单链接）
@@ -154,16 +224,23 @@ def create_batch_task_group(
         chat_id: 用户聊天ID（用于后台重试通知）
         origin_message_id: 原始添加任务的消息ID（用于引用回复）
         created_at: 任务添加时间（默认当前时间）
+        initial_status: 初始状态（'pending' 或隔离态 'path_unconfirmed'）
 
     Returns:
         group_id: 任务组唯一标识
     """
+    eff_status = str(initial_status or "pending").strip()
+    if eff_status not in _VALID_INITIAL_STATUSES:
+        raise ValueError(f"非法任务组初始状态: {initial_status!r}")
     current_timestamp = int(time.time())
     created_timestamp = int(created_at) if created_at else current_timestamp
+    norm_save = normalize_cloud_path(save_path)
+    norm_folder = str(folder_name or "").strip().replace("\\", "/").strip("/")
+    eff_target = join_cloud_path(norm_save, norm_folder)
     sql = """
     INSERT INTO batch_task_group
-    (group_id, folder_name, save_path, total_count, status, chat_id, origin_message_id, created_at, updated_at)
-    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+    (group_id, folder_name, save_path, effective_target_path, total_count, status, chat_id, origin_message_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
     group_id = ""
     max_attempts = 5
@@ -175,9 +252,11 @@ def create_batch_task_group(
                     sql,
                     (
                         candidate_id,
-                        folder_name or "",
-                        save_path,
+                        norm_folder,
+                        norm_save,
+                        eff_target,
                         total_count,
+                        eff_status,
                         chat_id,
                         origin_message_id,
                         created_timestamp,
@@ -191,40 +270,560 @@ def create_batch_task_group(
                     raise
 
     if getattr(init, "logger", None):
-        init.logger.info(f"📦 创建批量任务组: {group_id}, 文件夹: {folder_name}, 任务数: {total_count}")
+        init.logger.info(
+            f"📦 创建批量任务组: {group_id}, 文件夹: {folder_name}, 任务数: {total_count}, 初始状态: {eff_status}"
+        )
     return group_id
 
 
-def save_batch_task_items(group_id: str, links: List[Dict]) -> None:
+def save_batch_task_items(
+    group_id: str,
+    links: List[Dict],
+    *,
+    initial_status: str = "pending",
+) -> None:
     """
     保存批量任务项（单连接单事务原子写入，不吞异常）
 
     Args:
         group_id: 任务组ID
         links: 链接列表，格式: [{"link": "magnet:...", "type": DownloadUrlType}, ...]
+        initial_status: 初始状态（'pending' 或隔离态 'path_unconfirmed'）
     """
     from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
 
+    eff_status = str(initial_status or "pending").strip()
+    if eff_status not in _VALID_INITIAL_STATUSES:
+        raise ValueError(f"非法任务项初始状态: {initial_status!r}")
+
     current_timestamp = int(time.time())
+    next_retry_val = None if eff_status == PATH_UNCONFIRMED_STATUS else current_timestamp
+    from app.core.open_115_offline import OpenAPI115OfflineMixin
+
     rows = []
     for link_info in (links or []):
         magnet = (link_info.get("link", "") if isinstance(link_info, dict) else "") or ""
         if not magnet:
             continue
-        rows.append((group_id, magnet, BASE_RETRY_WAIT_SECONDS, current_timestamp, current_timestamp))
+        owned_flag = 1 if (isinstance(link_info, dict) and link_info.get("owned_by_current_submit") is True) else 0
+        wp_cid = str(link_info.get("wp_path_id") or "").strip() if isinstance(link_info, dict) else ""
+        ih_val = (
+            str(link_info.get("cloud_info_hash") or link_info.get("info_hash") or "").strip()
+            if isinstance(link_info, dict)
+            else ""
+        )
+        tid_val = ""
+        if isinstance(link_info, dict):
+            alias_vals: List[str] = []
+            tid_conflict = False
+            for tid_key in ("task_id", "cloud_task_id", "id"):
+                if tid_key in link_info and link_info.get(tid_key) is not None and link_info.get(tid_key) != "":
+                    parsed_t, inv_t = OpenAPI115OfflineMixin._parse_valid_task_id(link_info.get(tid_key))
+                    if inv_t:
+                        tid_conflict = True
+                        break
+                    if parsed_t:
+                        alias_vals.append(parsed_t)
+            if tid_conflict or len(set(alias_vals)) > 1:
+                owned_flag = 0
+                tid_val = ""
+            elif alias_vals:
+                tid_val = alias_vals[0]
+        acct_fp = str(link_info.get("account_fingerprint") or "").strip() if isinstance(link_info, dict) else ""
+        raw_acct_ver = link_info.get("account_token_version") if isinstance(link_info, dict) else 0
+        acct_ver = raw_acct_ver if (type(raw_acct_ver) is int and raw_acct_ver > 0) else 0
+        rows.append((
+            group_id,
+            magnet,
+            eff_status,
+            BASE_RETRY_WAIT_SECONDS,
+            next_retry_val,
+            current_timestamp,
+            owned_flag,
+            wp_cid,
+            ih_val,
+            tid_val,
+            acct_fp,
+            acct_ver,
+        ))
 
     if rows:
         sql = """
         INSERT INTO batch_task_item
-        (group_id, magnet, status, retry_count, current_wait, next_retry_at, created_at)
-        VALUES (?, ?, 'pending', 0, ?, ?, ?)
+        (group_id, magnet, status, retry_count, current_wait, next_retry_at, created_at,
+         owned_by_current_submit, cloud_wp_path_id, cloud_info_hash, task_id, account_fingerprint, account_token_version)
+        VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         with SqlLiteLib() as sqlite:
             with sqlite.transaction():
                 sqlite.executemany_strict(sql, rows)
 
     if getattr(init, "logger", None):
-        init.logger.info(f"💾 已保存 {len(rows)} 个批量任务项到组 {group_id}")
+        init.logger.info(f"💾 已保存 {len(rows)} 个批量任务项到组 {group_id} (status={eff_status})")
+
+
+def _ensure_ownership_quarantine_table(sqlite: SqlLiteLib) -> None:
+    sqlite.execute_strict(
+        """
+        CREATE TABLE IF NOT EXISTS ownership_quarantine (
+            item_id INTEGER PRIMARY KEY,
+            group_id TEXT DEFAULT '',
+            reason TEXT DEFAULT '',
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
+
+
+def record_ownership_quarantine_in_db(
+    item_ids: Optional[List[int]] = None,
+    *,
+    group_id: str = "",
+    reason: str = "",
+    global_block: bool = False,
+) -> bool:
+    """将撤销归属失败或 sidecar 损坏的隔离记录写入独立 SQLite 表 ownership_quarantine（不受 batch_task_item 触发器影响）。"""
+    clean_ids = sorted({
+        int(x) for x in (item_ids or [])
+        if x is not None and not isinstance(x, bool) and int(x) > 0
+    })
+    if global_block:
+        clean_ids = [0] + clean_ids
+    if not clean_ids and not str(group_id or "").strip():
+        return True
+    gid = str(group_id or "").strip()
+    rsn = str(reason or "revoke_failed").strip()[:200]
+    now_ts = int(time.time())
+    try:
+        with SqlLiteLib() as sqlite:
+            with sqlite.transaction():
+                _ensure_ownership_quarantine_table(sqlite)
+                if clean_ids:
+                    for qid in clean_ids:
+                        sqlite.execute_strict(
+                            """
+                            INSERT OR REPLACE INTO ownership_quarantine (item_id, group_id, reason, created_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (qid, gid, rsn, now_ts),
+                        )
+                elif gid:
+                    sqlite.execute_strict(
+                        """
+                        INSERT OR REPLACE INTO ownership_quarantine (item_id, group_id, reason, created_at)
+                        VALUES (0, ?, ?, ?)
+                        """,
+                        (gid, rsn, now_ts),
+                    )
+        return True
+    except Exception as e:
+        if getattr(init, "logger", None):
+            init.logger.warn(f"写入 SQLite 归属隔离表 ownership_quarantine 失败: {e}")
+        return False
+
+
+def clear_ownership_quarantine_in_db(item_ids: Optional[List[int]] = None) -> bool:
+    """当某任务项在后续事务中确认成功撤销旧归属后，从 SQLite 隔离表移除对应 item_id（绝不清零全局锁 item_id=0）。"""
+    clean_ids = sorted({
+        int(x) for x in (item_ids or [])
+        if x is not None and not isinstance(x, bool) and int(x) > 0
+    })
+    if not clean_ids:
+        return True
+    db_file = str(getattr(init, "DB_FILE", "") or "").strip()
+    if not db_file:
+        return True
+    if db_file != ":memory:" and not db_file.startswith("file:") and not os.path.exists(db_file):
+        return True
+    try:
+        with SqlLiteLib() as sqlite:
+            exists = sqlite.query_one(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ownership_quarantine'"
+            )
+            if not exists:
+                return True
+            with sqlite.transaction():
+                placeholders = ",".join("?" for _ in clean_ids)
+                sqlite.execute_strict(
+                    f"DELETE FROM ownership_quarantine WHERE item_id IN ({placeholders})",
+                    tuple(clean_ids),
+                )
+        return True
+    except Exception:
+        return False
+
+
+def is_ownership_quarantined_in_db(
+    item_id: Optional[int] = None,
+    *,
+    group_id: str = "",
+) -> bool:
+    """
+    查询 SQLite 独立表 ownership_quarantine 是否命中全局锁 (item_id=0)、指定 item_id 或指定 group_id；
+    若表存在且查询抛异常则 fail-closed 返回 True！
+    """
+    db_file = str(getattr(init, "DB_FILE", "") or "").strip()
+    if not db_file:
+        return False
+    if db_file != ":memory:" and not db_file.startswith("file:") and not os.path.exists(db_file):
+        return False
+    gid = str(group_id or "").strip()
+    try:
+        with SqlLiteLib() as sqlite:
+            exists = sqlite.query_one_strict(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ownership_quarantine'"
+            )
+            if not exists:
+                return False
+            # 全局锁 item_id=0 立即阻断所有自动删记录与清理
+            global_cnt = sqlite.query_one_strict(
+                "SELECT COUNT(*) FROM ownership_quarantine WHERE item_id = 0"
+            )
+            if int(global_cnt or 0) > 0:
+                return True
+            if item_id is not None and not isinstance(item_id, bool) and int(item_id) > 0:
+                item_cnt = sqlite.query_one_strict(
+                    "SELECT COUNT(*) FROM ownership_quarantine WHERE item_id = ?",
+                    (int(item_id),),
+                )
+                if int(item_cnt or 0) > 0:
+                    return True
+            if gid:
+                grp_cnt = sqlite.query_one_strict(
+                    "SELECT COUNT(*) FROM ownership_quarantine WHERE group_id = ?",
+                    (gid,),
+                )
+                if int(grp_cnt or 0) > 0:
+                    return True
+            return False
+    except Exception as e:
+        if getattr(init, "logger", None):
+            init.logger.warn(f"查询 SQLite 归属隔离表异常，启用 fail-closed 保护: {e}")
+        return True
+
+
+def mark_task_items_ownership(
+    group_id: str,
+    owned_keys: List[str],
+    *,
+    wp_path_id: str = "",
+    account_fingerprint: str = "",
+    account_token_version: int = 0,
+    info_hash_map: Optional[Dict[str, str]] = None,
+    task_id_map: Optional[Dict[str, str]] = None,
+) -> int:
+    """将经请求级明细显式确认 owned_by_current_submit=True 的任务项持久化归属标记、目标目录 CID、哈希、task_id 与账号范围。"""
+    from app.core.open_115_offline import OpenAPI115OfflineMixin
+
+    gid = str(group_id or "").strip()
+    norm_keys = {str(k or "").strip() for k in (owned_keys or []) if str(k or "").strip()}
+    if not gid or not norm_keys:
+        return 0
+    wp_clean = str(wp_path_id or "").strip()
+    fp_clean = str(account_fingerprint or "").strip()
+    ver_clean = account_token_version if (type(account_token_version) is int and account_token_version > 0) else 0
+    ih_lookup = info_hash_map if isinstance(info_hash_map, dict) else {}
+    tid_lookup = task_id_map if isinstance(task_id_map, dict) else {}
+    updated = 0
+    with SqlLiteLib() as sqlite:
+        rows = sqlite.query_all(
+            "SELECT id, magnet FROM batch_task_item WHERE group_id = ?",
+            (gid,),
+        ) or []
+        matched = []
+        for row in rows:
+            m = str(row.get("magnet") or "").strip()
+            ck = canonicalize_download_link(m) or m
+            if m in norm_keys or ck in norm_keys:
+                ih_val = str(ih_lookup.get(ck) or ih_lookup.get(m) or "").strip()
+                raw_tid = tid_lookup.get(ck) if ck in tid_lookup else tid_lookup.get(m)
+                tid_parsed, tid_inv = OpenAPI115OfflineMixin._parse_valid_task_id(raw_tid)
+                if tid_inv:
+                    continue
+                matched.append((int(row["id"]), ih_val, tid_parsed or ""))
+        if matched:
+            with sqlite.transaction():
+                for item_id, ih_val, tid_val in matched:
+                    cur = sqlite.execute_strict(
+                        """
+                        UPDATE batch_task_item
+                        SET owned_by_current_submit = 1,
+                            cloud_wp_path_id = CASE WHEN ? != '' THEN ? ELSE cloud_wp_path_id END,
+                            cloud_info_hash = CASE WHEN ? != '' THEN ? ELSE cloud_info_hash END,
+                            task_id = CASE WHEN ? != '' THEN ? ELSE task_id END,
+                            account_fingerprint = CASE WHEN ? != '' THEN ? ELSE account_fingerprint END,
+                            account_token_version = CASE WHEN ? > 0 THEN ? ELSE account_token_version END
+                        WHERE id = ?
+                        """,
+                        (wp_clean, wp_clean, ih_val, ih_val, tid_val, tid_val, fp_clean, fp_clean, ver_clean, ver_clean, item_id),
+                    )
+                    updated += int(cur.rowcount or 0)
+    return updated
+
+
+def revoke_task_items_ownership(
+    group_id: str,
+    *,
+    item_ids: Optional[List[int]] = None,
+    magnets: Optional[List[str]] = None,
+) -> int:
+    """
+    在发起新一轮重提之前，在同一 SQLite 事务中原子撤销待重提项的全部旧归属证据：
+    - 置 owned_by_current_submit=0, cloud_wp_path_id='', cloud_info_hash='', task_id='',
+      account_fingerprint='', account_token_version=0；
+    - 严格走 execute_strict，并在同一事务内校验：
+      1) 目标行集合实际总更新行数 rowcount == len(unique_ids)（阻断 SQLite RAISE(IGNORE) 触发器 0 行更新旁路！）；
+      2) UPDATE 后立即 SELECT 复核每一目标行确实满足 owned_by_current_submit == 0 及清空后字段；
+      任一行未成功撤销时先尽力将对应项写入独立 ownership_quarantine 表，再立即抛出 RuntimeError 并回滚事务！
+    """
+    gid = str(group_id or "").strip()
+    target_ids: set = set()
+    for raw_id in (item_ids or []):
+        if raw_id is not None and not isinstance(raw_id, bool):
+            target_ids.add(int(raw_id))
+
+    magnet_keys: set = set()
+    for raw_m in (magnets or []):
+        m = str(raw_m or "").strip()
+        if not m:
+            continue
+        ck = canonicalize_download_link(m) or m
+        magnet_keys.add(m)
+        if ck:
+            magnet_keys.add(ck)
+
+    if not target_ids and not (gid and magnet_keys):
+        return 0
+
+    cleared = 0
+    unique_ids: List[int] = sorted(target_ids)
+    try:
+        with SqlLiteLib() as sqlite:
+            with sqlite.transaction():
+                if gid and magnet_keys:
+                    rows = sqlite.query_all_strict(
+                        "SELECT id, magnet FROM batch_task_item WHERE group_id = ?",
+                        (gid,),
+                    ) or []
+                    for row in rows:
+                        m = str(row.get("magnet") or "").strip()
+                        ck = canonicalize_download_link(m) or m
+                        if m in magnet_keys or ck in magnet_keys:
+                            target_ids.add(int(row["id"]))
+
+                unique_ids = sorted(target_ids)
+                if not unique_ids:
+                    return 0
+
+                for item_id in unique_ids:
+                    cur = sqlite.execute_strict(
+                        """
+                        UPDATE batch_task_item
+                        SET owned_by_current_submit = 0,
+                            cloud_wp_path_id = '',
+                            cloud_info_hash = '',
+                            task_id = '',
+                            account_fingerprint = '',
+                            account_token_version = 0
+                        WHERE id = ?
+                        """,
+                        (item_id,),
+                    )
+                    rc = int(cur.rowcount or 0)
+                    if rc != 1:
+                        raise RuntimeError(
+                            f"撤销任务项归属影响行数异常 (item_id={item_id}, rowcount={rc}, expected=1)"
+                        )
+                    cleared += rc
+
+                if cleared != len(unique_ids):
+                    raise RuntimeError(
+                        f"撤销任务项归属总影响行数异常 (cleared={cleared}, expected={len(unique_ids)})"
+                    )
+
+                placeholders = ",".join("?" for _ in unique_ids)
+                verify_rows = sqlite.query_all_strict(
+                    f"""
+                    SELECT id, owned_by_current_submit, cloud_wp_path_id, cloud_info_hash,
+                           task_id, account_fingerprint, account_token_version
+                    FROM batch_task_item
+                    WHERE id IN ({placeholders})
+                    """,
+                    tuple(unique_ids),
+                ) or []
+                if len(verify_rows) != len(unique_ids):
+                    raise RuntimeError(
+                        f"撤销任务项归属后复核行数缺失 (found={len(verify_rows)}, expected={len(unique_ids)})"
+                    )
+                for vrow in verify_rows:
+                    vid = int(vrow["id"])
+                    if (
+                        int(vrow.get("owned_by_current_submit") or 0) != 0
+                        or str(vrow.get("cloud_wp_path_id") or "") != ""
+                        or str(vrow.get("cloud_info_hash") or "") != ""
+                        or str(vrow.get("task_id") or "") != ""
+                        or str(vrow.get("account_fingerprint") or "") != ""
+                        or int(vrow.get("account_token_version") or 0) != 0
+                    ):
+                        raise RuntimeError(
+                            f"撤销任务项归属后状态复核失败 (item_id={vid}, row={vrow!r})"
+                        )
+        return cleared
+    except Exception as rev_exc:
+        if unique_ids or gid:
+            record_ownership_quarantine_in_db(
+                unique_ids,
+                group_id=gid,
+                reason=f"revoke_failed:{type(rev_exc).__name__}",
+            )
+        raise
+
+
+def set_task_items_ownership_from_detail(
+    group_id: str,
+    detail,
+    *,
+    submitted_magnets: Optional[List[str]] = None,
+) -> Dict[str, int]:
+    """
+    根据每一轮离线提交返回的请求级不可变明细，在同一事务中**原子覆盖**本轮提交子项的数据库归属状态：
+    - 显式 owned_by_current_submit is True 且 task_id/id 与 info_hash 无别名冲突的子项 -> 置 owned_by_current_submit=1，
+      并持久化 cloud_wp_path_id、cloud_info_hash、task_id、account_fingerprint 与 account_token_version；
+    - 本轮提交但非归属或存在身份冲突的子项（如 existing / existing_active / existing_done / failed / unknown）->
+      强制清零 owned_by_current_submit=0、cloud_wp_path_id=''、cloud_info_hash=''、task_id=''、
+      account_fingerprint=''、account_token_version=0！
+    """
+    from collections.abc import Mapping
+    from app.core.open_115_offline import OpenAPI115OfflineMixin, extract_owned_submit_keys
+
+    gid = str(group_id or "").strip()
+    if not gid:
+        return {"owned_updated": 0, "cleared_updated": 0}
+
+    _ok, owned_keys, non_owned_keys = extract_owned_submit_keys(detail)
+    detail_wp = str(detail.get("wp_path_id") or "").strip() if isinstance(detail, Mapping) else ""
+    detail_fp = str(detail.get("account_fingerprint") or "").strip() if isinstance(detail, Mapping) else ""
+    raw_det_ver = detail.get("account_token_version") if isinstance(detail, Mapping) else 0
+    detail_ver = raw_det_ver if (type(raw_det_ver) is int and raw_det_ver > 0) else 0
+
+    owned_meta_by_key: Dict[str, Dict[str, str]] = {}
+    conflicted_keys: set = set()
+    if isinstance(detail, Mapping):
+        for item in (detail.get("results") or ()):
+            if not isinstance(item, Mapping):
+                continue
+            u = str(item.get("url") or item.get("link") or "").strip()
+            ck = str(item.get("canonical_key") or "").strip() or canonicalize_download_link(u) or u
+            if not ck:
+                continue
+            if item.get("owned_by_current_submit") is True and ck in owned_keys:
+                tid_val, tid_inv = OpenAPI115OfflineMixin._extract_canonical_task_id(item)
+                ih_val, ih_inv = OpenAPI115OfflineMixin._extract_canonical_info_hash(item)
+                if tid_inv or ih_inv:
+                    conflicted_keys.add(ck)
+                    if u:
+                        conflicted_keys.add(u)
+                    continue
+                owned_meta_by_key[ck] = {
+                    "wp_path_id": str(item.get("wp_path_id") or detail_wp).strip(),
+                    "info_hash": ih_val or "",
+                    "task_id": tid_val or "",
+                }
+                if u:
+                    owned_meta_by_key[u] = owned_meta_by_key[ck]
+
+    owned_keys = set(owned_keys) - conflicted_keys
+    non_owned_keys = set(non_owned_keys) | conflicted_keys
+
+    submitted_keys = set(non_owned_keys)
+    for raw_m in (submitted_magnets or []):
+        m = str(raw_m or "").strip()
+        if not m:
+            continue
+        ck = canonicalize_download_link(m) or m
+        submitted_keys.add(m)
+        if ck:
+            submitted_keys.add(ck)
+
+    owned_updated = 0
+    cleared_updated = 0
+    with SqlLiteLib() as sqlite:
+        rows = sqlite.query_all(
+            "SELECT id, magnet FROM batch_task_item WHERE group_id = ?",
+            (gid,),
+        ) or []
+        to_own = []
+        to_clear = []
+        for row in rows:
+            item_id = int(row["id"])
+            m = str(row.get("magnet") or "").strip()
+            ck = canonicalize_download_link(m) or m
+            if (m in owned_keys or ck in owned_keys) and not (m in non_owned_keys or ck in non_owned_keys):
+                meta = owned_meta_by_key.get(ck) or owned_meta_by_key.get(m) or {}
+                to_own.append((
+                    item_id,
+                    str(meta.get("wp_path_id") or detail_wp).strip(),
+                    str(meta.get("info_hash") or "").strip(),
+                    str(meta.get("task_id") or "").strip(),
+                ))
+            elif m in submitted_keys or ck in submitted_keys:
+                to_clear.append(item_id)
+
+        if to_own or to_clear:
+            with sqlite.transaction():
+                for item_id, wp_val, ih_val, tid_val in to_own:
+                    cur = sqlite.execute_strict(
+                        """
+                        UPDATE batch_task_item
+                        SET owned_by_current_submit = 1,
+                            cloud_wp_path_id = CASE WHEN ? != '' THEN ? ELSE cloud_wp_path_id END,
+                            cloud_info_hash = ?,
+                            task_id = ?,
+                            account_fingerprint = ?,
+                            account_token_version = ?
+                        WHERE id = ?
+                        """,
+                        (wp_val, wp_val, ih_val, tid_val, detail_fp, detail_ver, item_id),
+                    )
+                    rc = int(cur.rowcount or 0)
+                    if rc != 1:
+                        raise RuntimeError(
+                            f"写回任务项归属影响行数异常 (item_id={item_id}, rowcount={rc}, expected=1)"
+                        )
+                    owned_updated += rc
+                for item_id in to_clear:
+                    cur = sqlite.execute_strict(
+                        """
+                        UPDATE batch_task_item
+                        SET owned_by_current_submit = 0,
+                            cloud_wp_path_id = '',
+                            cloud_info_hash = '',
+                            task_id = '',
+                            account_fingerprint = '',
+                            account_token_version = 0
+                        WHERE id = ?
+                        """,
+                        (item_id,),
+                    )
+                    rc = int(cur.rowcount or 0)
+                    if rc != 1:
+                        raise RuntimeError(
+                            f"清零任务项归属影响行数异常 (item_id={item_id}, rowcount={rc}, expected=1)"
+                        )
+                    cleared_updated += rc
+                if to_clear:
+                    placeholders = ",".join("?" for _ in to_clear)
+                    vrows = sqlite.query_all_strict(
+                        f"SELECT id, owned_by_current_submit, task_id FROM batch_task_item WHERE id IN ({placeholders})",
+                        tuple(to_clear),
+                    ) or []
+                    if len(vrows) != len(to_clear) or any(
+                        int(r.get("owned_by_current_submit") or 0) != 0 or str(r.get("task_id") or "") != ""
+                        for r in vrows
+                    ):
+                        raise RuntimeError(f"清零任务项归属后状态复核失败: {vrows!r}")
+
+    return {"owned_updated": owned_updated, "cleared_updated": cleared_updated}
 
 
 def update_task_item_status(magnet: str, group_id: str, status: str, resource_name: Optional[str] = None) -> None:
@@ -294,14 +893,21 @@ def update_task_group_counts(group_id: str) -> None:
                 "SELECT COUNT(*) FROM batch_task_item WHERE group_id = ? AND (status = 'failed' OR status = 'dead')",
                 (group_id,),
             )
+            unconfirmed_raw = sqlite.query_one_strict(
+                "SELECT COUNT(*) FROM batch_task_item WHERE group_id = ? AND status = 'path_unconfirmed'",
+                (group_id,),
+            )
             if success_raw is None or failed_raw is None:
                 return
             success_count = int(success_raw)
             failed_count = int(failed_raw)
+            unconfirmed_count = int(unconfirmed_raw or 0)
 
             current_timestamp = int(time.time())
             new_status = None
-            if total_count > 0 and (success_count + failed_count >= total_count):
+            if unconfirmed_count > 0:
+                new_status = PATH_UNCONFIRMED_STATUS
+            elif total_count > 0 and (success_count + failed_count >= total_count):
                 new_status = "completed" if failed_count == 0 else "partial"
 
             if new_status is not None:
@@ -348,7 +954,7 @@ def calculate_next_retry_time(retry_count: int) -> int:
 
 def get_pending_retry_tasks() -> List[Dict]:
     """
-    获取已到期的待重试任务（next_retry_at <= now）
+    获取已到期的待重试任务（next_retry_at <= now；仅接受已确认组状态，彻底排除 path_unconfirmed）
 
     Returns:
         待重试任务列表
@@ -356,44 +962,297 @@ def get_pending_retry_tasks() -> List[Dict]:
     current_timestamp = int(time.time())
 
     with SqlLiteLib() as sqlite:
-        sql = """
-        SELECT * FROM batch_task_item
-        WHERE status = 'failed'
-        AND COALESCE(next_retry_at, 0) <= ?
-        ORDER BY next_retry_at ASC
+        sql = f"""
+        SELECT bti.* FROM batch_task_item bti
+        INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+        WHERE bti.status = 'failed'
+        AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+        AND COALESCE(bti.next_retry_at, 0) <= ?
+        ORDER BY bti.next_retry_at ASC
         LIMIT 100
         """
         tasks = sqlite.query_all(sql, (current_timestamp,))
         return tasks if tasks else []
 
 
-def schedule_retry_attempt(item_id: int, retry_count: int, wait_seconds: int, now: Optional[int] = None) -> None:
-    """记录一次重新提交：更新尝试次数、本轮等待时长与下次检查时间。"""
-    now_ts = int(now or time.time())
+def get_due_retry_tasks_for_group(group_id: str, now: Optional[int] = None) -> List[Dict]:
+    """在持有组锁后重新查询该任务组当前仍到期的 failed 子项（仅接受已确认组状态），杜绝使用加锁前过期快照。"""
+    current_timestamp = int(time.time()) if now is None else int(now)
     with SqlLiteLib() as sqlite:
-        sqlite.execute_sql(
+        sql = f"""
+        SELECT bti.* FROM batch_task_item bti
+        INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+        WHERE bti.group_id = ?
+        AND bti.status = 'failed'
+        AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+        AND COALESCE(bti.next_retry_at, 0) <= ?
+        ORDER BY bti.id ASC
+        """
+        tasks = sqlite.query_all(sql, (group_id, current_timestamp))
+        return tasks if tasks else []
+
+
+get_due_retry_tasks = get_due_retry_tasks_for_group
+
+
+def get_orphaned_pending_tasks(
+    stale_seconds: int = 1800,
+    exclude_group_ids: Optional[set] = None,
+    now: Optional[int] = None,
+) -> List[Dict]:
+    """查询超时且非当前活跃执行者的遗留 pending 子项（仅接受已确认组状态，彻底排除 path_unconfirmed）。"""
+    now_ts = int(time.time()) if now is None else int(now)
+    cutoff = now_ts - max(0, int(stale_seconds))
+    excluded = {str(g) for g in (exclude_group_ids or set()) if g}
+
+    with SqlLiteLib() as sqlite:
+        if int(stale_seconds) <= 0:
+            sql = f"""
+            SELECT bti.* FROM batch_task_item bti
+            INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+            WHERE bti.status = 'pending'
+            AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+            AND COALESCE(bti.next_retry_at, 0) <= ?
+            ORDER BY bti.created_at ASC, bti.id ASC
+            LIMIT 200
             """
-            UPDATE batch_task_item
-            SET status = 'failed', retry_count = ?, current_wait = ?, last_retry_at = ?, next_retry_at = ?
-            WHERE id = ?
-            """,
-            (int(retry_count), int(wait_seconds), now_ts, now_ts + int(wait_seconds), item_id),
-        )
+            rows = sqlite.query_all(sql, (now_ts,)) or []
+        else:
+            sql = f"""
+            SELECT bti.* FROM batch_task_item bti
+            INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+            WHERE bti.status = 'pending'
+            AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+            AND bti.created_at <= ?
+            AND COALESCE(bti.next_retry_at, 0) <= ?
+            ORDER BY bti.created_at ASC, bti.id ASC
+            LIMIT 200
+            """
+            rows = sqlite.query_all(sql, (cutoff, now_ts)) or []
+
+    if excluded:
+        rows = [r for r in rows if str(r.get("group_id") or "") not in excluded]
+    return rows
 
 
-def defer_retry_attempt(item_id: int, delay_seconds: int) -> None:
-    """提交失败时推迟下次检查（不计入尝试次数）。"""
+def get_pending_items_for_group(
+    group_id: str,
+    stale_seconds: int = 1800,
+    now: Optional[int] = None,
+) -> List[Dict]:
+    """在组锁内重查该组待恢复的孤立 pending 子项（仅接受已确认组状态，彻底排除 path_unconfirmed）。"""
+    now_ts = int(time.time()) if now is None else int(now)
+    cutoff = now_ts - max(0, int(stale_seconds))
     with SqlLiteLib() as sqlite:
-        sqlite.execute_sql(
-            "UPDATE batch_task_item SET next_retry_at = ? WHERE id = ?",
-            (int(time.time()) + int(delay_seconds), item_id),
+        if int(stale_seconds) <= 0:
+            sql = f"""
+            SELECT bti.* FROM batch_task_item bti
+            INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+            WHERE bti.group_id = ? AND bti.status = 'pending'
+            AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+            AND COALESCE(bti.next_retry_at, 0) <= ?
+            ORDER BY bti.id ASC
+            """
+            return sqlite.query_all(sql, (group_id, now_ts)) or []
+        sql = f"""
+        SELECT bti.* FROM batch_task_item bti
+        INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+        WHERE bti.group_id = ? AND bti.status = 'pending'
+        AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+        AND bti.created_at <= ?
+        AND COALESCE(bti.next_retry_at, 0) <= ?
+        ORDER BY bti.id ASC
+        """
+        return sqlite.query_all(sql, (group_id, cutoff, now_ts)) or []
+
+
+def transition_pending_item_to_failed(item_id: int, defer_seconds: int = 0) -> bool:
+    """条件将单个孤立 pending 子项转为可重试 failed（仅在自身为 pending 且所属任务组已确认路径时生效）。"""
+    from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
+
+    next_at = int(time.time()) + max(0, int(defer_seconds or 0))
+    with SqlLiteLib() as sqlite:
+        cur = sqlite.execute_strict(
+            f"""
+            UPDATE batch_task_item
+            SET status = 'failed', current_wait = COALESCE(current_wait, ?), next_retry_at = ?
+            WHERE id = ? AND status = 'pending'
+            AND EXISTS (
+                SELECT 1 FROM batch_task_group btg
+                WHERE btg.group_id = batch_task_item.group_id
+                AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+            )
+            """,
+            (BASE_RETRY_WAIT_SECONDS, next_at, int(item_id)),
         )
+        return (cur.rowcount or 0) > 0
+
+
+def defer_pending_item(item_id: int, delay_seconds: int) -> bool:
+    """推迟孤立 pending 子项的下一次云端复查时间（仅在仍为 pending 时生效）。"""
+    next_at = int(time.time()) + max(1, int(delay_seconds))
+    with SqlLiteLib() as sqlite:
+        cur = sqlite.execute_strict(
+            "UPDATE batch_task_item SET next_retry_at = ? WHERE id = ? AND status = 'pending'",
+            (next_at, int(item_id)),
+        )
+        return (cur.rowcount or 0) > 0
+
+
+def update_task_item_status_conditional(
+    item_id: int,
+    new_status: str,
+    *,
+    expected_statuses: tuple = ("failed", "pending", "dead"),
+    expected_retry_count: Optional[int] = None,
+    resource_name: Optional[str] = None,
+) -> bool:
+    """带旧状态与 retry_count 乐观校验的任务项状态更新；受影响行数为 0 时返回 False。"""
+    if not expected_statuses:
+        return False
+    placeholders = ",".join("?" for _ in expected_statuses)
+    where_parts = [f"id = ?", f"status IN ({placeholders})"]
+    where_params: list = [int(item_id), *expected_statuses]
+    if expected_retry_count is not None:
+        where_parts.append("COALESCE(retry_count, 0) = ?")
+        where_params.append(int(expected_retry_count))
+    where_sql = " AND ".join(where_parts)
+
+    with SqlLiteLib() as sqlite:
+        if new_status == "success":
+            completed_ts = int(time.time())
+            sql = f"""
+            UPDATE batch_task_item
+            SET status = 'success',
+                resource_name = COALESCE(NULLIF(?, ''), resource_name),
+                completed_at = ?
+            WHERE {where_sql}
+            """
+            cur = sqlite.execute_strict(sql, (resource_name or "", completed_ts, *where_params))
+        elif new_status == "failed":
+            from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
+            now_ts = int(time.time())
+            sql = f"""
+            UPDATE batch_task_item
+            SET status = 'failed',
+                resource_name = COALESCE(NULLIF(?, ''), resource_name),
+                current_wait = COALESCE(current_wait, ?),
+                next_retry_at = CASE WHEN last_retry_at IS NULL THEN ? ELSE next_retry_at END
+            WHERE {where_sql}
+            """
+            cur = sqlite.execute_strict(sql, (resource_name or "", BASE_RETRY_WAIT_SECONDS, now_ts, *where_params))
+        else:
+            sql = f"UPDATE batch_task_item SET status = ? WHERE {where_sql}"
+            cur = sqlite.execute_strict(sql, (new_status, *where_params))
+        return (cur.rowcount or 0) > 0
+
+
+def schedule_retry_attempt(
+    item_id: int,
+    retry_count: int,
+    wait_seconds: int,
+    now: Optional[int] = None,
+    *,
+    expected_status: Optional[str] = None,
+    expected_retry_count: Optional[int] = None,
+) -> bool:
+    """记录一次重新提交：更新尝试次数、本轮等待时长与下次检查时间（支持条件乐观锁校验）。"""
+    now_ts = int(now or time.time())
+    where_parts = ["id = ?"]
+    params: list = [int(retry_count), int(wait_seconds), now_ts, now_ts + int(wait_seconds), int(item_id)]
+    if expected_status is not None:
+        where_parts.append("status = ?")
+        params.append(expected_status)
+    if expected_retry_count is not None:
+        where_parts.append("COALESCE(retry_count, 0) = ?")
+        params.append(int(expected_retry_count))
+    sql = f"""
+    UPDATE batch_task_item
+    SET status = 'failed', retry_count = ?, current_wait = ?, last_retry_at = ?, next_retry_at = ?
+    WHERE {' AND '.join(where_parts)}
+    """
+    with SqlLiteLib() as sqlite:
+        cur = sqlite.execute_strict(sql, tuple(params))
+        return (cur.rowcount or 0) > 0
+
+
+def defer_retry_attempt(
+    item_id: int,
+    delay_seconds: int,
+    *,
+    expected_status: Optional[str] = None,
+    expected_retry_count: Optional[int] = None,
+) -> bool:
+    """推迟下次检查（不计入尝试次数；支持条件乐观锁校验）。"""
+    where_parts = ["id = ?"]
+    params: list = [int(time.time()) + int(delay_seconds), int(item_id)]
+    if expected_status is not None:
+        where_parts.append("status = ?")
+        params.append(expected_status)
+    if expected_retry_count is not None:
+        where_parts.append("COALESCE(retry_count, 0) = ?")
+        params.append(int(expected_retry_count))
+    sql = f"UPDATE batch_task_item SET next_retry_at = ? WHERE {' AND '.join(where_parts)}"
+    with SqlLiteLib() as sqlite:
+        cur = sqlite.execute_strict(sql, tuple(params))
+        return (cur.rowcount or 0) > 0
+
+
+def mark_group_items_path_unconfirmed(group_id: str, error_msg: str = "") -> int:
+    """
+    将目标目录尚未确认（例如建子目录失败回退父目录时持久化目标路径失败）的任务组及其未完成子项
+    原子标记为不可自动重试状态 'path_unconfirmed'：
+    - 后台自动重试、外层 finally 收尾与孤立 pending 恢复均严禁将其转入重试或盲目提交至旧目录；
+    - 仅在通过 update_group_target_path(..., restore_path_unconfirmed=True) 修复并确认目标目录后才允许恢复。
+    """
+    gid = str(group_id or "").strip()
+    if not gid:
+        return 0
+    now_ts = int(time.time())
+    with SqlLiteLib() as sqlite:
+        with sqlite.transaction():
+            cur = sqlite.execute_strict(
+                """
+                UPDATE batch_task_item
+                SET status = ?, next_retry_at = NULL
+                WHERE group_id = ? AND status IN ('pending', 'failed')
+                """,
+                (PATH_UNCONFIRMED_STATUS, gid),
+            )
+            affected = int(cur.rowcount or 0)
+            sqlite.execute_strict(
+                """
+                UPDATE batch_task_group
+                SET status = ?, updated_at = ?
+                WHERE group_id = ?
+                """,
+                (PATH_UNCONFIRMED_STATUS, now_ts, gid),
+            )
+    if getattr(init, "logger", None):
+        hint = f": {error_msg}" if error_msg else ""
+        init.logger.warn(
+            f"⚠️ 已将任务组 {gid} ({affected} 项) 标记为不可自动重试状态 '{PATH_UNCONFIRMED_STATUS}'{hint}"
+        )
+    return affected
 
 
 def mark_pending_items_failed(group_id: str, defer_seconds: int = 0) -> int:
-    """对话内跟踪结束后仍处于 pending 的项（提交失败/查询异常）转入待重试。"""
+    """
+    对话内跟踪结束后仍处于 pending 的项（提交失败/查询异常）转入待重试；
+    若该任务组已被标记为 'path_unconfirmed'，严禁将任何子项转为 'failed' 进入自动重试！
+    """
     from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
     with SqlLiteLib() as sqlite:
+        grp_status = sqlite.query_one(
+            "SELECT status FROM batch_task_group WHERE group_id = ?",
+            (group_id,),
+        )
+        if str(grp_status or "").strip() not in ("pending", "partial", "completed", "failed"):
+            if getattr(init, "logger", None):
+                init.logger.warn(
+                    f"⏭ 任务组 {group_id} 处于未确认状态 ({grp_status!r})，跳过 mark_pending_items_failed 以防投递到未确认目录"
+                )
+            return 0
         count = sqlite.query_one(
             "SELECT COUNT(*) FROM batch_task_item WHERE group_id = ? AND status = 'pending'",
             (group_id,),
@@ -420,22 +1279,40 @@ def update_retry_attempt(task_id: int, retry_count: int) -> None:
     schedule_retry_attempt(task_id, retry_count, wait)
 
 
-def mark_task_as_dead(task_id: int) -> None:
+def mark_task_as_dead(
+    task_id: int,
+    *,
+    expected_status: Optional[str] = None,
+    expected_retry_count: Optional[int] = None,
+    retry_count: Optional[int] = None,
+    cap_seconds: Optional[int] = None,
+) -> bool:
     """
-    标记任务为死任务（5次重试后仍失败）
+    标记任务为死任务（达到重试等待上限仍未完成；支持乐观锁条件更新，记录真实重试次数与阈值）。
+    """
+    where_parts = ["id = ?"]
+    params: list = [int(task_id)]
+    if expected_status is not None:
+        where_parts.append("status = ?")
+        params.append(expected_status)
+    if expected_retry_count is not None:
+        where_parts.append("COALESCE(retry_count, 0) = ?")
+        params.append(int(expected_retry_count))
 
-    Args:
-        task_id: 任务ID
-    """
     with SqlLiteLib() as sqlite:
-        sql = """
-        UPDATE batch_task_item
-        SET status = 'dead'
-        WHERE id = ?
-        """
-        sqlite.execute_sql(sql, (task_id,))
+        sql = f"UPDATE batch_task_item SET status = 'dead' WHERE {' AND '.join(where_parts)}"
+        cur = sqlite.execute_strict(sql, tuple(params))
+        updated = (cur.rowcount or 0) > 0
 
-    init.logger.warn(f"☠️ 任务 {task_id} 已标记为死任务（5次重试后仍失败）")
+    if updated and getattr(init, "logger", None):
+        from app.utils.bot_settings import format_wait_duration, get_retry_max_wait_seconds
+        eff_cap = int(cap_seconds) if cap_seconds is not None else get_retry_max_wait_seconds()
+        eff_rc = retry_count if retry_count is not None else expected_retry_count
+        rc_hint = f"已重试 {int(eff_rc)} 次，" if eff_rc is not None else ""
+        init.logger.warn(
+            f"☠️ 任务 {task_id} 已标记为死任务（{rc_hint}已达等待上限 {format_wait_duration(eff_cap)} 仍未完成）"
+        )
+    return updated
 
 
 def generate_magnet_txt_file(group_id: str, folder_path: str, folder_name: str) -> bool:
@@ -600,15 +1477,155 @@ def delete_batch_task_group(group_id: str) -> bool:
     return True
 
 
+def confirm_group_effective_target_path(
+    group_id: str,
+    effective_target_path: str,
+    *,
+    save_path: Optional[str] = None,
+    folder_name: Optional[str] = None,
+    target_cid: Optional[str] = None,
+) -> bool:
+    """
+    单事务原子确认任务组的实际生效目标目录并将隔离态 'path_unconfirmed' 转为允许执行的 'pending'：
+    - 在同一个 SQLite 事务内更新 batch_task_group（写定 effective_target_path，按需更新 save_path /
+      folder_name / target_cid，并将组 status 从 'path_unconfirmed' 转为 'pending'）
+      同时将 batch_task_item 中 status = 'path_unconfirmed' 的任务项转为 'pending'；
+    - 任一步写库失败整笔回滚，组与任务项保持在隔离态 'path_unconfirmed' 绝不泄漏至后台重试或孤儿恢复！
+    """
+    from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
+
+    gid = str(group_id or "").strip()
+    norm_eff = normalize_cloud_path(effective_target_path)
+    if not gid or not norm_eff:
+        return False
+
+    now_ts = int(time.time())
+    set_clauses = [
+        "effective_target_path = ?",
+        "status = CASE WHEN status = ? THEN 'pending' ELSE status END",
+        "updated_at = ?",
+    ]
+    params: list = [norm_eff, PATH_UNCONFIRMED_STATUS, now_ts]
+
+    if save_path is not None:
+        set_clauses.append("save_path = ?")
+        params.append(normalize_cloud_path(save_path))
+    if folder_name is not None:
+        set_clauses.append("folder_name = ?")
+        params.append(str(folder_name or "").strip().replace("\\", "/").strip("/"))
+    if target_cid is not None:
+        set_clauses.append("target_cid = ?")
+        params.append(str(target_cid or "").strip())
+
+    params.append(gid)
+    group_sql = f"UPDATE batch_task_group SET {', '.join(set_clauses)} WHERE group_id = ?"
+
+    with SqlLiteLib() as sqlite:
+        with sqlite.transaction():
+            cur = sqlite.execute_strict(group_sql, tuple(params))
+            if (cur.rowcount or 0) <= 0:
+                return False
+            sqlite.execute_strict(
+                """
+                UPDATE batch_task_item
+                SET status = 'pending',
+                    current_wait = COALESCE(current_wait, ?),
+                    next_retry_at = COALESCE(next_retry_at, ?)
+                WHERE group_id = ? AND status = ?
+                """,
+                (BASE_RETRY_WAIT_SECONDS, now_ts, gid, PATH_UNCONFIRMED_STATUS),
+            )
+    if getattr(init, "logger", None):
+        init.logger.info(f"✅ 已原子确认任务组 {gid} 目标路径 -> {norm_eff}")
+    return True
+
+
+def update_group_target_path(
+    group_id: str,
+    save_path: str,
+    target_folder_name: str = "",
+    target_cid: str = "",
+    *,
+    effective_target_path: str = "",
+    strict: bool = False,
+    restore_path_unconfirmed: bool = False,
+) -> bool:
+    """
+    持久化任务组实际生效的目标目录路径、子目录名与目录 CID：
+    - 严格区分语义：`save_path` 永远存基础父目录，`folder_name` 存子目录名（回退父目录时置 ""），
+      `effective_target_path` 存明确拼接或精确传入的实际完整目标路径，严禁使用 endswith() 猜测目录！
+    - 数据库异常向上抛出绝不吞错；group_id 不存在时返回 False（strict=True 时抛出 RuntimeError）；
+    - 当 restore_path_unconfirmed=True 时，在同一事务中将已修复目录的 'path_unconfirmed' 组与子项恢复为可重试 'failed'。
+    """
+    gid = str(group_id or "").strip()
+    if not gid:
+        if strict:
+            raise ValueError("group_id 不能为空")
+        return False
+    norm_save = normalize_cloud_path(save_path)
+    norm_folder = str(target_folder_name or "").strip().replace("\\", "/").strip("/")
+    norm_cid = str(target_cid or "").strip()
+    norm_eff = (
+        normalize_cloud_path(effective_target_path)
+        if str(effective_target_path or "").strip()
+        else join_cloud_path(norm_save, norm_folder)
+    )
+
+    now_ts = int(time.time())
+    with SqlLiteLib() as sqlite:
+        with sqlite.transaction():
+            cur = sqlite.execute_strict(
+                """
+                UPDATE batch_task_group
+                SET save_path = ?, folder_name = ?, effective_target_path = ?, target_cid = ?, updated_at = ?
+                WHERE group_id = ?
+                """,
+                (norm_save, norm_folder, norm_eff, norm_cid, now_ts, gid),
+            )
+            updated = (cur.rowcount or 0) > 0
+            if updated and restore_path_unconfirmed:
+                from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
+                sqlite.execute_strict(
+                    """
+                    UPDATE batch_task_item
+                    SET status = 'failed', current_wait = COALESCE(current_wait, ?), next_retry_at = ?
+                    WHERE group_id = ? AND status = ?
+                    """,
+                    (BASE_RETRY_WAIT_SECONDS, now_ts, gid, PATH_UNCONFIRMED_STATUS),
+                )
+                sqlite.execute_strict(
+                    """
+                    UPDATE batch_task_group
+                    SET status = 'partial', updated_at = ?
+                    WHERE group_id = ? AND status = ?
+                    """,
+                    (now_ts, gid, PATH_UNCONFIRMED_STATUS),
+                )
+
+    if not updated:
+        if strict:
+            raise RuntimeError(f"更新任务组目标目录失败：未找到任务组 {gid}")
+        return False
+
+    if getattr(init, "logger", None):
+        init.logger.info(
+            f"📁 已同步更新任务组 {gid} 实际目标路径: path={norm_eff!r}, target_cid={norm_cid!r}"
+        )
+    return True
+
+
 def get_group_actual_path(group_info: Optional[Dict]) -> str:
-    """任务组实际保存目录：批量任务为 save_path/folder_name，单链接任务为 save_path。"""
+    """
+    任务组实际保存目录：
+    优先返回显式持久化的 effective_target_path；否则严格按 `save_path`（父目录）+ `folder_name`（子目录）拼接，
+    绝不使用 endswith() 猜测（例如父目录 '/a/demo' + 子目录 'demo' 必须准确返回 '/a/demo/demo'）。
+    """
     if not group_info:
         return ""
-    save_path = (group_info.get("save_path") or "").rstrip("/") or (group_info.get("save_path") or "")
-    folder_name = group_info.get("folder_name") or ""
-    if save_path and folder_name:
-        return f"{save_path}/{folder_name}"
-    return save_path or folder_name
+    explicit_eff = normalize_cloud_path(group_info.get("effective_target_path"))
+    if explicit_eff:
+        return explicit_eff
+    return join_cloud_path(group_info.get("save_path"), group_info.get("folder_name"))
 
 
 def get_group_display_name(group_info: Optional[Dict], items: Optional[List[Dict]] = None) -> str:
@@ -633,7 +1650,8 @@ def summarize_group_items(items: List[Dict]) -> Dict:
     failed = sum(1 for it in items if it.get("status") == "failed")
     dead = sum(1 for it in items if it.get("status") == "dead")
     pending = sum(1 for it in items if it.get("status") == "pending")
-    unfinished = [it for it in items if it.get("status") in ("failed", "dead", "pending")]
+    path_unconfirmed = sum(1 for it in items if it.get("status") == PATH_UNCONFIRMED_STATUS)
+    unfinished = [it for it in items if it.get("status") in ("failed", "dead", "pending", PATH_UNCONFIRMED_STATUS)]
     basis = unfinished or items
     attempt = max((int(it.get("retry_count") or 0) for it in basis), default=0) + 1
     failed_items = [it for it in items if it.get("status") == "failed"]
@@ -643,7 +1661,7 @@ def summarize_group_items(items: List[Dict]) -> Dict:
         category = "retry"
     elif pending:
         category = "run"
-    elif dead:
+    elif dead or path_unconfirmed:
         category = "fail"
     else:
         category = "done"
@@ -652,11 +1670,111 @@ def summarize_group_items(items: List[Dict]) -> Dict:
         "failed": failed,
         "dead": dead,
         "pending": pending,
+        "path_unconfirmed": path_unconfirmed,
         "attempt": attempt,
         "next_retry_at": next_retry_at,
         "current_wait": current_wait,
         "category": category,
     }
+
+
+def _create_single_retry_group_in_tx(
+    sqlite: SqlLiteLib,
+    *,
+    title: str,
+    magnet: str,
+    save_path: str,
+    chat_id: Optional[int] = None,
+    origin_message_id: Optional[int] = None,
+    created_at: Optional[int] = None,
+    target_cid: str = "",
+) -> Optional[str]:
+    """
+    在既有连接和显式事务内原子创建单链接重试组及子项（不吞异常，失败自动回滚）：
+    去重复用必须严格比对（规范化链接 + 规范化完整实际目标路径 effective_target_path / 可信 target_cid），
+    严禁仅比对父目录 save_path 而忽略 folder_name 导致不同下载目录被错误合并！
+    """
+    from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
+    from app.utils.task_tracker import is_valid_extracted_filename, is_fallback_retry_name
+
+    clean_magnet = str(magnet or "").strip()
+    if not clean_magnet:
+        return None
+
+    norm_target_path = normalize_cloud_path(save_path)
+    norm_target_cid = str(target_cid or "").strip()
+    target_canon = canonicalize_download_link(clean_magnet) or clean_magnet
+
+    candidates = sqlite.query_all_strict(
+        """
+        SELECT bti.group_id, bti.magnet, btg.save_path, btg.folder_name,
+               btg.effective_target_path, btg.target_cid
+        FROM batch_task_item bti
+        INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+        WHERE bti.status IN ('failed', 'pending')
+          AND (bti.magnet = ? OR btg.effective_target_path = ? OR btg.save_path = ?)
+        """,
+        (clean_magnet, norm_target_path, norm_target_path),
+    )
+    for cand in (candidates or []):
+        cand_magnet = str(cand.get("magnet") or "").strip()
+        cand_canon = canonicalize_download_link(cand_magnet) or cand_magnet
+        if cand_canon != target_canon:
+            continue
+        cand_actual_path = get_group_actual_path(cand)
+        cand_cid = str(cand.get("target_cid") or "").strip()
+        if norm_target_cid and cand_cid:
+            if cand_cid == norm_target_cid and cand_actual_path == norm_target_path:
+                return str(cand["group_id"])
+            continue
+        if cand_actual_path == norm_target_path:
+            return str(cand["group_id"])
+
+    if chat_id is None:
+        try:
+            chat_id = init.get_primary_user()
+        except Exception:
+            chat_id = None
+
+    now_ts = int(time.time())
+    created_ts = int(created_at) if created_at else now_ts
+    group_id = ""
+    for attempt in range(5):
+        candidate_id = uuid.uuid4().hex[:12]
+        try:
+            sqlite.execute_strict(
+                """
+                INSERT INTO batch_task_group
+                (group_id, folder_name, save_path, effective_target_path, target_cid, total_count, success_count, failed_count, status, chat_id, origin_message_id, created_at, updated_at)
+                VALUES (?, '', ?, ?, ?, 1, 0, 1, 'partial', ?, ?, ?, ?)
+                """,
+                (candidate_id, norm_target_path, norm_target_path, norm_target_cid, chat_id, origin_message_id, created_ts, now_ts),
+            )
+            group_id = candidate_id
+            break
+        except sqlite3.IntegrityError:
+            if attempt >= 4:
+                raise
+
+    resource_name = title if (is_valid_extracted_filename(title) and not is_fallback_retry_name(title)) else ""
+    sqlite.execute_strict(
+        """
+        INSERT INTO batch_task_item
+        (group_id, magnet, resource_name, status, retry_count, current_wait, next_retry_at, created_at)
+        VALUES (?, ?, ?, 'failed', 0, ?, ?, ?)
+        """,
+        (group_id, clean_magnet, resource_name, BASE_RETRY_WAIT_SECONDS, now_ts, created_ts),
+    )
+
+    # 显式验证子项与目标路径确已落库
+    item_cnt = sqlite.query_one_strict(
+        "SELECT COUNT(*) FROM batch_task_item WHERE group_id = ? AND magnet = ?",
+        (group_id, clean_magnet),
+    )
+    if int(item_cnt or 0) < 1:
+        raise RuntimeError(f"事务校验失败：任务组 {group_id} 中未找到已插入的子项")
+
+    return group_id
 
 
 def create_single_retry_group(
@@ -667,45 +1785,24 @@ def create_single_retry_group(
     origin_message_id: Optional[int] = None,
     created_at: Optional[int] = None,
 ) -> Optional[str]:
-    """把单条失败链接作为「1 条链接的任务组」加入统一任务队列，由后台按 2 倍退避自动重试。"""
-    if not magnet:
+    """把单条失败链接作为「1 条链接的任务组」在单连接单事务内原子写入统一任务队列。"""
+    if not str(magnet or "").strip():
         return None
-    from app.utils.bot_settings import BASE_RETRY_WAIT_SECONDS
-    from app.utils.task_tracker import is_valid_extracted_filename, is_fallback_retry_name
 
     with SqlLiteLib() as sqlite:
-        rows = sqlite.query_all(
-            """
-            SELECT bti.group_id FROM batch_task_item bti
-            INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
-            WHERE bti.magnet = ? AND btg.save_path = ? AND bti.status IN ('failed', 'pending')
-            LIMIT 1
-            """,
-            (magnet, save_path),
-        ) or []
-    if rows:
-        return rows[0]["group_id"]
+        with sqlite.transaction():
+            group_id = _create_single_retry_group_in_tx(
+                sqlite,
+                title=title,
+                magnet=magnet,
+                save_path=save_path,
+                chat_id=chat_id,
+                origin_message_id=origin_message_id,
+                created_at=created_at,
+            )
 
-    if chat_id is None:
-        try:
-            chat_id = init.get_primary_user()
-        except Exception:
-            chat_id = None
-
-    group_id = create_batch_task_group("", save_path, 1, chat_id=chat_id, origin_message_id=origin_message_id, created_at=created_at)
-    resource_name = title if (is_valid_extracted_filename(title) and not is_fallback_retry_name(title)) else ""
-    now_ts = int(time.time())
-    with SqlLiteLib() as sqlite:
-        sqlite.execute_sql(
-            """
-            INSERT INTO batch_task_item
-            (group_id, magnet, resource_name, status, retry_count, current_wait, next_retry_at, created_at)
-            VALUES (?, ?, ?, 'failed', 0, ?, ?, ?)
-            """,
-            (group_id, magnet, resource_name, BASE_RETRY_WAIT_SECONDS, now_ts, int(created_at or now_ts)),
-        )
-    update_task_group_counts(group_id)
-    init.logger.info(f"[{title or magnet[:60]}] 已加入统一任务队列等待自动重试（group={group_id}）")
+    if group_id and getattr(init, "logger", None):
+        init.logger.info(f"[{title or magnet[:60]}] 已加入统一任务队列等待自动重试（group={group_id}）")
     return group_id
 
 
@@ -727,7 +1824,11 @@ def _parse_sqlite_utc_ts(value) -> Optional[int]:
 
 
 def migrate_legacy_offline_tasks() -> int:
-    """把旧版 offline_task（/rl 列表）中未完成的记录迁移为统一任务组，迁移后标记 is_download=2。"""
+    """
+    把旧版 offline_task（/rl 列表）中未完成的记录原子迁移为统一任务组：
+    单连接单事务内建组/按完整实际目标路径去重、插子项、核验子项链接与目标路径均严格匹配后再将旧行标 is_download=2；
+    任一步失败整笔回滚，绝不产生空组或错误合并不同目录任务！
+    """
     with SqlLiteLib() as sqlite:
         exists = sqlite.query_one(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'offline_task'"
@@ -736,16 +1837,58 @@ def migrate_legacy_offline_tasks() -> int:
             return 0
         rows = sqlite.query_all("SELECT * FROM offline_task WHERE is_download = 0 ORDER BY id ASC") or []
 
-    migrated = 0
-    for row in rows:
-        group_id = create_single_retry_group(
-            row.get("title") or "",
-            row.get("magnet") or "",
-            row.get("save_path") or "",
-            created_at=_parse_sqlite_utc_ts(row.get("created_at")),
-        )
-        with SqlLiteLib() as sqlite:
-            sqlite.execute_sql("UPDATE offline_task SET is_download = 2 WHERE id = ?", (row.get("id"),))
-        if group_id:
-            migrated += 1
-    return migrated
+        migrated = 0
+        for row in rows:
+            row_id = row.get("id")
+            magnet = str(row.get("magnet") or "").strip()
+            raw_save_path = str(row.get("save_path") or "").strip()
+            norm_target_path = normalize_cloud_path(raw_save_path)
+            target_canon = canonicalize_download_link(magnet) or magnet
+            if not magnet:
+                if getattr(init, "logger", None):
+                    init.logger.warn(f"跳过缺少磁力链接的旧版 offline_task 记录 (id={row_id})，保持原状态不误标")
+                continue
+
+            try:
+                with sqlite.transaction():
+                    group_id = _create_single_retry_group_in_tx(
+                        sqlite,
+                        title=row.get("title") or "",
+                        magnet=magnet,
+                        save_path=norm_target_path,
+                        created_at=_parse_sqlite_utc_ts(row.get("created_at")),
+                    )
+                    if not group_id:
+                        raise RuntimeError(f"旧任务 (id={row_id}) 未能生成有效目标任务组")
+
+                    grp_rows = sqlite.query_all_strict(
+                        "SELECT save_path, folder_name, effective_target_path FROM batch_task_group WHERE group_id = ?",
+                        (group_id,),
+                    )
+                    if not grp_rows or get_group_actual_path(grp_rows[0]) != norm_target_path:
+                        raise RuntimeError(
+                            f"旧任务 (id={row_id}) 迁移核验失败：目标组 {group_id} 实际路径"
+                            f"({get_group_actual_path(grp_rows[0]) if grp_rows else ''!r}) != {norm_target_path!r}"
+                        )
+
+                    item_rows = sqlite.query_all_strict(
+                        "SELECT magnet FROM batch_task_item WHERE group_id = ?",
+                        (group_id,),
+                    )
+                    has_matching_item = any(
+                        (canonicalize_download_link(str(it.get("magnet") or "").strip()) or str(it.get("magnet") or "").strip())
+                        == target_canon
+                        for it in (item_rows or [])
+                    )
+                    if not has_matching_item:
+                        raise RuntimeError(f"旧任务 (id={row_id}) 迁移核验失败：目标组 {group_id} 缺少对应链接子项")
+
+                    sqlite.execute_strict(
+                        "UPDATE offline_task SET is_download = 2 WHERE id = ? AND is_download = 0",
+                        (row_id,),
+                    )
+                migrated += 1
+            except Exception as e:
+                if getattr(init, "logger", None):
+                    init.logger.error(f"原子迁移旧版 offline_task (id={row_id}) 失败并已回滚: {e}")
+        return migrated

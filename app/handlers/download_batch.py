@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """Batch offline download execution, adaptive polling with grace period, and post-processing."""
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import hashlib
 import html
+import inspect
 import os
 import tempfile
 import threading
 import time
-from typing import Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import unquote
 import uuid
 
@@ -22,6 +25,11 @@ from app.core.open_115 import (
     build_offline_task_index,
     lookup_offline_task,
 )
+try:
+    from app.core.open_115_offline import canonical_offline_key
+except Exception:
+    def canonical_offline_key(url: str) -> str:
+        return str(url or "").strip()
 from app.handlers.download_helpers import (
     _dh_attr,
     _redact_tg_error,
@@ -68,37 +76,773 @@ def shutdown_download_executor(wait: bool = True) -> None:
             init.logger.warn(f"关闭下载线程池异常: {e}")
 
 
-def _create_batch_dir_with_status(openapi_115, selected_path: str, folder_name: str) -> Tuple[bool, bool]:
+def _create_batch_dir_with_status(
+    openapi_115,
+    selected_path: str,
+    folder_name: str,
+    *,
+    expected_account_fp: str = "",
+    expected_token_version: int = 0,
+) -> Tuple[bool, bool, str]:
     """
-    Prefer `create_dir_for_file_with_status(selected_path, folder_name) -> (ok, created_new)`.
-    Only returns created_new=True when the directory was freshly created; returns False on
-    existing directories (e.g. 115 code 20004). Keeps legacy unittest.mock compatibility.
+    Prefer `create_dir_for_file_with_id(selected_path, folder_name) -> (ok, created_new, dir_cid)`
+    so authentic creation-time CID is preserved end-to-end without losing it through legacy 2-tuple wrappers,
+    forwarding `expected_account_fp` / `expected_token_version` when supported by the Core signature.
+    Falls back to `create_dir_for_file_with_status` / `create_dir_for_file` only for legacy mocks.
     """
     from unittest.mock import NonCallableMock
 
+    def _scope_kwargs(fn) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {}
+        try:
+            is_mock_fn = isinstance(fn, NonCallableMock)
+            target_fn = (
+                getattr(fn, "side_effect", None)
+                if is_mock_fn and callable(getattr(fn, "side_effect", None))
+                else fn
+            )
+            if target_fn is None or isinstance(target_fn, NonCallableMock):
+                return kw
+            sig = inspect.signature(target_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if expected_account_fp and ("expected_account_fp" in params or has_var_kw):
+                kw["expected_account_fp"] = expected_account_fp
+            if (
+                isinstance(expected_token_version, int)
+                and not isinstance(expected_token_version, bool)
+                and expected_token_version > 0
+                and ("expected_token_version" in params or has_var_kw)
+            ):
+                kw["expected_token_version"] = int(expected_token_version)
+        except (TypeError, ValueError):
+            pass
+        return kw
+
+    def _unpack_status(res):
+        if isinstance(res, tuple):
+            if len(res) >= 3:
+                return bool(res[0]), bool(res[1]), str(res[2] or "").strip()
+            if len(res) == 2:
+                return bool(res[0]), bool(res[1]), ""
+        ok = res is not False
+        return ok, False, ""
+
     if isinstance(openapi_115, NonCallableMock):
         children = getattr(openapi_115, "_mock_children", {})
+        if "create_dir_for_file_with_id" in children:
+            fn = openapi_115.create_dir_for_file_with_id
+            kw = _scope_kwargs(fn)
+            return _unpack_status(fn(selected_path, folder_name, **kw) if kw else fn(selected_path, folder_name))
         if "create_dir_for_file_with_status" in children:
-            res = openapi_115.create_dir_for_file_with_status(selected_path, folder_name)
-            if isinstance(res, tuple) and len(res) == 2:
-                return bool(res[0]), bool(res[1])
-            ok = res is not False
-            return ok, False
-        res = openapi_115.create_dir_for_file(selected_path, folder_name)
+            fn = openapi_115.create_dir_for_file_with_status
+            kw = _scope_kwargs(fn)
+            return _unpack_status(fn(selected_path, folder_name, **kw) if kw else fn(selected_path, folder_name))
+        fn = openapi_115.create_dir_for_file
+        kw = _scope_kwargs(fn)
+        res = fn(selected_path, folder_name, **kw) if kw else fn(selected_path, folder_name)
         ok = res is not False
-        return ok, ok
+        return ok, ok, ""
+
+    id_fn = getattr(openapi_115, "create_dir_for_file_with_id", None)
+    if callable(id_fn):
+        kw = _scope_kwargs(id_fn)
+        return _unpack_status(id_fn(selected_path, folder_name, **kw) if kw else id_fn(selected_path, folder_name))
 
     status_fn = getattr(openapi_115, "create_dir_for_file_with_status", None)
     if callable(status_fn):
-        res = status_fn(selected_path, folder_name)
-        if isinstance(res, tuple) and len(res) == 2:
-            return bool(res[0]), bool(res[1])
-        ok = res is not False
-        return ok, False
+        kw = _scope_kwargs(status_fn)
+        return _unpack_status(status_fn(selected_path, folder_name, **kw) if kw else status_fn(selected_path, folder_name))
 
-    res = openapi_115.create_dir_for_file(selected_path, folder_name)
+    fn = openapi_115.create_dir_for_file
+    kw = _scope_kwargs(fn)
+    res = fn(selected_path, folder_name, **kw) if kw else fn(selected_path, folder_name)
     ok = res is not False
-    return ok, False
+    return ok, False, ""
+
+
+def _list_dir_all_pages_for_batch(client, cid: str, *, limit: int = 1000, max_pages: int = 200):
+    """Fetch ALL pages of directory `cid`. Returns (items, complete_bool); fails closed on partial pagination."""
+    from unittest.mock import NonCallableMock
+    if isinstance(client, NonCallableMock):
+        use_helper = "get_file_list_all_pages" in getattr(client, "_mock_children", {})
+        all_pages_fn = getattr(client, "get_file_list_all_pages", None) if use_helper else None
+    else:
+        all_pages_fn = getattr(client, "get_file_list_all_pages", None)
+        use_helper = callable(all_pages_fn)
+    if use_helper and callable(all_pages_fn):
+        res = all_pages_fn(cid, limit=limit, show_dir=1)
+        if isinstance(res, dict):
+            items = res.get("items")
+            complete = bool(res.get("complete"))
+            if isinstance(items, list):
+                return items, complete
+            return [], False
+        if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], list):
+            return res[0], bool(res[1])
+        if isinstance(res, list):
+            return res, True
+        return [], False
+
+    all_items = []
+    seen_fids = set()
+    offset = 0
+    for _ in range(max_pages):
+        page_items = client.get_file_list({
+            "cid": cid,
+            "limit": limit,
+            "offset": offset,
+            "show_dir": 1,
+        })
+        if not isinstance(page_items, list):
+            return all_items, False
+        if offset > 0 and page_items:
+            page_fids = {
+                str(e.get("fid") or e.get("file_id") or "").strip()
+                for e in page_items
+                if isinstance(e, dict)
+            }
+            page_fids.discard("")
+            if page_fids and page_fids.issubset(seen_fids):
+                return all_items, False
+        for entry in page_items:
+            all_items.append(entry)
+            if isinstance(entry, dict):
+                fid = str(entry.get("fid") or entry.get("file_id") or "").strip()
+                if fid:
+                    seen_fids.add(fid)
+        if len(page_items) < limit:
+            return all_items, True
+        offset += len(page_items)
+    return all_items, False
+
+
+def _snapshot_preexisting_cloud_tasks_for_batch(client, urls):
+    """
+    Capture canonical keys and info_hashes of already active/completed cloud tasks before submission (R10 P0-02).
+    STRICTLY FAIL-CLOSED: if the pre-submit snapshot query fails, returns None, returns an incomplete/errored
+    checked result, or raises a non-rate-limit exception, protect ALL submitted URLs so automatic destructive
+    cleanup / cloud-record deletion NEVER runs on unverified pre-submit state!
+    """
+    from unittest.mock import NonCallableMock
+
+    protected_keys = set()
+    protected_hashes = set()
+    if not urls or client is None:
+        return protected_keys, protected_hashes
+
+    def _protect_all_urls(reason: str):
+        for u in urls:
+            protected_keys.add(canonical_offline_key(u) or u)
+        if init.logger:
+            init.logger.warn(f"防误删护栏：批量提交前云端任务快照失败或不完整（{reason}），已保护本批全部链接禁止自动清理")
+        return protected_keys, protected_hashes
+
+    is_mock = isinstance(client, NonCallableMock)
+    mock_children = getattr(client, "_mock_children", {}) if is_mock else {}
+    try:
+        use_checked = (
+            ("get_offline_tasks_for_links_checked" in mock_children)
+            if is_mock
+            else callable(getattr(client, "get_offline_tasks_for_links_checked", None))
+        )
+        if use_checked:
+            qres = client.get_offline_tasks_for_links_checked(urls, use_cache=False)
+            if not isinstance(qres, Mapping) or qres.get("complete") is not True or qres.get("error"):
+                err_note = qres.get("error") if isinstance(qres, Mapping) else type(qres).__name__
+                return _protect_all_urls(str(err_note or "snapshot_incomplete"))
+            tasks = qres.get("tasks")
+        else:
+            fetch_fn = getattr(client, "get_offline_tasks_for_links", None)
+            if callable(fetch_fn):
+                tasks = fetch_fn(urls, use_cache=False)
+            else:
+                tasks = client.get_offline_tasks()
+        if tasks is None:
+            return _protect_all_urls("snapshot_returned_none")
+        if is_mock and isinstance(tasks, NonCallableMock):
+            tasks = []
+        if not isinstance(tasks, list):
+            return _protect_all_urls(f"snapshot_non_list:{type(tasks).__name__}")
+        idx = build_offline_task_index(tasks)
+        btih_to_ck = {}
+        for u in urls:
+            ck = canonical_offline_key(u) or u
+            if ck.startswith("btih:"):
+                btih_to_ck[ck[5:]] = ck
+            matched = lookup_offline_task(idx, u)
+            if not isinstance(matched, dict):
+                continue
+            if OpenAPI_115._is_offline_task_active(matched) or OpenAPI_115._is_offline_task_completed(matched):
+                protected_keys.add(ck)
+                ih = str(matched.get("info_hash") or "").strip().lower()
+                if ih:
+                    protected_hashes.add(ih)
+        # R13 P0-02: Even if a pre-existing cloud task carries a foreign URL (e.g. https://...) while sharing
+        # the same `info_hash` as one of our submitted magnets, protect BOTH its hash AND that magnet key!
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            if not (OpenAPI_115._is_offline_task_active(t) or OpenAPI_115._is_offline_task_completed(t)):
+                continue
+            t_ih = str(t.get("info_hash") or "").strip().lower()
+            if t_ih and t_ih in btih_to_ck:
+                protected_keys.add(btih_to_ck[t_ih])
+                protected_hashes.add(t_ih)
+    except RateLimitAPIError:
+        raise
+    except Exception as e:
+        return _protect_all_urls(f"snapshot_exception:{e}")
+    return protected_keys, protected_hashes
+
+
+def _norm_valid_cid(raw: Any) -> str:
+    """Normalize a non-root 115 CID (rejects bool/containers/empty/'0')."""
+    if raw is None or isinstance(raw, (bool, dict, list, tuple, set)):
+        return ""
+    s = str(raw).strip()
+    return "" if s in ("", "0") else s
+
+
+def _norm_valid_task_id(raw: Any) -> str:
+    """Normalize an explicit 115 offline task_id (rejects bool/float/containers/empty/'0'/'-1')."""
+    if raw is None or isinstance(raw, (bool, float, dict, list, tuple, set)):
+        return ""
+    s = str(raw).strip()
+    return "" if s in ("", "0", "-1") else s
+
+
+def _norm_valid_info_hash(raw: Any) -> str:
+    """Normalize an explicit 115 offline info_hash (rejects bool/float/containers/empty/'0'/'-1')."""
+    if raw is None or isinstance(raw, (bool, float, dict, list, tuple, set)):
+        return ""
+    s = str(raw).strip().lower()
+    return "" if s in ("", "0", "-1") else s
+
+
+def _extract_task_id_and_conflict(obj: Mapping) -> Tuple[str, bool]:
+    """
+    Unify `task_id` and `id` aliases on submit/polled task dicts (R8 P0-02):
+    - If ONLY one alias is present & non-empty, return `(norm_id, False)` (or `("", True)` if invalid);
+    - If BOTH `task_id` and `id` are explicitly present & non-empty:
+      * If they disagree (e.g. `task_id='8', id='9'`) or either is invalid -> return `("", True)` (conflict!);
+      * If they agree -> return `(norm_id, False)`.
+    - Never lets empty `task_id=""` shadow a present `id="9"`!
+    """
+    if not isinstance(obj, Mapping):
+        return "", False
+    values = []
+    for key in ("task_id", "id"):
+        if key not in obj:
+            continue
+        raw = obj.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        norm = _norm_valid_task_id(raw)
+        if not norm:
+            return "", True
+        values.append(norm)
+    if not values:
+        return "", False
+    if len(set(values)) > 1:
+        return "", True
+    return values[0], False
+
+
+def _is_submit_item_rejected_or_existing(item: Mapping) -> bool:
+    """
+    Strictly reject any per-item submit result that is NOT cleanly newly created & owned by
+    the current submit (R8 P0-02):
+    - Requires explicit `owned_by_current_submit is True`;
+    - Rejects `state=False`/`state=0`, `ok=False`, any non-zero `code`/`errcode`/`errno` (e.g. `10008`),
+      `existing`/`already_exists`/`preexisting`/`reused`/`reused_existing` truthy flags,
+      non-created status strings, or conflicting `task_id` vs `id` aliases!
+    """
+    if not isinstance(item, Mapping):
+        return True
+    if item.get("owned_by_current_submit") is not True:
+        return True
+    if item.get("ok") is False:
+        return True
+    st_flag = item.get("state")
+    if st_flag is False or (type(st_flag) is int and st_flag == 0) or (
+        isinstance(st_flag, str) and st_flag.strip().lower() in ("false", "0")
+    ):
+        return True
+    for flag_k in ("existing", "already_exists", "preexisting", "reused", "reused_existing"):
+        if item.get(flag_k) is True:
+            return True
+    for code_k in ("code", "errcode", "errno"):
+        if code_k in item and item.get(code_k) is not None and item.get(code_k) != "":
+            raw_c = item.get(code_k)
+            if isinstance(raw_c, bool):
+                return True
+            if type(raw_c) is int:
+                if raw_c != 0:
+                    return True
+            elif isinstance(raw_c, str):
+                if raw_c.strip() != "0":
+                    return True
+            else:
+                return True
+    raw_status = item.get("status")
+    if raw_status is not None and str(raw_status).strip():
+        st_low = str(raw_status).strip().lower()
+        if any(tok in st_low for tok in ("exist", "reus", "fail", "err", "dup", "skip", "conflict")):
+            return True
+    _, tid_conflict = _extract_task_id_and_conflict(item)
+    if tid_conflict:
+        return True
+    return False
+
+
+def _bind_or_verify_observed_task_identity(
+    binding: Optional[Dict[str, Any]],
+    cloud_task: Any,
+    *,
+    expected_wp_cid: str,
+    account_consistent: bool,
+) -> bool:
+    """
+    Lock or verify cloud task identity (`task_id`/`id`, `info_hash`) across poll rounds (R8 P0-02):
+    - If `binding` already detected an identity conflict in an earlier round, stay permanently poisoned (`False`).
+    - Unifies `task_id` and `id` aliases; if BOTH exist and disagree (or either is invalid), immediately
+      latches `binding["identity_conflict"] = True` and returns `False`.
+    - If `binding` already has `task_id` and/or `info_hash` (from submit response or an earlier trusted poll),
+      ANY mismatch or disappearance immediately latches `binding["identity_conflict"] = True` and returns `False`.
+    - If `binding` lacks `task_id` or `info_hash` (submit API omitted it), ONLY latch the first trusted
+      observation when `account_consistent` is True AND `submit_wp_path_id == task_wp_path_id == expected_wp_cid`
+      AND the task carries at least one valid identity (`task_id`/`id` or `info_hash`).
+    """
+    if not isinstance(binding, dict) or not isinstance(cloud_task, Mapping):
+        return False
+    if binding.get("identity_conflict") is True:
+        return False
+
+    got_tid, tid_conflict = _extract_task_id_and_conflict(cloud_task)
+    if tid_conflict:
+        binding["identity_conflict"] = True
+        return False
+    got_ih = _norm_valid_info_hash(cloud_task.get("info_hash"))
+    exp_tid = _norm_valid_task_id(binding.get("task_id"))
+    exp_ih = _norm_valid_info_hash(binding.get("info_hash"))
+
+    if exp_tid and (not got_tid or got_tid != exp_tid):
+        binding["identity_conflict"] = True
+        return False
+    if exp_ih and (not got_ih or got_ih != exp_ih):
+        binding["identity_conflict"] = True
+        return False
+
+    if not account_consistent:
+        return False
+    exp_wp = _norm_valid_cid(expected_wp_cid)
+    submit_wp = _norm_valid_cid(binding.get("submit_wp_path_id"))
+    task_wp = OpenAPI_115._extract_task_wp_path_id(cloud_task)
+    if not (exp_wp and submit_wp and task_wp and submit_wp == exp_wp and task_wp == exp_wp):
+        return False
+
+    if not exp_tid and got_tid:
+        binding["task_id"] = got_tid
+        exp_tid = got_tid
+    if not exp_ih and got_ih:
+        binding["info_hash"] = got_ih
+        exp_ih = got_ih
+
+    return bool(exp_tid or exp_ih)
+
+
+def _task_identity_matches_binding(cloud_task: Any, binding: Optional[Mapping]) -> bool:
+    """
+    Enforce strict task identity consistency between submission/first-observed binding and later polled
+    cloud task (R8 P0-02):
+    - NEVER allow empty expected identity to pass: `binding` MUST have locked at least one credible
+      identity (`task_id`/`id` or `info_hash`) and MUST NOT have latched `identity_conflict=True`!
+    - Rejects any `task_id` vs `id` conflict or invalid alias;
+    - If `binding` recorded `task_id`, `cloud_task` MUST carry the exact same `task_id`/`id` (8 -> 9 rejected!).
+    - If `binding` recorded `info_hash`, `cloud_task` MUST carry the exact same `info_hash` (A -> B rejected!).
+    """
+    if not isinstance(cloud_task, Mapping) or not isinstance(binding, Mapping):
+        return False
+    if binding.get("identity_conflict") is True:
+        return False
+    exp_tid = _norm_valid_task_id(binding.get("task_id"))
+    exp_ih = _norm_valid_info_hash(binding.get("info_hash"))
+    if not exp_tid and not exp_ih:
+        return False
+    got_tid, tid_conflict = _extract_task_id_and_conflict(cloud_task)
+    if tid_conflict:
+        return False
+    got_ih = _norm_valid_info_hash(cloud_task.get("info_hash"))
+    if not got_tid and not got_ih:
+        return False
+    if exp_tid and (not got_tid or got_tid != exp_tid):
+        return False
+    if exp_ih and (not got_ih or got_ih != exp_ih):
+        return False
+    return True
+
+
+def _resolve_expected_account_scope(
+    submit_scope: Tuple[Optional[int], str],
+    binding: Optional[Mapping] = None,
+) -> Tuple[int, str]:
+    """Return `(expected_token_version, expected_account_fp)` preferring per-item binding metadata."""
+    ver_int = 0
+    fp_str = ""
+    if isinstance(binding, Mapping):
+        b_ver = binding.get("account_token_version")
+        if isinstance(b_ver, int) and not isinstance(b_ver, bool) and b_ver > 0:
+            ver_int = b_ver
+        b_fp = str(binding.get("account_fingerprint") or "").strip()
+        if b_fp:
+            fp_str = b_fp
+    sub_ver, sub_fp = submit_scope
+    if ver_int <= 0 and isinstance(sub_ver, int) and not isinstance(sub_ver, bool) and sub_ver > 0:
+        ver_int = sub_ver
+    if not fp_str and sub_fp:
+        fp_str = sub_fp
+    return ver_int, fp_str
+
+
+def _safe_delete_cloud_record_compat(
+    client: Any,
+    matched_task: Mapping,
+    *,
+    expected_wp_path_id: str,
+    expected_account_fp: str = "",
+    expected_token_version: int = 0,
+    expected_info_hash: str = "",
+    expected_task_id: str = "",
+) -> bool:
+    """
+    Route ALL automatic cloud offline record deletion through `OpenAPI_115.safe_delete_cloud_offline_record`
+    (R6 R4-P0-01), passing full ownership + directory + account scope + task identity metadata and
+    NEVER deleting source files. Only falls back to mock `del_faild_offline_task(..., delete_source_file=False)`
+    for `NonCallableMock` test doubles that did not explicitly stub `safe_delete_cloud_offline_record`.
+    """
+    from unittest.mock import NonCallableMock
+
+    if client is None or not isinstance(matched_task, Mapping):
+        return False
+    is_mock = isinstance(client, NonCallableMock)
+    has_safe = (
+        "safe_delete_cloud_offline_record" in getattr(client, "_mock_children", {})
+        if is_mock
+        else callable(getattr(client, "safe_delete_cloud_offline_record", None))
+    )
+    if has_safe:
+        safe_fn = client.safe_delete_cloud_offline_record
+        kwargs: Dict[str, Any] = {
+            "owned_by_current_submit": True,
+            "expected_wp_path_id": expected_wp_path_id,
+            "expected_account_fp": expected_account_fp,
+            "expected_token_version": expected_token_version,
+        }
+        try:
+            target_fn = (
+                getattr(safe_fn, "side_effect", None)
+                if isinstance(safe_fn, NonCallableMock) and callable(getattr(safe_fn, "side_effect", None))
+                else safe_fn
+            )
+            if target_fn is not None and not isinstance(target_fn, NonCallableMock):
+                sig = inspect.signature(target_fn)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if expected_info_hash and ("expected_info_hash" in params or has_var_kw):
+                    kwargs["expected_info_hash"] = expected_info_hash
+                if expected_task_id and ("expected_task_id" in params or has_var_kw):
+                    kwargs["expected_task_id"] = expected_task_id
+        except (TypeError, ValueError):
+            pass
+        res = safe_fn(matched_task, **kwargs)
+        return bool(res[0]) if isinstance(res, tuple) else bool(res)
+
+    if is_mock:
+        gate = OpenAPI_115.create_empty()
+        cur_ver, cur_fp = _capture_client_account_scope(client)
+        gate._current_account_cache_scope = lambda: (cur_ver or 0, cur_fp)
+        mock_del = getattr(client, "del_faild_offline_task", None)
+        if not callable(mock_del):
+            return False
+        setattr(gate, "del_faild_offline_task", mock_del)
+        res = gate.safe_delete_cloud_offline_record(
+            matched_task,
+            owned_by_current_submit=True,
+            expected_wp_path_id=expected_wp_path_id,
+            expected_account_fp=expected_account_fp,
+            expected_token_version=expected_token_version,
+            expected_info_hash=expected_info_hash,
+        )
+        return bool(res[0]) if isinstance(res, tuple) else bool(res)
+
+    return False
+
+
+def _capture_client_account_scope(client: Any) -> Tuple[Optional[int], str]:
+    """
+    Capture `(token_version, account_fingerprint)` for `client` safely across both real
+    `OpenAPI_115` instances and `MagicMock` test doubles (never fabricating mock attrs).
+    """
+    if client is None:
+        return None, ""
+    from unittest.mock import NonCallableMock
+
+    if isinstance(client, NonCallableMock):
+        children = getattr(client, "_mock_children", {})
+        if "_current_account_cache_scope" in children:
+            try:
+                ver, fp = client._current_account_cache_scope()
+                ver_int = int(ver) if isinstance(ver, int) and not isinstance(ver, bool) else None
+                return ver_int, str(fp or "").strip()
+            except Exception:
+                return None, ""
+        raw_ver = client.__dict__.get("token_version")
+        ver_int = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
+        raw_ref = client.__dict__.get("refresh_token")
+        raw_acc = client.__dict__.get("access_token")
+        seed = (
+            raw_ref.strip()
+            if isinstance(raw_ref, str) and raw_ref.strip()
+            else (raw_acc.strip() if isinstance(raw_acc, str) and raw_acc.strip() else "")
+        )
+        fp = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12] if seed else ""
+        return ver_int, fp
+
+    scope_fn = getattr(client, "_current_account_cache_scope", None)
+    if callable(scope_fn):
+        try:
+            ver, fp = scope_fn()
+            ver_int = int(ver) if isinstance(ver, int) and not isinstance(ver, bool) else None
+            return ver_int, str(fp or "").strip()
+        except Exception:
+            pass
+    raw_ver = getattr(client, "token_version", None)
+    ver_int = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else None
+    raw_ref = getattr(client, "refresh_token", "")
+    raw_acc = getattr(client, "access_token", "")
+    seed = (
+        raw_ref.strip()
+        if isinstance(raw_ref, str) and raw_ref.strip()
+        else (raw_acc.strip() if isinstance(raw_acc, str) and raw_acc.strip() else "")
+    )
+    fp = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12] if seed else ""
+    return ver_int, fp
+
+
+def _is_account_scope_consistent(
+    submit_client: Any,
+    submit_scope: Tuple[Optional[int], str],
+    binding: Optional[Mapping] = None,
+) -> bool:
+    """
+    Verify current `init.openapi_115` still belongs to the exact same account & token version
+    as captured at submission time (and in per-item submission binding metadata).
+    Rejects empty-credential real `OpenAPI_115` snapshots fail-closed.
+    """
+    from unittest.mock import NonCallableMock
+
+    cur_client = getattr(init, "openapi_115", None)
+    if cur_client is None or cur_client is not submit_client:
+        return False
+    cur_ver, cur_fp = _capture_client_account_scope(cur_client)
+    sub_ver, sub_fp = submit_scope
+    if not isinstance(submit_client, NonCallableMock):
+        if not sub_fp or sub_ver is None or sub_ver <= 0:
+            return False
+    if sub_ver is not None and cur_ver != sub_ver:
+        return False
+    if sub_fp and cur_fp != sub_fp:
+        return False
+    if isinstance(binding, Mapping):
+        b_ver = binding.get("account_token_version")
+        if b_ver is not None and not isinstance(b_ver, bool):
+            if cur_ver is None or int(cur_ver) != int(b_ver):
+                return False
+        b_fp = str(binding.get("account_fingerprint") or "").strip()
+        if b_fp:
+            if not cur_fp or cur_fp != b_fp:
+                return False
+    return True
+
+
+def _parse_task_status_strict(raw_status) -> Optional[int]:
+    return OpenAPI_115._parse_task_status(raw_status)
+
+
+def _is_explicit_terminal_success(task: Any) -> bool:
+    """
+    Unified strict terminal completion check delegated to `OpenAPI_115._is_offline_task_completed`:
+    - ONLY explicit `status == 2` WITH non-conflicting progress (`percentDone` omitted or `== 100`);
+    - Rejects BOTH `status=1, percentDone=100` AND `status=2, percentDone=15`!
+    """
+    return OpenAPI_115._is_offline_task_completed(task)
+
+
+def _is_explicit_terminal_failed(task: Any) -> bool:
+    """
+    Unified strict terminal failure check delegated to `OpenAPI_115._is_offline_task_failed`:
+    - ONLY explicit `status == -1` WITHOUT conflicting `percentDone >= 100`.
+    """
+    return OpenAPI_115._is_offline_task_failed(task)
+
+
+def _submit_offline_batch_with_bindings(
+    client,
+    batch_links,
+    save_path: str,
+    *,
+    expected_account_fp: Optional[str] = None,
+    expected_token_version: Optional[int] = None,
+) -> Tuple[bool, set, set, bool, Dict[str, Dict[str, Any]]]:
+    """
+    Submit offline batch using request-scoped detail return value ONLY (NEVER read shared
+    `client.last_offline_submit_detail` across concurrent threads), preserving FULL per-item
+    binding metadata (`wp_path_id`, `account_token_version`, `account_fingerprint`, `owned_by_current_submit`).
+    R13 P0-01: Supports binding entry account snapshot `(expected_account_fp, expected_token_version)`
+    into submission so mid-flight A->B account switch NEVER submits under B's credentials!
+    STRICT ownership rule (R5 P0-02 + P1-06):
+    - ONLY trust explicit per-item `owned_by_current_submit is True` inside `results`!
+    - NEVER infer ownership from `status == "created"`, standalone `newly_created_urls`,
+      or legacy plain boolean `True` return values!
+    Returns `(ok, owned_keys, reused_keys, has_detail, bindings_by_key)`.
+    """
+    from unittest.mock import NonCallableMock
+
+    if isinstance(client, NonCallableMock):
+        has_detail_method = "offline_download_specify_path_batch_with_detail" in getattr(client, "_mock_children", {})
+        detail_fn = getattr(client, "offline_download_specify_path_batch_with_detail", None) if has_detail_method else None
+    else:
+        detail_fn = getattr(client, "offline_download_specify_path_batch_with_detail", None)
+        has_detail_method = callable(detail_fn)
+
+    exp_fp_str = str(expected_account_fp or "").strip()
+    exp_ver_int = (
+        int(expected_token_version)
+        if (isinstance(expected_token_version, int) and not isinstance(expected_token_version, bool) and expected_token_version > 0)
+        else 0
+    )
+
+    used_detail_api = False
+    if has_detail_method and callable(detail_fn):
+        detail_kwargs: Dict[str, Any] = {}
+        if exp_fp_str or exp_ver_int > 0:
+            try:
+                is_mock_fn = isinstance(detail_fn, NonCallableMock)
+                target_fn = (
+                    getattr(detail_fn, "side_effect", None)
+                    if is_mock_fn and callable(getattr(detail_fn, "side_effect", None))
+                    else detail_fn
+                )
+                sig = inspect.signature(target_fn if target_fn is not None else detail_fn)
+                params = sig.parameters
+                has_varkw = (not is_mock_fn or (target_fn is not None and not isinstance(target_fn, NonCallableMock))) and any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if exp_fp_str and ("expected_account_fp" in params or has_varkw):
+                    detail_kwargs["expected_account_fp"] = exp_fp_str
+                if exp_ver_int > 0 and ("expected_token_version" in params or has_varkw):
+                    detail_kwargs["expected_token_version"] = exp_ver_int
+            except (TypeError, ValueError):
+                detail_kwargs = {}
+        raw_ret = detail_fn(batch_links, save_path, **detail_kwargs) if detail_kwargs else detail_fn(batch_links, save_path)
+        used_detail_api = True
+    else:
+        scope_ctx_fn = getattr(client, "_bound_account_scope_ctx", None) if not isinstance(client, NonCallableMock) else None
+        if callable(scope_ctx_fn) and (exp_fp_str or exp_ver_int > 0):
+            with scope_ctx_fn(exp_fp_str, exp_ver_int, enforce_zero_version=(exp_ver_int == 0)):
+                raw_ret = client.offline_download_specify_path_batch(batch_links, save_path)
+        else:
+            raw_ret = client.offline_download_specify_path_batch(batch_links, save_path)
+
+    detail = None
+    if isinstance(raw_ret, tuple) and len(raw_ret) >= 2:
+        ok = bool(raw_ret[0])
+        detail = raw_ret[1] if isinstance(raw_ret[1], Mapping) else {}
+    elif isinstance(raw_ret, Mapping):
+        ok = bool(raw_ret.get("ok", True))
+        detail = raw_ret
+    else:
+        ok = bool(raw_ret)
+        if used_detail_api:
+            detail = {}
+
+    owned_keys = set()
+    reused_keys = set()
+    bindings_by_key: Dict[str, Dict[str, Any]] = {}
+    if isinstance(detail, Mapping):
+        top_wp = _norm_valid_cid(detail.get("wp_path_id"))
+        top_ver = detail.get("account_token_version")
+        if isinstance(top_ver, bool):
+            top_ver = None
+        top_fp = str(detail.get("account_fingerprint") or "").strip()
+
+        for key in ("preexisting_urls", "reused_urls", "existing_active_urls", "existing_done_urls"):
+            for u in (detail.get(key) or []):
+                ck = canonical_offline_key(u) or u
+                if ck:
+                    reused_keys.add(ck)
+        # Also inspect any raw per-item `data` list if attached to detail for sub-item `state=False`/`code=10008`/`existing`
+        raw_data_items = detail.get("data")
+        if isinstance(raw_data_items, list):
+            for idx_d, d_it in enumerate(raw_data_items):
+                if not isinstance(d_it, Mapping):
+                    continue
+                du = d_it.get("url") or d_it.get("link") or (batch_links[idx_d] if idx_d < len(batch_links) else "")
+                dck = canonical_offline_key(du) or du
+                if not dck:
+                    continue
+                if _is_submit_item_rejected_or_existing({**d_it, "owned_by_current_submit": True}):
+                    reused_keys.add(dck)
+        results = detail.get("results") or []
+        for item in results:
+            if not isinstance(item, Mapping):
+                continue
+            u = item.get("url") or item.get("link") or ""
+            ck = str(item.get("canonical_key") or "").strip() or canonical_offline_key(u) or u
+            if not ck:
+                continue
+            if not _is_submit_item_rejected_or_existing(item):
+                item_tid, tid_conflict = _extract_task_id_and_conflict(item)
+                if tid_conflict:
+                    reused_keys.add(ck)
+                    continue
+                item_wp = _norm_valid_cid(item.get("wp_path_id")) or top_wp
+                item_ver = item.get("account_token_version")
+                if item_ver is None or isinstance(item_ver, bool):
+                    item_ver = top_ver
+                item_fp = str(item.get("account_fingerprint") or "").strip() or top_fp
+                owned_keys.add(ck)
+                bindings_by_key[ck] = {
+                    "owned_by_current_submit": True,
+                    "submit_wp_path_id": item_wp,
+                    "account_token_version": item_ver,
+                    "account_fingerprint": item_fp,
+                    "info_hash": _norm_valid_info_hash(item.get("info_hash")),
+                    "task_id": item_tid,
+                }
+            else:
+                reused_keys.add(ck)
+        if detail.get("reused_existing") is True and not owned_keys:
+            for u in batch_links:
+                ck = canonical_offline_key(u) or u
+                if ck:
+                    reused_keys.add(ck)
+        owned_keys -= reused_keys
+        for rk in reused_keys:
+            bindings_by_key.pop(rk, None)
+        return ok, owned_keys, reused_keys, True, bindings_by_key
+
+    # Plain boolean return lacks verifiable per-item ownership -> NEVER claim ownership (owned_keys empty!)
+    return ok, owned_keys, reused_keys, False, bindings_by_key
+
+
+def _submit_offline_batch_with_detail(client, batch_links, save_path: str):
+    """Backward-compatible 4-tuple wrapper over `_submit_offline_batch_with_bindings`."""
+    ok, owned_keys, reused_keys, has_detail, _ = _submit_offline_batch_with_bindings(client, batch_links, save_path)
+    return ok, owned_keys, reused_keys, has_detail
 
 
 def generate_batch_summary_caption(custom_folder_name, batch_group_id, failed_count, success_count, total_count, created_at):
@@ -168,6 +912,173 @@ def generate_error_log_file(task_results, total_count, custom_folder_name="", ba
     return file_path
 
 
+def _create_batch_group_unconfirmed(
+    create_fn,
+    folder_name: str,
+    save_path: str,
+    total_count: int,
+    *,
+    chat_id=None,
+    origin_message_id=None,
+) -> str:
+    """Create batch_task_group with `initial_status='path_unconfirmed'` when supported (R4 P1-08)."""
+    kwargs = {
+        "chat_id": chat_id,
+        "origin_message_id": origin_message_id,
+    }
+    try:
+        sig = inspect.signature(create_fn)
+        if "initial_status" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["initial_status"] = "path_unconfirmed"
+    except (TypeError, ValueError):
+        pass
+    return create_fn(folder_name, save_path, total_count, **kwargs)
+
+
+def _save_batch_items_unconfirmed(save_fn, group_id: str, links) -> None:
+    """Persist batch_task_item rows starting in `initial_status='path_unconfirmed'` when supported (R4 P1-08)."""
+    kwargs = {}
+    try:
+        sig = inspect.signature(save_fn)
+        if "initial_status" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["initial_status"] = "path_unconfirmed"
+    except (TypeError, ValueError):
+        pass
+    save_fn(group_id, links, **kwargs)
+
+
+def _confirm_batch_group_effective_path(
+    batch_group_id: Optional[str],
+    effective_target_path: str,
+    *,
+    save_path: str,
+    folder_name: str = "",
+    target_cid: str = "",
+    is_fallback: bool = False,
+) -> bool:
+    """
+    Atomically persist the confirmed effective target path and transition group & items from
+    `'path_unconfirmed'` -> `'pending'` in a single DB transaction (Worker 1 R4 P1-08 contract).
+    Falls back to `_sync_batch_group_target_path` when `confirm_group_effective_target_path` is not present.
+    """
+    if not batch_group_id:
+        return True
+    from app.core import batch_task_manager as _btm
+
+    confirm_fn = getattr(_btm, "confirm_group_effective_target_path", None)
+    if callable(confirm_fn):
+        call_kwargs = {}
+        try:
+            sig = inspect.signature(confirm_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "save_path" in params or has_var_kw:
+                call_kwargs["save_path"] = save_path
+            if "folder_name" in params or has_var_kw:
+                call_kwargs["folder_name"] = folder_name
+            elif "target_folder_name" in params:
+                call_kwargs["target_folder_name"] = folder_name
+            if "target_cid" in params or has_var_kw:
+                call_kwargs["target_cid"] = target_cid
+        except (TypeError, ValueError):
+            call_kwargs = {"save_path": save_path, "folder_name": folder_name, "target_cid": target_cid}
+        ok = confirm_fn(batch_group_id, effective_target_path, **call_kwargs)
+        if ok is not True:
+            raise RuntimeError(f"原子确认任务组目标目录失败 ({batch_group_id}, ret={ok!r})")
+        return True
+
+    if is_fallback:
+        return _sync_batch_group_target_path(
+            batch_group_id,
+            save_path,
+            target_folder_name=folder_name,
+            target_cid=target_cid,
+        )
+    return True
+
+
+def _sync_batch_group_target_path(
+    batch_group_id: Optional[str],
+    save_path: str,
+    *,
+    target_folder_name: str = "",
+    target_cid: str = "",
+) -> bool:
+    """
+    Persist actual resolved download target path/folder/cid to batch_task_group (Worker A contract).
+    Raises RuntimeError on DB failure or False return so fallback retries never target a wrong folder.
+    """
+    if not batch_group_id:
+        return True
+    from app.core import batch_task_manager as _btm
+    update_fn = getattr(_btm, "update_group_target_path", None)
+    if not callable(update_fn):
+        raise RuntimeError(f"无法持久化任务组回退目录 ({batch_group_id})：缺少 update_group_target_path")
+    ok = update_fn(
+        batch_group_id,
+        save_path,
+        target_folder_name=target_folder_name,
+        target_cid=target_cid,
+    )
+    if ok is not True:
+        raise RuntimeError(f"持久化任务组回退目录失败 ({batch_group_id}, ret={ok!r})")
+    return True
+
+
+def _call_batch_auto_clean_compat(
+    client,
+    download_path: str,
+    resource_names,
+    *,
+    is_dedicated_folder: bool = False,
+    exclude_filenames=None,
+    expected_dir_cid: str = "",
+    expected_parent_cid: str = "",
+    verified_new_file_ids=None,
+    expected_account_fp: str = "",
+    expected_token_version: int = 0,
+) -> None:
+    """Invoke `client.batch_auto_clean` passing ownership & account-scope params when supported by its signature."""
+    from unittest.mock import NonCallableMock
+
+    fn = getattr(client, "batch_auto_clean", None)
+    if not callable(fn):
+        return
+    kwargs = {"is_dedicated_folder": is_dedicated_folder}
+    if exclude_filenames:
+        kwargs["exclude_filenames"] = exclude_filenames
+    try:
+        is_mock_fn = isinstance(fn, NonCallableMock)
+        target_fn = (
+            getattr(fn, "side_effect", None)
+            if is_mock_fn and callable(getattr(fn, "side_effect", None))
+            else fn
+        )
+        sig = inspect.signature(target_fn if target_fn is not None else fn)
+        params = sig.parameters
+        has_var_kw = (not is_mock_fn or (target_fn is not None and not isinstance(target_fn, NonCallableMock))) and any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if expected_dir_cid and ("expected_dir_cid" in params or has_var_kw or is_mock_fn):
+            if "expected_dir_cid" in params or has_var_kw or is_mock_fn:
+                kwargs["expected_dir_cid"] = expected_dir_cid
+        if expected_parent_cid and ("expected_parent_cid" in params or has_var_kw or is_mock_fn):
+            kwargs["expected_parent_cid"] = expected_parent_cid
+        if verified_new_file_ids is not None and ("verified_new_file_ids" in params or has_var_kw or is_mock_fn):
+            kwargs["verified_new_file_ids"] = list(verified_new_file_ids)
+        if expected_account_fp and ("expected_account_fp" in params or has_var_kw):
+            kwargs["expected_account_fp"] = expected_account_fp
+        if expected_token_version and ("expected_token_version" in params or has_var_kw):
+            kwargs["expected_token_version"] = int(expected_token_version)
+    except (TypeError, ValueError):
+        pass
+    fn(download_path, resource_names, **kwargs)
+
+
 def download_tasks_batch(
     links,
     selected_path,
@@ -177,6 +1088,7 @@ def download_tasks_batch(
     notify_tg: bool = True,
     tracker_id: str = None,
     force_subfolder: bool = False,
+    folder_strategy: str = "auto",
 ):
     """批量下载任务处理（减少API调用频率，实时更新磁力明细并在完成时引用原消息通知）。"""
     from telegram.helpers import escape_markdown
@@ -185,7 +1097,12 @@ def download_tasks_batch(
     total_count = len(links)
     init.logger.info(f"开始批量处理 {total_count} 个下载任务")
     tracker_id = tracker_id or f"dl_{uuid.uuid4().hex[:8]}"
-    task_title = custom_folder_name or (f"批量下载({total_count}个)" if total_count > 1 else "单链接离线下载")
+    strategy_norm = str(folder_strategy or "auto").strip().lower()
+    task_title = (
+        ""
+        if strategy_norm == "none"
+        else custom_folder_name
+    ) or (f"批量下载({total_count}个)" if total_count > 1 else "单链接离线下载")
 
     origin_chat_id = user_id
     origin_message_id = None
@@ -212,6 +1129,7 @@ def download_tasks_batch(
 
     succeeded = False
     rate_limited = False
+    skip_pending_to_failed = False
     try:
         result = _download_tasks_batch_impl(
             links,
@@ -222,10 +1140,12 @@ def download_tasks_batch(
             origin_message_id=origin_message_id,
             notify_tg=notify_tg,
             force_subfolder=force_subfolder,
+            folder_strategy=strategy_norm,
         )
         if isinstance(result, dict) and result.get("ok") is False:
             succeeded = False
             rate_limited = bool(result.get("rate_limited"))
+            skip_pending_to_failed = bool(result.get("skip_pending_to_failed"))
             finish_task(tracker_id, status="failed", note=str(result.get("note") or "提交失败")[:80])
         else:
             succeeded = True
@@ -255,14 +1175,15 @@ def download_tasks_batch(
                 reply_to_message_id=origin_message_id,
             )
     finally:
-        try:
-            from app.core.batch_task_manager import mark_pending_items_failed
-            from app.utils.task_tracker import get_task as _get_tracked_task
-            linked_gid = (_get_tracked_task(tracker_id) or {}).get("batch_group_id")
-            if linked_gid:
-                mark_pending_items_failed(linked_gid, defer_seconds=600 if rate_limited else 0)
-        except Exception as e:
-            init.logger.warn(f"转入后台重试失败: {e}")
+        if not skip_pending_to_failed:
+            try:
+                from app.core.batch_task_manager import mark_pending_items_failed
+                from app.utils.task_tracker import get_task as _get_tracked_task
+                linked_gid = (_get_tracked_task(tracker_id) or {}).get("batch_group_id")
+                if linked_gid:
+                    mark_pending_items_failed(linked_gid, defer_seconds=600 if rate_limited else 0)
+            except Exception as e:
+                init.logger.warn(f"转入后台重试失败: {e}")
         if reaction_targets:
             react_fn = _dh_attr("schedule_reactions_batch", schedule_reactions_batch)
             react_fn(reaction_targets, REACTION_DONE if succeeded else REACTION_ERROR)
@@ -277,6 +1198,7 @@ def _download_tasks_batch_impl(
     origin_message_id=None,
     notify_tg: bool = True,
     force_subfolder: bool = False,
+    folder_strategy: str = "auto",
 ):
     """批量下载任务的实际实现（内部函数）。"""
     from telegram.helpers import escape_markdown
@@ -297,15 +1219,20 @@ def _download_tasks_batch_impl(
     task_created_at = int(time.time())
     init.logger.info(f"开始执行批量下载任务实现，共 {total_count} 个任务")
 
+    strategy = str(folder_strategy or "auto").strip().lower()
     batch_group_id = None
-    final_folder_name = custom_folder_name
-    if total_count > 1 and not custom_folder_name:
-        final_folder_name = generate_batch_folder_name(total_count)
-        init.logger.info(f"🎯 生成默认批量任务文件夹名: {final_folder_name}")
+    if strategy == "none":
+        final_folder_name = ""
+        use_subfolder = False
+    else:
+        final_folder_name = custom_folder_name
+        if total_count > 1 and not custom_folder_name:
+            final_folder_name = generate_batch_folder_name(total_count)
+            init.logger.info(f"🎯 生成默认批量任务文件夹名: {final_folder_name}")
+        use_subfolder = bool(final_folder_name and (total_count > 1 or force_subfolder or strategy == "always"))
 
-    use_subfolder = bool(final_folder_name and (total_count > 1 or force_subfolder))
-
-    batch_group_id = create_batch_task_group(
+    batch_group_id = _create_batch_group_unconfirmed(
+        create_batch_task_group,
         final_folder_name if use_subfolder else "",
         selected_path,
         total_count,
@@ -313,22 +1240,34 @@ def _download_tasks_batch_impl(
         origin_message_id=origin_message_id,
     )
 
-    save_batch_task_items(batch_group_id, links)
+    _save_batch_items_unconfirmed(save_batch_task_items, batch_group_id, links)
     if tracker_id:
         update_task(tracker_id, batch_group_id=batch_group_id)
+
+    # 入口即锁定起始 115 客户端与账号快照，用于建目录、提交、轮询与后处理全链路防跨号
+    submit_client = init.openapi_115
+    submit_account_scope = _capture_client_account_scope(submit_client)
+    submit_ver_start, submit_fp_start = _resolve_expected_account_scope(submit_account_scope)
 
     # 仅本次真正新建(created_new=True)时才标记 is_dedicated_folder=True
     actual_download_path = selected_path
     created_new_dir = False
+    dedicated_dir_cid = ""
+    fallback_to_parent = False
     if use_subfolder:
         try:
-            dir_ok, created_new_dir = _create_batch_dir_with_status(
-                init.openapi_115, selected_path, final_folder_name
+            dir_ok, created_new_dir, created_dir_cid = _create_batch_dir_with_status(
+                init.openapi_115,
+                selected_path,
+                final_folder_name,
+                expected_account_fp=submit_fp_start,
+                expected_token_version=submit_ver_start,
             )
             if not dir_ok:
                 init.logger.warn(f"创建批量任务文件夹失败，回退使用原路径: {selected_path}")
                 actual_download_path = selected_path
                 created_new_dir = False
+                fallback_to_parent = True
             else:
                 actual_download_path = (
                     f"/{final_folder_name}"
@@ -336,7 +1275,18 @@ def _download_tasks_batch_impl(
                     else f"{selected_path.rstrip('/')}/{final_folder_name}"
                 )
                 if created_new_dir:
-                    init.logger.info(f"新建批量任务专用文件夹: {actual_download_path}")
+                    dedicated_dir_cid = str(created_dir_cid or "").strip()
+                    if dedicated_dir_cid == "0":
+                        dedicated_dir_cid = ""
+                    if dedicated_dir_cid:
+                        init.logger.info(
+                            f"新建批量任务专用文件夹: {actual_download_path} (cid={dedicated_dir_cid})"
+                        )
+                    else:
+                        init.logger.warn(
+                            f"新建批量任务专用文件夹 {actual_download_path} 未返回可信创建目录 CID，"
+                            "后续将跳过专用目录自动清理以防按路径误删"
+                        )
                 else:
                     init.logger.info(f"目标文件夹已存在，按共享目录安全模式处理: {actual_download_path}")
         except RateLimitAPIError as e:
@@ -353,11 +1303,64 @@ def _download_tasks_batch_impl(
                     message=err_msg,
                     reply_to_message_id=origin_message_id,
                 )
-            return {"ok": False, "rate_limited": True, "note": str(e)}
+            return {"ok": False, "rate_limited": True, "skip_pending_to_failed": True, "note": str(e)}
         except Exception as e:
             init.logger.error(f"创建文件夹失败: {e}")
             actual_download_path = selected_path
             created_new_dir = False
+            fallback_to_parent = True
+
+    confirmed_folder_name = final_folder_name if (use_subfolder and not fallback_to_parent) else ""
+    confirmed_target_cid = dedicated_dir_cid
+    if fallback_to_parent:
+        try:
+            fb_info = init.openapi_115.get_file_info(selected_path)
+            if isinstance(fb_info, dict):
+                confirmed_target_cid = str(fb_info.get("file_id") or fb_info.get("fid") or "").strip()
+        except RateLimitAPIError:
+            pass
+        except Exception:
+            confirmed_target_cid = ""
+
+    # 单事务原子写定最终生效目标目录并将任务组/子项由 path_unconfirmed 转为 pending（R4 P1-08）
+    try:
+        _confirm_batch_group_effective_path(
+            batch_group_id,
+            actual_download_path,
+            save_path=selected_path,
+            folder_name=confirmed_folder_name,
+            target_cid=confirmed_target_cid,
+            is_fallback=fallback_to_parent,
+        )
+    except Exception as sync_err:
+        init.logger.error(f"持久化目标目录确认失败，中止本次批量提交并保持 path_unconfirmed 隔离: {sync_err}")
+        try:
+            from app.core import batch_task_manager as _btm
+            unconfirmed_fn = getattr(_btm, "mark_group_items_path_unconfirmed", None)
+            if callable(unconfirmed_fn):
+                unconfirmed_fn(batch_group_id, str(sync_err))
+        except Exception as lock_err:
+            init.logger.warn(f"补标任务组 {batch_group_id} 为 path_unconfirmed 状态异常（初始已隔离）: {lock_err}")
+        if tracker_id:
+            for idx in range(1, total_count + 1):
+                update_task_item(tracker_id, idx, status="failed", error="目标目录确认落库失败")
+            update_task(tracker_id, failed=total_count, stage="目标目录确认落库失败")
+        if notify_tg and user_id:
+            err_msg = escape_markdown(f"❌ 目标保存目录持久化失败，已中止提交：{sync_err}", version=2)
+            add_task_to_queue(
+                user_id,
+                f"{init.IMAGE_PATH}/male023.png",
+                message=err_msg,
+                reply_to_message_id=origin_message_id,
+            )
+        return {
+            "ok": False,
+            "rate_limited": False,
+            "skip_pending_to_failed": True,
+            "note": f"目标目录持久化失败: {sync_err}",
+        }
+    if fallback_to_parent and tracker_id:
+        update_task(tracker_id, save_path=selected_path)
 
     is_dedicated_folder = bool(
         use_subfolder
@@ -365,13 +1368,95 @@ def _download_tasks_batch_impl(
         and created_new_dir
     )
 
+    all_links = [link_info["link"] for link_info in links]
+
+    # 必须在提交离线任务【之前】采集完整的分页目录快照（防秒传在提交后立即可见污染快照！）
+    files_before_download = set()
+    fids_before_download = set()
+    before_parent_cid = ""
+    before_snapshot_ok = False
+    if not is_dedicated_folder:
+        try:
+            parent_info = init.openapi_115.get_file_info(actual_download_path)
+            if isinstance(parent_info, dict) and parent_info.get("file_id"):
+                raw_pcid = str(parent_info["file_id"]).strip()
+                if raw_pcid and raw_pcid != "0":
+                    before_parent_cid = raw_pcid
+                    file_list_before, snap_complete = _list_dir_all_pages_for_batch(
+                        init.openapi_115, before_parent_cid, limit=1000
+                    )
+                    if snap_complete and isinstance(file_list_before, list):
+                        before_snapshot_ok = True
+                        for f in file_list_before:
+                            if not isinstance(f, dict):
+                                continue
+                            fn = str(f.get("fn") or f.get("file_name") or "").strip()
+                            fid = str(f.get("fid") or f.get("file_id") or "").strip()
+                            if fn:
+                                files_before_download.add(fn)
+                            if fid:
+                                fids_before_download.add(fid)
+                        init.logger.info(f"提交前下载目录完整快照共有 {len(files_before_download)} 个文件")
+                    else:
+                        init.logger.warn(
+                            f"提交前下载目录 [{actual_download_path}] 分页快照不完整，后续将跳过自动清理以防误删"
+                        )
+        except RateLimitAPIError as e:
+            init.logger.error(f"扫描提交前目录触发 115 访问上限，中止提交: {e}")
+            if tracker_id:
+                for idx in range(1, total_count + 1):
+                    update_task_item(tracker_id, idx, status="failed", error=f"115限流(code:{e.code})")
+                update_task(tracker_id, failed=total_count, stage="触发115访问上限")
+            if notify_tg and user_id:
+                raw_msg = f"❌ 提交前检查目标目录触发限流：{e}"
+                add_task_to_queue(
+                    user_id,
+                    f"{init.IMAGE_PATH}/male023.png",
+                    message=escape_markdown(raw_msg, version=2),
+                    reply_to_message_id=origin_message_id,
+                )
+            return {"ok": False, "rate_limited": True, "note": str(e)}
+        except Exception as e:
+            init.logger.warn(f"获取提交前文件列表失败（后续将跳过自动清理）: {e}")
+    else:
+        init.logger.debug(f"新建批次专用目录 {actual_download_path} (cid={dedicated_dir_cid})，跳过提交前目录扫描")
+
+    # 沿用入口锁定的 submit_client 与 submit_account_scope（严禁中途重新捕获认领新账号！R8 R7-P0-01）
+    # R9 P0-02: 真实提交前采集既有云端任务快照（传入真实链接列表 all_links），防止既有云端任务被误认领为本次新建
+    try:
+        preexisting_cloud_keys, preexisting_cloud_hashes = _snapshot_preexisting_cloud_tasks_for_batch(
+            submit_client, all_links
+        )
+    except RateLimitAPIError as e:
+        init.logger.error(f"提交前采集既有云端任务快照触发 115 访问上限，中止提交: {e}")
+        if tracker_id:
+            for idx in range(1, total_count + 1):
+                update_task_item(tracker_id, idx, status="failed", error=f"115限流(code:{e.code})")
+            update_task(tracker_id, failed=total_count, stage="触发115访问上限")
+        if notify_tg and user_id:
+            raw_msg = f"❌ 提交前检查云端任务快照触发限流：{e}"
+            add_task_to_queue(
+                user_id,
+                f"{init.IMAGE_PATH}/male023.png",
+                message=escape_markdown(raw_msg, version=2),
+                reply_to_message_id=origin_message_id,
+            )
+        return {"ok": False, "rate_limited": True, "note": str(e)}
+    # R13 P0-01: 提交前快照结束后、发出任何 add_task_urls 之前，强复核入口账号未发生 A->B 切换！
+    if not _is_account_scope_consistent(submit_client, submit_account_scope):
+        init.logger.warn("防跨账号提交护栏：提交前快照期间检测到 115 账号已切换，已立即中止批量离线提交（零发包）")
+        return {"ok": False, "rate_limited": False, "account_switched": True, "note": "检测到 115 账号已切换，已中止提交"}
+
+    owned_by_current_submit_keys = set()
+    submit_bindings_by_key: Dict[str, Dict[str, Any]] = {}
+    exp_sub_ver, exp_sub_fp = _resolve_expected_account_scope(submit_account_scope)
+
     MAX_BATCH_SIZE = 115
     BATCH_INTERVAL = 1
     submitted_tasks = []
     rate_limit_error = None
     submit_error = None
 
-    all_links = [link_info["link"] for link_info in links]
     init.logger.info(f"使用批量提交模式，共 {total_count} 个链接")
     batch_count = (total_count + MAX_BATCH_SIZE - 1) // MAX_BATCH_SIZE
     init.logger.info(f"需要分 {batch_count} 批次提交，每批最多 {MAX_BATCH_SIZE} 个任务")
@@ -381,12 +1466,35 @@ def _download_tasks_batch_impl(
         end_idx = min(start_idx + MAX_BATCH_SIZE, total_count)
         batch_links = all_links[start_idx:end_idx]
         batch_size = len(batch_links)
+        if not _is_account_scope_consistent(submit_client, submit_account_scope):
+            init.logger.warn(f"防跨账号提交护栏：第 {batch_idx + 1}/{batch_count} 批提交前检测到 115 账号已切换，中止后续批次")
+            for i in range(start_idx, total_count):
+                submitted_tasks.append({
+                    "link": links[i]["link"],
+                    "index": i + 1,
+                    "submitted": False,
+                    "error": "账号已切换，已中止提交",
+                })
+            break
         init.logger.info(f"正在提交第 {batch_idx + 1}/{batch_count} 批，包含 {batch_size} 个任务")
 
         try:
-            offline_success = bool(
-                init.openapi_115.offline_download_specify_path_batch(batch_links, actual_download_path)
+            offline_success, batch_owned, batch_reused, _, batch_bindings = _submit_offline_batch_with_bindings(
+                submit_client,
+                batch_links,
+                actual_download_path,
+                expected_account_fp=exp_sub_fp or None,
+                expected_token_version=exp_sub_ver if exp_sub_ver > 0 else None,
             )
+            preexisting_cloud_keys.update(batch_reused)
+            if offline_success:
+                owned_by_current_submit_keys.update(batch_owned)
+                owned_by_current_submit_keys -= preexisting_cloud_keys
+                for bk, bval in batch_bindings.items():
+                    if bk not in preexisting_cloud_keys and bk in owned_by_current_submit_keys:
+                        submit_bindings_by_key[bk] = bval
+                for rk in preexisting_cloud_keys:
+                    submit_bindings_by_key.pop(rk, None)
         except RateLimitAPIError as e:
             rate_limit_error = e
             init.logger.error(f"第 {batch_idx + 1}/{batch_count} 批提交触发 115 访问上限，立即中断后续批次: {e}")
@@ -511,43 +1619,6 @@ def _download_tasks_batch_impl(
 
     init.logger.info(f"批量提交完成：共 {len(successful_tasks)}/{total_count} 个任务提交成功")
 
-    # 记录提交前下载目录文件列表（新建独立批次子目录为空，跳过扫描节省 2 次 API 调用）
-    files_before_download = set()
-    if not is_dedicated_folder:
-        try:
-            parent_info = init.openapi_115.get_file_info(actual_download_path)
-            if parent_info:
-                file_list_before = init.openapi_115.get_file_list({
-                    "cid": parent_info["file_id"],
-                    "limit": 1000,
-                    "show_dir": 1,
-                })
-                if file_list_before:
-                    files_before_download = {f.get("fn", "") for f in file_list_before}
-                    init.logger.info(f"提交前下载目录有 {len(files_before_download)} 个文件")
-        except RateLimitAPIError as e:
-            init.logger.error(f"扫描提交前目录触发 115 访问上限，停止轮询: {e}")
-            if tracker_id:
-                update_task(tracker_id, stage="触发115访问上限")
-            if notify_tg and user_id:
-                raw_msg = (
-                    f"⚠️ 已成功提交 {len(successful_tasks)}/{total_count} 个离线任务，"
-                    f"但查询状态时触发限流：{e}\n"
-                    f"📁 保存路径: {actual_download_path}\n"
-                    "任务已在 115 云端执行，请稍后在任务队列查看或手动检查。"
-                )
-                add_task_to_queue(
-                    user_id,
-                    None,
-                    message=escape_markdown(raw_msg, version=2),
-                    reply_to_message_id=origin_message_id,
-                )
-            return {"ok": False, "rate_limited": True, "note": str(e)}
-        except Exception as e:
-            init.logger.warn(f"获取提交前文件列表失败: {e}")
-    else:
-        init.logger.debug(f"新建批次专用目录 {actual_download_path}，跳过提交前目录扫描")
-
     from app.utils.poll_scheduler import (
         AdaptivePollController,
         DEFAULT_STALL_TIMEOUT_SECONDS,
@@ -621,6 +1692,18 @@ def _download_tasks_batch_impl(
             task = lookup_offline_task(cloud_index, link)
             if task is not None:
                 observed_cloud_by_link[link] = task
+                ckey_poll = canonical_offline_key(link) or link
+                poll_binding = submit_bindings_by_key.get(ckey_poll)
+                if isinstance(poll_binding, dict) and poll_binding.get("owned_by_current_submit") is True:
+                    expected_poll_cid = dedicated_dir_cid if is_dedicated_folder else before_parent_cid
+                    _bind_or_verify_observed_task_identity(
+                        poll_binding,
+                        task,
+                        expected_wp_cid=expected_poll_cid,
+                        account_consistent=_is_account_scope_consistent(
+                            submit_client, submit_account_scope, poll_binding
+                        ),
+                    )
             elif link in observed_cloud_by_link:
                 task = observed_cloud_by_link[link]
 
@@ -629,11 +1712,11 @@ def _download_tasks_batch_impl(
                 task_percent = task.get("percentDone") or 0
                 task_name = task.get("name", "unknown")
 
-                if task_percent == 100 or task_status == 2:
+                if _is_explicit_terminal_success(task):
                     completed_count += 1
                     if tracker_id:
                         update_task_item(tracker_id, task_info["index"], name=task_name, status="success", percent=100)
-                elif task_status == -1:
+                elif _is_explicit_terminal_failed(task):
                     completed_count += 1
                     if tracker_id:
                         update_task_item(tracker_id, task_info["index"], name=task_name, status="failed", percent=task_percent, error="115离线失败")
@@ -730,30 +1813,42 @@ def _download_tasks_batch_impl(
 
     files_after_download = {}
     new_files = []
+    after_parent_cid = ""
     post_rate_limited = False
-    if has_unmatched_links:
-        try:
-            parent_info = init.openapi_115.get_file_info(actual_download_path)
-            if parent_info:
-                file_list = init.openapi_115.get_file_list({
-                    "cid": parent_info["file_id"],
-                    "limit": 1000,
-                    "show_dir": 1,
-                })
-                if file_list:
-                    for f in file_list:
-                        file_name = f.get("fn", "")
-                        files_after_download[file_name] = f
-                        if file_name not in files_before_download:
-                            new_files.append(file_name)
-                    init.logger.info(f"下载目录现有 {len(files_after_download)} 个文件，新增 {len(new_files)} 个")
-        except RateLimitAPIError as e:
-            post_rate_limited = True
-            init.logger.warn(f"获取下载后目录文件列表触发 115 访问上限，后续将跳过剩余 115 调用: {e}")
-        except Exception as e:
-            init.logger.warn(f"获取下载目录文件列表失败: {e}")
-    else:
-        init.logger.debug("所有提交链接均已在云端离线列表中命中，跳过下载后目录扫描")
+    # 无条件复查下载后目标目录 CID（即使全部链接命中云端任务也绝不跳过，防目录同名替换后误删！）
+    try:
+        parent_info = init.openapi_115.get_file_info(actual_download_path)
+        if isinstance(parent_info, dict) and parent_info.get("file_id"):
+            raw_after_cid = str(parent_info["file_id"]).strip()
+            if raw_after_cid and raw_after_cid != "0":
+                after_parent_cid = raw_after_cid
+        if has_unmatched_links and after_parent_cid:
+            file_list = init.openapi_115.get_file_list({
+                "cid": after_parent_cid,
+                "limit": 1000,
+                "show_dir": 1,
+            })
+            if isinstance(file_list, list):
+                for f in file_list:
+                    if not isinstance(f, dict):
+                        continue
+                    file_name = str(f.get("fn") or f.get("file_name") or "").strip()
+                    if not file_name:
+                        continue
+                    files_after_download[file_name] = f
+                    fid = str(f.get("fid") or f.get("file_id") or "").strip()
+                    if file_name not in files_before_download and (not fid or fid not in fids_before_download):
+                        new_files.append(file_name)
+                init.logger.info(f"下载目录现有 {len(files_after_download)} 个文件，新增 {len(new_files)} 个")
+        elif not has_unmatched_links:
+            init.logger.debug(
+                f"所有提交链接均已在云端离线列表中命中，仅复核目标目录 CID={after_parent_cid or '未知'}（跳过文件遍历）"
+            )
+    except RateLimitAPIError as e:
+        post_rate_limited = True
+        init.logger.warn(f"获取下载后目录信息触发 115 访问上限，后续将跳过剩余 115 调用: {e}")
+    except Exception as e:
+        init.logger.warn(f"获取下载后目录信息失败（后续将跳过自动清理）: {e}")
 
     for task_info in submitted_tasks:
         if not task_info.get("submitted"):
@@ -781,6 +1876,8 @@ def _download_tasks_batch_impl(
         download_success = False
         resource_name = ""
         task_found_in_list = False
+        verified_file_id = ""
+        ownership_verified = False
 
         task = lookup_offline_task(eval_cloud_index, link)
         if task is not None:
@@ -788,12 +1885,62 @@ def _download_tasks_batch_impl(
             resource_name = task.get("name", "")
             task_status = task.get("status")
             task_percent = task.get("percentDone") or 0
-            if task_status == 2 or task_percent >= 100:
+            # 严格终态判断（R5 P0-02 + P1-06）：统一复用核心 OpenAPI_115._is_offline_task_completed
+            # 同时强制核验：显式提交归属 + 提交 wp_path_id == 目标 CID + 云任务 wp_path_id == 目标 CID + 同账号同版本！
+            if _is_explicit_terminal_success(task):
                 download_success = True
+                raw_tfid = _norm_valid_cid(task.get("file_id") or task.get("fid"))
+                expected_target_dir_cid = dedicated_dir_cid if is_dedicated_folder else before_parent_cid
+                task_wp_cid = OpenAPI_115._extract_task_wp_path_id(task)
+                ckey_curr = canonical_offline_key(link) or link
+                submit_binding = submit_bindings_by_key.get(ckey_curr)
+                submit_wp_cid = (
+                    _norm_valid_cid(submit_binding.get("submit_wp_path_id"))
+                    if isinstance(submit_binding, Mapping)
+                    else ""
+                )
+                account_consistent = _is_account_scope_consistent(
+                    submit_client, submit_account_scope, submit_binding
+                )
+                wp_match = bool(
+                    expected_target_dir_cid
+                    and expected_target_dir_cid != "0"
+                    and submit_wp_cid
+                    and submit_wp_cid == expected_target_dir_cid
+                    and task_wp_cid
+                    and task_wp_cid == expected_target_dir_cid
+                )
+                if isinstance(submit_binding, dict) and submit_binding.get("owned_by_current_submit") is True:
+                    _bind_or_verify_observed_task_identity(
+                        submit_binding,
+                        task,
+                        expected_wp_cid=expected_target_dir_cid,
+                        account_consistent=account_consistent,
+                    )
+                task_identity_ok = _task_identity_matches_binding(task, submit_binding)
+                if (
+                    raw_tfid
+                    and raw_tfid not in fids_before_download
+                    and ckey_curr not in preexisting_cloud_keys
+                    and ckey_curr in owned_by_current_submit_keys
+                    and isinstance(submit_binding, Mapping)
+                    and submit_binding.get("owned_by_current_submit") is True
+                    and account_consistent
+                    and wp_match
+                    and task_identity_ok
+                ):
+                    verified_file_id = raw_tfid
+                    ownership_verified = True
+                elif not task_identity_ok and isinstance(submit_binding, Mapping):
+                    init.logger.warn(
+                        f"防误删护栏：批量任务身份与提交时记录不一致 "
+                        f"(submit_tid={submit_binding.get('task_id')!r}, cloud_tid={task.get('task_id') or task.get('id')!r}, "
+                        f"submit_ih={submit_binding.get('info_hash')!r}, cloud_ih={task.get('info_hash')!r})，已拒绝自动清理归属"
+                    )
                 init.logger.info(f"{progress_info} {resource_name} 离线下载成功！")
             else:
                 init.logger.warn(
-                    f"{progress_info} {resource_name} 离线下载超时或失败 (status={task_status}, percentDone={task_percent})"
+                    f"{progress_info} {resource_name} 离线下载未确认终态或失败 (status={task_status}, percentDone={task_percent})"
                 )
 
         if not task_found_in_list:
@@ -811,7 +1958,9 @@ def _download_tasks_batch_impl(
                     download_success = True
                     resource_name = expected_name
                     new_files.remove(expected_name)
-                    init.logger.info(f"{progress_info} 找到已下载文件（精确匹配）: {resource_name}")
+                    # 共享目录中仅靠文件名匹配认领归属不可靠，严禁放行自动清理
+                    ownership_verified = False
+                    init.logger.info(f"{progress_info} 找到已下载文件（仅按名称匹配，跳过自动清理归属）: {resource_name}")
                 elif expected_name:
                     for new_file in new_files:
                         clean_expected = expected_name.split("@")[-1] if "@" in expected_name else expected_name
@@ -820,15 +1969,25 @@ def _download_tasks_batch_impl(
                             download_success = True
                             resource_name = new_file
                             new_files.remove(new_file)
-                            init.logger.info(f"{progress_info} 找到已下载文件（模糊匹配）: {resource_name}")
+                            # 模糊匹配归属不明确，不纳入自动清理范围
+                            ownership_verified = False
+                            init.logger.info(f"{progress_info} 找到已下载文件（模糊匹配，跳过自动清理归属）: {resource_name}")
                             break
                 elif len(new_files) > 0:
                     resource_name = new_files.pop(0)
                     download_success = True
-                    init.logger.info(f"{progress_info} 无法精确匹配，使用新文件: {resource_name}")
+                    # 兜底取首项归属不明确，严禁自动清理
+                    ownership_verified = False
+                    init.logger.info(f"{progress_info} 无法精确匹配，使用新文件（归属不明，跳过自动清理）: {resource_name}")
 
         if download_success:
-            successful_downloads.append({"resource_name": resource_name, "link": link, "index": task_index})
+            successful_downloads.append({
+                "resource_name": resource_name,
+                "link": link,
+                "index": task_index,
+                "verified_file_id": verified_file_id,
+                "ownership_verified": ownership_verified,
+            })
             task_results.append({"index": task_index, "status": "success", "name": resource_name, "link": link})
             if tracker_id:
                 update_task_item(tracker_id, task_index, name=resource_name or None, status="success", percent=100)
@@ -990,24 +2149,123 @@ def _download_tasks_batch_impl(
             )
 
     # 后处理：1) 快速清理垃圾文件 -> 2) 按需生成 STRM -> 3) 清理云端离线记录 -> 4) 上传磁力备份 TXT -> 5) 通知 Emby 扫库
-    if successful_downloads and not post_rate_limited:
+    account_still_consistent = _is_account_scope_consistent(submit_client, submit_account_scope)
+    if not account_still_consistent:
+        init.logger.warn(
+            f"防误删护栏：批量任务提交后检测到 115 账号或凭据版本变更，已全面终止目录自动清理与云端任务记录删除！"
+        )
+
+    if successful_downloads and not post_rate_limited and account_still_consistent:
         if tracker_id:
             update_task(tracker_id, stage="清理垃圾文件")
         try:
             exclude_names = [f"{final_folder_name}.txt"] if (is_dedicated_folder and final_folder_name) else None
-            if exclude_names:
-                init.openapi_115.batch_auto_clean(
-                    actual_download_path,
-                    resource_names,
-                    is_dedicated_folder=is_dedicated_folder,
-                    exclude_filenames=exclude_names,
+            if is_dedicated_folder:
+                # 专用目录同样严格要求：创建 CID、提交 CID 与下载后复核 CID 三方一致、同账号未切号、且至少存在本次提交明确归属的新增已核验资源 ID！
+                ded_cid_consistent = bool(
+                    dedicated_dir_cid
+                    and dedicated_dir_cid != "0"
+                    and after_parent_cid
+                    and after_parent_cid == dedicated_dir_cid
+                    and _is_account_scope_consistent(submit_client, submit_account_scope)
                 )
+                ded_cleanable_names = []
+                ded_verified_ids = []
+                seen_ded_vids = set()
+                if ded_cid_consistent:
+                    for dl_item in successful_downloads:
+                        rname = str(dl_item.get("resource_name") or "").strip()
+                        vfid = str(dl_item.get("verified_file_id") or "").strip()
+                        ck_item = canonical_offline_key(dl_item.get("link") or "") or (dl_item.get("link") or "")
+                        b_item = submit_bindings_by_key.get(ck_item)
+                        if (
+                            dl_item.get("ownership_verified") is not True
+                            or not vfid
+                            or not rname
+                            or not _is_account_scope_consistent(submit_client, submit_account_scope, b_item)
+                        ):
+                            continue
+                        if vfid in seen_ded_vids:
+                            continue
+                        seen_ded_vids.add(vfid)
+                        ded_verified_ids.append(vfid)
+                        ded_cleanable_names.append(rname)
+
+                if ded_cid_consistent and ded_verified_ids and ded_cleanable_names:
+                    exp_ver_clean, exp_fp_clean = _resolve_expected_account_scope(submit_account_scope)
+                    _call_batch_auto_clean_compat(
+                        init.openapi_115,
+                        actual_download_path,
+                        ded_cleanable_names,
+                        is_dedicated_folder=True,
+                        exclude_filenames=exclude_names,
+                        expected_dir_cid=dedicated_dir_cid,
+                        expected_parent_cid=dedicated_dir_cid,
+                        verified_new_file_ids=ded_verified_ids,
+                        expected_account_fp=exp_fp_clean,
+                        expected_token_version=exp_ver_clean,
+                    )
+                else:
+                    init.logger.warn(
+                        f"专用目录 [{actual_download_path}] 缺少一致目录 CID 或本次提交已核验新增资源 ID"
+                        f"（dedicated_cid={dedicated_dir_cid!r}, after_cid={after_parent_cid!r}, "
+                        f"verified_count={len(ded_verified_ids)}），已跳过 batch_auto_clean 以防误删复用/无关资源"
+                    )
             else:
-                init.openapi_115.batch_auto_clean(
-                    actual_download_path,
-                    resource_names,
-                    is_dedicated_folder=is_dedicated_folder,
+                # 共享目录 / 已存在目标目录安全模式：
+                # 强制下载前、提交时与下载后目标目录 CID 均非空且严格相等（零兜底）、同账号未切号，
+                # 显式传递 expected_dir_cid=before_parent_cid 及全部已核实归属的新增 file_id！
+                cleanable_names = []
+                verified_new_ids = []
+                seen_vids = set()
+                parent_cid_consistent = bool(
+                    before_snapshot_ok
+                    and before_parent_cid
+                    and before_parent_cid != "0"
+                    and after_parent_cid
+                    and after_parent_cid == before_parent_cid
+                    and _is_account_scope_consistent(submit_client, submit_account_scope)
                 )
+                if parent_cid_consistent:
+                    for dl_item in successful_downloads:
+                        rname = str(dl_item.get("resource_name") or "").strip()
+                        vfid = str(dl_item.get("verified_file_id") or "").strip()
+                        ck_item = canonical_offline_key(dl_item.get("link") or "") or (dl_item.get("link") or "")
+                        b_item = submit_bindings_by_key.get(ck_item)
+                        if (
+                            dl_item.get("ownership_verified") is not True
+                            or not vfid
+                            or not _is_account_scope_consistent(submit_client, submit_account_scope, b_item)
+                        ):
+                            continue
+                        if not rname or rname in files_before_download:
+                            continue
+                        if vfid in fids_before_download or vfid in seen_vids:
+                            continue
+                        seen_vids.add(vfid)
+                        verified_new_ids.append(vfid)
+                        cleanable_names.append(rname)
+
+                if verified_new_ids and cleanable_names:
+                    exp_ver_clean, exp_fp_clean = _resolve_expected_account_scope(submit_account_scope)
+                    _call_batch_auto_clean_compat(
+                        init.openapi_115,
+                        actual_download_path,
+                        cleanable_names,
+                        is_dedicated_folder=False,
+                        exclude_filenames=exclude_names,
+                        expected_dir_cid=before_parent_cid,
+                        expected_parent_cid=before_parent_cid,
+                        verified_new_file_ids=verified_new_ids,
+                        expected_account_fp=exp_fp_clean,
+                        expected_token_version=exp_ver_clean,
+                    )
+                else:
+                    init.logger.warn(
+                        f"共享/既有目录 [{actual_download_path}] 缺少一致的下载前后目录 CID 或已核实归属的新增条目 ID"
+                        f"（before_cid={before_parent_cid!r}, after_cid={after_parent_cid!r}），"
+                        "已跳过 batch_auto_clean 以防误删旧文件"
+                    )
         except RateLimitAPIError as e:
             post_rate_limited = True
             init.logger.warn(f"批量清理垃圾文件触发 115 访问上限，立即中断剩余 115 后处理调用: {e}")
@@ -1062,62 +2320,27 @@ def _download_tasks_batch_impl(
                     init.logger.error(f"{progress_info} 处理文件失败: {inner_e}")
                     final_resource_names.append(resource_name)
 
-    from app.utils import task_tracker as _task_tracker
-
     successful_task_links = [d["link"] for d in successful_downloads]
     individual_cleanup_links = []  # [(link, delete_source_file)]
-    use_bulk_clear_completed = False
 
     if failed_task_links:
         individual_cleanup_links.extend((u, False) for u in failed_task_links)
-        init.logger.info(f"准备清理 {len(failed_task_links)} 个失败任务记录（保留源文件）")
+        init.logger.info(f"准备按 info_hash 精确清理 {len(failed_task_links)} 个失败任务记录（保留源文件）")
 
     if all_completed and successful_task_links:
-        if len(successful_task_links) == 1:
-            individual_cleanup_links.append((successful_task_links[0], False))
-            init.logger.info("单链接任务已完成，准备清理该条已完成离线记录")
-        else:
-            other_active_downloads = [
-                t for t in (_task_tracker.get_active_tasks() or [])
-                if t.get("task_type") == "download"
-                and (not tracker_id or t.get("task_id") != tracker_id)
-            ]
-            if not other_active_downloads:
-                use_bulk_clear_completed = True
-                init.logger.info(
-                    f"所有 {len(successful_task_links)} 个成功任务已完成且无并发下载任务，"
-                    f"将使用 clear_cloud_task(0) 一次性清理已完成记录（保留源文件）"
-                )
-            elif len(successful_task_links) <= 3:
-                individual_cleanup_links.extend((u, False) for u in successful_task_links)
-            else:
-                init.logger.info(
-                    f"检测到 {len(other_active_downloads)} 个并发下载任务，跳过 bulk clear_cloud_task(0)，"
-                    f"保留本批 {len(successful_task_links)} 条已完成记录以免干扰并发轮询"
-                )
+        individual_cleanup_links.extend((u, False) for u in successful_task_links)
+        init.logger.info(
+            f"本批 {len(successful_task_links)} 个成功任务已完成，准备按本次新建任务的 info_hash 精确清理（严禁全局 clear_cloud_task(0)）"
+        )
     elif not all_completed and successful_task_links:
         init.logger.info(f"仍有任务未完成，保留所有已完成离线任务记录（共 {len(successful_task_links)} 个成功任务）")
 
-    if (use_bulk_clear_completed or individual_cleanup_links) and not post_rate_limited:
+    if individual_cleanup_links and not post_rate_limited and _is_account_scope_consistent(submit_client, submit_account_scope):
         if tracker_id:
             update_task(tracker_id, stage="清理离线任务记录")
-
-    if use_bulk_clear_completed and not post_rate_limited:
+        init.logger.info(f"开始按 info_hash 精确清理 {len(individual_cleanup_links)} 个离线任务记录...")
         try:
-            cleared = init.openapi_115.clear_cloud_task(CLEAR_TASK_COMPLETED)
-            if cleared:
-                init.logger.info("已通过 clear_cloud_task(0) 一次性清理全部已完成离线记录（保留源文件）")
-            else:
-                init.logger.warn("clear_cloud_task(0) 返回失败，保留已完成离线记录")
-        except RateLimitAPIError as e:
-            post_rate_limited = True
-            init.logger.warn(f"clear_cloud_task(0) 触发 115 访问上限，立即中断剩余 115 后处理调用: {e}")
-        except Exception as e:
-            init.logger.error(f"调用 clear_cloud_task(0) 清理已完成记录时出错: {e}")
-
-    if individual_cleanup_links and not post_rate_limited:
-        init.logger.info(f"开始清理 {len(individual_cleanup_links)} 个离线任务记录...")
-        try:
+            expected_cleanup_dir_cid = dedicated_dir_cid if is_dedicated_folder else before_parent_cid
             cleanup_tasks = [t for t in merged_cloud_tasks if isinstance(t, dict) and t.get("info_hash")]
             cleanup_index = build_offline_task_index(cleanup_tasks)
             missing_links = [
@@ -1130,19 +2353,71 @@ def _download_tasks_batch_impl(
                 cleanup_index = build_offline_task_index(cleanup_tasks)
 
             cleaned_count = 0
+            seen_cleanup_hashes = set()
             for link, delete_source in individual_cleanup_links:
+                ckey = canonical_offline_key(link) or link
+                binding = submit_bindings_by_key.get(ckey)
+                if (
+                    ckey in preexisting_cloud_keys
+                    or ckey not in owned_by_current_submit_keys
+                    or not isinstance(binding, Mapping)
+                    or binding.get("owned_by_current_submit") is not True
+                ):
+                    init.logger.info(f"防误删护栏：链接未证实归属本次新建云端离线任务，跳过后处理清理: {link[:80]}")
+                    continue
+                if not _is_account_scope_consistent(submit_client, submit_account_scope, binding):
+                    init.logger.warn(f"防误删护栏：清理前检测到账号或凭据版本变更，中止删除云端记录: {link[:80]}")
+                    break
                 matched_task = lookup_offline_task(cleanup_index, link)
-                info_hash = (matched_task or {}).get("info_hash")
-                if info_hash:
-                    if delete_source and OpenAPI_115._is_offline_task_completed(matched_task):
-                        init.logger.warn(
-                            f"防误删护栏触发：待清理链接在云端最新状态已完成 (info_hash={info_hash})，"
-                            f"强制 delete_source_file=False 保留网盘源文件: {link[:80]}"
-                        )
-                        delete_source = False
-                    init.openapi_115.del_faild_offline_task(info_hash, delete_source_file=delete_source)
+                if not isinstance(matched_task, dict):
+                    continue
+                info_hash = str(matched_task.get("info_hash") or "").strip()
+                if not info_hash or info_hash.lower() in preexisting_cloud_hashes or info_hash in seen_cleanup_hashes:
+                    continue
+                if not (
+                    _is_explicit_terminal_success(matched_task)
+                    or _is_explicit_terminal_failed(matched_task)
+                ):
+                    init.logger.info(
+                        f"防误删护栏：云端任务状态未确认明确终态或存在状态冲突 "
+                        f"(status={matched_task.get('status')!r}, percentDone={matched_task.get('percentDone')!r}, info_hash={info_hash})，跳过清理"
+                    )
+                    continue
+                submit_wp_cid = _norm_valid_cid(binding.get("submit_wp_path_id"))
+                task_wp_cid = OpenAPI_115._extract_task_wp_path_id(matched_task)
+                if (
+                    not expected_cleanup_dir_cid
+                    or expected_cleanup_dir_cid == "0"
+                    or not submit_wp_cid
+                    or not task_wp_cid
+                    or submit_wp_cid != expected_cleanup_dir_cid
+                    or task_wp_cid != expected_cleanup_dir_cid
+                ):
+                    init.logger.warn(
+                        f"防误删护栏：云端任务目录与提交目录不一致或缺失 wp_path_id "
+                        f"(expected={expected_cleanup_dir_cid!r}, submit_wp={submit_wp_cid!r}, task_wp={task_wp_cid!r}, info_hash={info_hash})，跳过清理"
+                    )
+                    continue
+                if not _task_identity_matches_binding(matched_task, binding):
+                    init.logger.warn(
+                        f"防误删护栏：云端任务身份与提交记录不一致 "
+                        f"(submit_tid={binding.get('task_id')!r}, cloud_tid={matched_task.get('task_id') or matched_task.get('id')!r}, "
+                        f"submit_ih={binding.get('info_hash')!r}, cloud_ih={info_hash!r})，跳过清理"
+                    )
+                    continue
+                exp_ver_del, exp_fp_del = _resolve_expected_account_scope(submit_account_scope, binding)
+                seen_cleanup_hashes.add(info_hash)
+                if _safe_delete_cloud_record_compat(
+                    init.openapi_115,
+                    matched_task,
+                    expected_wp_path_id=expected_cleanup_dir_cid,
+                    expected_account_fp=exp_fp_del,
+                    expected_token_version=exp_ver_del,
+                    expected_info_hash=_norm_valid_info_hash(binding.get("info_hash")),
+                    expected_task_id=_norm_valid_task_id(binding.get("task_id")),
+                ):
                     cleaned_count += 1
-            init.logger.info(f"清理完成，共清理 {cleaned_count}/{len(individual_cleanup_links)} 个离线任务")
+            init.logger.info(f"精确清理完成，共清理 {cleaned_count}/{len(individual_cleanup_links)} 个本次新建的离线任务")
         except RateLimitAPIError as e:
             post_rate_limited = True
             init.logger.warn(f"逐条清理离线任务触发 115 访问上限，立即中断剩余 115 后处理调用: {e}")

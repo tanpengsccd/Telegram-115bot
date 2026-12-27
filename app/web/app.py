@@ -248,6 +248,27 @@ def _build_asset_file_response(
     return FileResponse(file_path, media_type=media_type, headers=headers)
 
 
+class _Initial115AccountSnapshotMiddleware:
+    """
+    Pure ASGI outermost middleware (R10 R7-P0-01):
+    Synchronously captures the active 115 account snapshot on the event-loop thread at request
+    arrival BEFORE FastAPI executes any sync dependency (`require_auth` via threadpool) or
+    `asyncio.to_thread()` queueing (`verify_mcp_token`, business handlers), preventing empty->B
+    or A->B cross-account mutations during threadpool starvation!
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            from app.web.services import _capture_active_115_account_snapshot
+            state = scope.setdefault("state", {})
+            if "initial_115_account_snapshot" not in state:
+                state["initial_115_account_snapshot"] = _capture_active_115_account_snapshot()
+        await self.app(scope, receive, send)
+
+
 def create_web_app() -> FastAPI:
     cfg = get_web_config()
     docs_enabled = bool(cfg.get("docs_enabled", False))
@@ -325,6 +346,10 @@ def create_web_app() -> FastAPI:
     # Mount REST API v1 and Streamable HTTP MCP endpoints strictly BEFORE SPA catch-all
     app.include_router(api_router)
     app.include_router(mcp_router)
+
+    # Register outermost pure ASGI snapshot middleware LAST so it wraps CORS, CSRF, routing,
+    # FastAPI sync Depends(require_auth) threadpool dispatch, and MCP auth queueing!
+    app.add_middleware(_Initial115AccountSnapshotMiddleware)
 
     @app.exception_handler(RateLimitAPIError)
     async def rate_limit_exception_handler(request: Request, exc: RateLimitAPIError):

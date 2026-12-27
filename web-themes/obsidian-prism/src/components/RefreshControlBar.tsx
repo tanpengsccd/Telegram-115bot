@@ -1,7 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Clock, RefreshCw } from 'lucide-react'
+import { SegmentedControl } from '@shared/components/SegmentedControl'
 
 const PRESET_SECONDS = [0, 180, 300, 900]
+const REFRESH_STRATEGY_OPTIONS = [
+  { value: '0', label: '手动' },
+  { value: '180', label: '3分' },
+  { value: '300', label: '5分' },
+  { value: '900', label: '15分' },
+  { value: 'custom', label: '自定义' },
+]
 const MIN_CUSTOM_SECONDS = 60
 const MANUAL_COOLDOWN_SEC = 5
 
@@ -264,19 +272,16 @@ export function RefreshControlBar({
         </span>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <select
-          aria-label="自动刷新策略"
-          value={selectValue}
-          onChange={(e) => handleSelectChange(e.target.value)}
-          className="prism-input !w-auto h-8 px-2.5 text-base sm:text-xs"
-        >
-          <option value="0">手动刷新（默认）</option>
-          <option value="180">每 3 分钟</option>
-          <option value="300">每 5 分钟</option>
-          <option value="900">每 15 分钟</option>
-          <option value="custom">自定义（≥60秒）…</option>
-        </select>
+      <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+        <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
+          <SegmentedControl<string>
+            ariaLabel="自动刷新策略"
+            size="sm"
+            value={selectValue}
+            onChange={handleSelectChange}
+            options={REFRESH_STRATEGY_OPTIONS}
+          />
+        </div>
 
         {customMode && (
           <div className="inline-flex items-center gap-1">
@@ -291,7 +296,7 @@ export function RefreshControlBar({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') applyCustomSeconds()
               }}
-              className="prism-input !w-16 h-8 px-2 text-xs text-center tabular-nums"
+              className="prism-input !w-16 h-8 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] px-2 text-base sm:text-xs text-center tabular-nums"
             />
             <span style={{ color: 'var(--text-muted)' }}>秒</span>
           </div>
@@ -299,9 +304,10 @@ export function RefreshControlBar({
 
         <button
           type="button"
+          data-touch-target="true"
           onClick={triggerManualRefresh}
           disabled={loading || cooldownLeft > 0}
-          className="prism-btn-secondary h-8 min-w-[100px] px-3 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50 tabular-nums"
+          className="prism-btn-secondary h-8 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] min-w-[100px] px-3 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50 tabular-nums"
         >
           <RefreshCw
             data-loading-spinner={loading ? 'true' : undefined}

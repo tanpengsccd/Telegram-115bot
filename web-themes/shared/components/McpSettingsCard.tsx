@@ -11,7 +11,6 @@ import {
   Loader2,
   Lock,
   RefreshCw,
-  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Wrench,
@@ -19,10 +18,19 @@ import {
 import { toast } from 'sonner'
 import {
   api,
+  bumpConfigWriteVersion,
+  getCachedFullConfig,
+  getClientCacheEpoch,
+  setCachedFullConfig,
   type McpSettingsPayload,
   type UpdateMcpSettingsPayload,
 } from '../api/client'
-import { maskPath, maskText, usePrivacyMode } from '../hooks/usePrivacyMode'
+import {
+  getPrivacySafeErrorMessage,
+  maskPath,
+  toastPrivacyError,
+  usePrivacyMode,
+} from '../hooks/usePrivacyMode'
 import { copyToClipboard } from '../utils/clipboard'
 import { CollapsiblePanel } from './CollapsiblePanel'
 import { DangerConfirmModal } from './DangerConfirmModal'
@@ -59,7 +67,7 @@ function InlineSwitch({
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.97] disabled:active:scale-100 after:content-[''] after:absolute after:-inset-2.5"
+      className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.97] disabled:active:scale-100 after:content-[''] after:absolute after:-inset-3"
       style={{
         backgroundColor: checked ? activeBg : 'var(--bg-subtle)',
         border: `1px solid ${checked ? activeBorder : 'var(--border-control, var(--border-strong))'}`,
@@ -78,9 +86,36 @@ function InlineSwitch({
 
 interface McpSettingsCardProps {
   scrollMarginClassName?: string
+  onMcpUpdated?: (updated: McpSettingsPayload) => void
 }
 
-export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpSettingsCardProps = {}) {
+function syncMcpToFullConfigCache(updated: McpSettingsPayload, expectedEpoch: number) {
+  bumpConfigWriteVersion()
+  const cached = getCachedFullConfig()
+  if (!cached) return
+  const nextMcp: Record<string, any> = {
+    ...(cached.mcp && typeof cached.mcp === 'object' ? cached.mcp : {}),
+    enabled: updated.enabled,
+    mode: updated.mode,
+    allow_destructive: updated.allow_destructive,
+    mask_sensitive: updated.mask_sensitive,
+  }
+  delete nextMcp.token
+  delete nextMcp.effective_token
+  delete nextMcp.custom_token
+  setCachedFullConfig(
+    {
+      ...cached,
+      mcp: nextMcp,
+    },
+    expectedEpoch,
+  )
+}
+
+export function McpSettingsCard({
+  scrollMarginClassName = 'scroll-mt-24',
+  onMcpUpdated,
+}: McpSettingsCardProps = {}) {
   const { privacyMode, setPrivacyMode } = usePrivacyMode()
 
   const [mcp, setMcp] = useState<McpSettingsPayload | null>(null)
@@ -95,7 +130,7 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
 
   // Structured confirmations
   const [confirmEnableDestructive, setConfirmEnableDestructive] = useState(false)
-  const [confirmRotateToken, setConfirmRotateToken] = useState<'custom' | 'reuse' | null>(null)
+  const [confirmRotateToken, setConfirmRotateToken] = useState<'custom' | null>(null)
   const [rotating, setRotating] = useState(false)
 
   const isSavingAny = savingField !== null || rotating
@@ -152,13 +187,16 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
     successMessage: string,
   ) => {
     if (savingField !== null) return
+    const startEpoch = getClientCacheEpoch()
     setSavingField(fieldKey)
     try {
       const updated = await api.updateMcpSettings(patch)
       setMcp(updated)
+      syncMcpToFullConfigCache(updated, startEpoch)
+      onMcpUpdated?.(updated)
       toast.success(successMessage)
     } catch (err: any) {
-      toast.error(err?.message || '更新 MCP 配置失败')
+      toastPrivacyError(err, '更新 MCP 配置失败')
     } finally {
       setSavingField(null)
     }
@@ -179,14 +217,17 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
 
   const executeEnableDestructive = async () => {
     if (savingField !== null) return
+    const startEpoch = getClientCacheEpoch()
     setSavingField('allow_destructive')
     try {
       const updated = await api.updateMcpSettings({ allow_destructive: true })
       setMcp(updated)
+      syncMcpToFullConfigCache(updated, startEpoch)
+      onMcpUpdated?.(updated)
       setConfirmEnableDestructive(false)
       toast.success('已允许 MCP 单条/批量删除网盘源文件（clear_task 仍受护栏保护）')
     } catch (err: any) {
-      toast.error(err?.message || '开启权限失败')
+      toastPrivacyError(err, '开启权限失败')
     } finally {
       setSavingField(null)
     }
@@ -194,22 +235,20 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
 
   const executeRotateToken = async () => {
     if (!confirmRotateToken || rotating) return
-    const useWebApiKey = confirmRotateToken === 'reuse'
+    const startEpoch = getClientCacheEpoch()
     setRotating(true)
     try {
-      const updated = await api.rotateMcpToken(useWebApiKey)
+      const updated = await api.rotateMcpToken()
       setMcp(updated)
+      syncMcpToFullConfigCache(updated, startEpoch)
+      onMcpUpdated?.(updated)
       setConfirmRotateToken(null)
-      if (!useWebApiKey && !privacyMode) {
+      if (!privacyMode) {
         setShowToken(true)
       }
-      toast.success(
-        useWebApiKey
-          ? '已切回复用 Web REST API Key'
-          : '已生成全新的独立 MCP Token，请同步更新 AI 客户端配置',
-      )
+      toast.success('已生成全新的独立 MCP Token，请同步更新 AI 客户端配置')
     } catch (err: any) {
-      toast.error(err?.message || '轮换 MCP Token 失败')
+      toastPrivacyError(err, '轮换 MCP Token 失败')
     } finally {
       setRotating(false)
     }
@@ -284,95 +323,89 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
     mcp?.tool_counts?.exposed ?? toolsList.filter((tool) => tool.exposed).length
 
   return (
-    <div className="space-y-4">
-      <section
-        data-setting-id="mcp-service"
-        className={`rounded-2xl space-y-5 ${scrollMarginClassName}`}
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          border: '1px solid var(--border-subtle)',
-          boxShadow: 'var(--card-shadow)',
-          padding: 'var(--space-card, 1.25rem)',
-        }}
-      >
-        {/* 1. Top Status & Master Switch Strip */}
-        <div className="space-y-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1 min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <Cpu className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  MCP 服务接入（Model Context Protocol）
-                </h2>
-                <span
-                  className="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full"
-                  style={{
-                    backgroundColor: 'var(--bg-subtle)',
-                    color: 'var(--text-secondary)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  即时生效
-                </span>
-                {mcp ? (
-                  <span
-                    className="inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-full tabular-nums"
-                    style={
-                      mcp.enabled
-                        ? {
-                            backgroundColor: 'var(--success-soft)',
-                            color: 'var(--success)',
-                            border: '1px solid var(--success-border)',
-                          }
-                        : {
-                            backgroundColor: 'var(--bg-subtle)',
-                            color: 'var(--text-secondary)',
-                            border: '1px solid var(--border-subtle)',
-                          }
-                    }
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{
-                        backgroundColor: mcp.enabled ? 'var(--success)' : 'var(--text-muted)',
-                      }}
-                    />
-                    {mcp.enabled ? `已启用 · 暴露 ${exposedCount} 个工具` : '已停用'}
-                  </span>
-                ) : null}
-              </div>
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                供 Claude Desktop、Cursor、Magpie 等 AI 客户端通过 Streamable HTTP 接入，支持离线任务管理、文件/压缩包上传解析与 115 云端在线解压进度查询；本卡片内修改立即生效，无需点击页面「保存全部配置」
-                {mcp?.protocol_versions && mcp.protocol_versions.length > 0
-                  ? `（协议 ${mcp.protocol_versions.join(' / ')}）`
-                  : ''}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2.5 shrink-0">
-              {/* Fixed-width status slot prevents switch from shifting horizontally */}
-              <div className="min-w-[68px] flex justify-end">
-                {(loading || isSavingAny) && (
-                  <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
-                    <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    <span>{loading ? '加载中' : '保存中'}</span>
-                  </span>
-                )}
-              </div>
-              <InlineSwitch
-                checked={Boolean(mcp?.enabled)}
-                disabled={loading || !mcp || isSavingAny}
-                onChange={(next) =>
-                  void patchMcp(
-                    { enabled: next },
-                    'enabled',
-                    next ? '已启用 MCP 服务接入' : '已停用 MCP 服务接入',
-                  )
+    <div className="space-y-4 min-w-0 max-w-full">
+      <CollapsiblePanel
+        settingId="mcp-service"
+        scrollMarginClassName={scrollMarginClassName}
+        title="MCP 服务接入（Model Context Protocol）"
+        summary={
+          mcp?.protocol_versions && mcp.protocol_versions.length > 0
+            ? `Streamable HTTP AI 客户端接入（协议 ${mcp.protocol_versions.join(' / ')}）· 修改即时生效`
+            : '供 Claude Desktop、Cursor、Magpie 等 AI 客户端通过 Streamable HTTP 接入 · 修改即时生效'
+        }
+        icon={<Cpu className="w-4 h-4" />}
+        badge={
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <span
+              className="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              即时生效
+            </span>
+            {mcp ? (
+              <span
+                className="inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-full tabular-nums"
+                style={
+                  mcp.enabled
+                    ? {
+                        backgroundColor: 'var(--success-soft)',
+                        color: 'var(--success)',
+                        border: '1px solid var(--success-border)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-subtle)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-subtle)',
+                      }
                 }
-                ariaLabel="启用或停用 MCP 服务"
-              />
-            </div>
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{
+                    backgroundColor: mcp.enabled ? 'var(--success)' : 'var(--text-muted)',
+                  }}
+                />
+                {mcp.enabled ? `已启用 · 暴露 ${exposedCount} 个工具` : '已停用'}
+              </span>
+            ) : null}
+          </span>
+        }
+        headerRight={
+          <div className="flex items-center gap-2 shrink-0">
+            {(loading || isSavingAny) && (
+              <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
+                <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span className="hidden sm:inline">{loading ? '加载中' : '保存中'}</span>
+              </span>
+            )}
+            <InlineSwitch
+              checked={Boolean(mcp?.enabled)}
+              disabled={loading || !mcp || isSavingAny}
+              onChange={(next) =>
+                void patchMcp(
+                  { enabled: next },
+                  'enabled',
+                  next ? '已启用 MCP 服务接入' : '已停用 MCP 服务接入',
+                )
+              }
+              ariaLabel="启用或停用 MCP 服务"
+            />
           </div>
+        }
+        className="min-w-0"
+        defaultOpen={false}
+      >
+        <div className="space-y-4 min-w-0">
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            供 Claude Desktop、Cursor、Magpie 等 AI 客户端通过 Streamable HTTP 接入，支持离线任务管理、文件/压缩包上传解析与 115 云端在线解压进度查询；本卡片内修改立即生效，无需点击页面「保存全部配置」
+            {mcp?.protocol_versions && mcp.protocol_versions.length > 0
+              ? `（协议 ${mcp.protocol_versions.join(' / ')}）`
+              : ''}
+          </p>
 
           {loadError ? (
             <div
@@ -384,7 +417,9 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
                 color: 'var(--danger)',
               }}
             >
-              <span className="font-medium">{privacyMode ? maskText(loadError) : loadError}</span>
+              <span className="font-medium">
+                {getPrivacySafeErrorMessage(loadError, '读取 MCP 配置失败，请重试', privacyMode)}
+              </span>
               <button
                 type="button"
                 onClick={() => void loadMcp()}
@@ -608,7 +643,7 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
                         border: '1px solid var(--border-subtle)',
                       }}
                     >
-                      {mcp.using_web_api_key ? '复用 Web API Key' : '独立 MCP Token'}
+                      {mcp.has_custom_token ? '独立 MCP Token' : '未配置（请先生成独立 Token）'}
                     </span>
                   </div>
                   {privacyMode && (
@@ -717,55 +752,40 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
                         : '生成独立 Token'}
                     </span>
                   </button>
-
-                  {mcp.has_custom_token && (
-                    <button
-                      type="button"
-                      disabled={isSavingAny}
-                      onClick={() => setConfirmRotateToken('reuse')}
-                      className="min-h-[34px] px-3 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-transform active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed"
-                      style={{
-                        backgroundColor: 'var(--bg-subtle)',
-                        color: 'var(--text-primary)',
-                        border: '1px solid var(--border-control, var(--border-strong))',
-                      }}
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                      <span>切回复用 Web API Key</span>
-                    </button>
-                  )}
                 </div>
               </div>
 
               {/* 4. One-Click Client Configuration JSON */}
               <div
-                className="pt-5 space-y-3"
+                className="pt-5 space-y-3 min-w-0"
                 style={{ borderTop: '1px solid var(--border-subtle)' }}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+                  <div className="space-y-0.5 min-w-0">
                     <div className="flex items-center gap-2">
-                      <Code2 className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                      <Code2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
                       <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                         一键复制客户端接入配置
                       </span>
                     </div>
-                    <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                    <p className="text-xs leading-relaxed break-words" style={{ color: 'var(--text-secondary)' }}>
                       {templateKind === 'streamable-http'
                         ? '推荐：将 JSON 粘贴到 Cursor / Claude Desktop / Magpie MCP Hub 配置文件的 mcpServers 节点下即可使用'
                         : '桥接模式：适用于暂不支持远程 Streamable HTTP 的旧客户端，运行端需预装 Node.js (npx)'}
                     </p>
                   </div>
-                  <SegmentedControl<ClientTemplateKind>
-                    ariaLabel="MCP 客户端配置模板类型"
-                    size="sm"
-                    value={templateKind}
-                    onChange={setTemplateKind}
-                    options={[
-                      { value: 'streamable-http', label: 'Streamable HTTP（推荐）' },
-                      { value: 'stdio-bridge', label: 'Stdio 桥接脚本' },
-                    ]}
-                  />
+                  <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
+                    <SegmentedControl<ClientTemplateKind>
+                      ariaLabel="MCP 客户端配置模板类型"
+                      size="sm"
+                      value={templateKind}
+                      onChange={setTemplateKind}
+                      options={[
+                        { value: 'streamable-http', label: 'Streamable HTTP（推荐）' },
+                        { value: 'stdio-bridge', label: 'Stdio 桥接脚本' },
+                      ]}
+                    />
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -826,7 +846,7 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
             </LockedControlGuard>
           ) : null}
         </div>
-      </section>
+      </CollapsiblePanel>
 
       {/* 5. Default-Collapsed MCP Tools Inventory */}
       {mcp && (
@@ -935,28 +955,12 @@ export function McpSettingsCard({ scrollMarginClassName = 'scroll-mt-24' }: McpS
         onCancel={() => setConfirmEnableDestructive(false)}
       />
 
-      {/* Confirm Rotate / Reuse MCP Token */}
+      {/* Confirm Rotate MCP Token */}
       <DangerConfirmModal
         open={confirmRotateToken !== null}
-        title={
-          confirmRotateToken === 'reuse'
-            ? '切回复用 Web REST API Key'
-            : mcp?.has_custom_token
-            ? '轮换独立 MCP Token'
-            : '生成独立 MCP Token'
-        }
-        description={
-          confirmRotateToken === 'reuse'
-            ? '将清除当前独立 MCP Token 并改回复用 Web REST API Key，使用旧独立 Token 的 AI 客户端需要同步更新。'
-            : '将签发一个仅用于 MCP 端点的全新独立随机 Bearer Token；旧 Token 将立即失效，需同步更新所有已连接的 AI 客户端配置。'
-        }
-        confirmLabel={
-          confirmRotateToken === 'reuse'
-            ? '确认切回复用'
-            : mcp?.has_custom_token
-            ? '确认轮换 Token'
-            : '确认生成独立 Token'
-        }
+        title={mcp?.has_custom_token ? '轮换独立 MCP Token' : '生成独立 MCP Token'}
+        description="将签发一个仅用于 MCP 端点的全新独立随机 Bearer Token（与 Web API Key 严格隔离）；旧 MCP Token 将立即失效，需同步更新所有已连接的 AI 客户端配置。"
+        confirmLabel={mcp?.has_custom_token ? '确认轮换 Token' : '确认生成独立 Token'}
         loadingLabel="处理中…"
         tone="danger"
         loading={rotating}

@@ -29,7 +29,11 @@ export function SegmentedControl<T extends string>({
   disabled = false,
   className = '',
 }: Props<T>) {
-  const heightCls = size === 'sm' ? 'h-8 text-xs' : 'h-9 text-xs sm:text-[13px]'
+  // P1-UI01: Guarantee >= 44x44px touch target on coarse-pointer devices & narrow viewports while staying compact on desktop
+  const heightCls =
+    size === 'sm'
+      ? 'h-8 max-sm:min-h-[44px] max-sm:min-w-[44px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] text-xs'
+      : 'h-9 max-sm:min-h-[44px] max-sm:min-w-[44px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] text-xs sm:text-[13px]'
   const btnRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   const moveFocus = (nextIdx: number) => {

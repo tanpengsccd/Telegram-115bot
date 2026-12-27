@@ -13,8 +13,10 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     }
   }
   if (typeof document === 'undefined') return false
+  const prevActive = document.activeElement as HTMLElement | null
+  let ta: HTMLTextAreaElement | null = null
   try {
-    const ta = document.createElement('textarea')
+    ta = document.createElement('textarea')
     ta.value = text
     ta.setAttribute('readonly', '')
     ta.style.position = 'fixed'
@@ -25,9 +27,18 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     ta.focus()
     ta.select()
     const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
     return Boolean(ok)
   } catch {
     return false
+  } finally {
+    if (ta) {
+      ta.value = ''
+      if (ta.parentNode) {
+        ta.parentNode.removeChild(ta)
+      }
+    }
+    try {
+      prevActive?.focus?.()
+    } catch {}
   }
 }

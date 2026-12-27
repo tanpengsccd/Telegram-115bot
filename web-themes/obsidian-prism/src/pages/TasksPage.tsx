@@ -22,7 +22,12 @@ import { motion } from 'motion/react'
 import {
   api,
   getCachedTasks,
+  getClientCacheEpoch,
+  getCurrentAccountScope,
+  isKnownAccountScope,
   setCachedTasks,
+  subscribeClientCacheEpoch,
+  verifySessionAfterAuthExpired,
   type TaskDetailItem,
   type TaskDetailResponse,
   type TasksListResponse,
@@ -33,10 +38,13 @@ import { SegmentedControl } from '@shared/components/SegmentedControl'
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
 import { OVERLAY_PRIORITY, useOverlayLayer } from '@shared/hooks/useOverlayLayer'
 import {
+  getPrivacySafeErrorMessage,
+  getPrivacySafeMessage,
   maskLink,
   maskPath,
   maskResourceName,
-  maskText,
+  toastPrivacyError,
+  toastPrivacyMessage,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { PaginationBar } from '../components/PaginationBar'
@@ -87,7 +95,7 @@ function getDetailItemNextRetry(it: TaskDetailItem, fallback?: string): string |
 interface ConfirmAction {
   title: string
   description: string
-  targetLabel?: string
+  rawTarget?: string
   confirmLabel: string
   tone: 'danger' | 'warning' | 'info'
   run: () => Promise<void>
@@ -95,7 +103,7 @@ interface ConfirmAction {
 
 export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   const { privacyMode } = usePrivacyMode()
-  const initialCache = getCachedTasks()
+  const initialCache = isKnownAccountScope(getCurrentAccountScope()) ? getCachedTasks() : null
 
   const [filter, setFilter] = useState<TaskFilter>(initialFilter || 'all')
   const [page, setPage] = useState(1)
@@ -111,13 +119,15 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   // Version & request sequence guards: prevent stale HTTP fetch from overwriting newer SSE push
   const dataVersionRef = useRef(0)
   const fetchSeqRef = useRef(0)
+  const knownEpochRef = useRef(getClientCacheEpoch())
+  const knownScopeRef = useRef(getCurrentAccountScope())
 
   // On-demand batch mode (clean browsing by default)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedGroups, setSelectedGroups] = useState<Set<string>>(new Set())
   const [batchBusy, setBatchBusy] = useState(false)
 
-  // Detail drawer state with detailSeqRef anti-stale guard
+  // Detail drawer state with detailSeqRef + detailSessionRef anti-stale guards
   const [detailTarget, setDetailTarget] = useState<{ kind: string; id: string } | null>(null)
   const [detailData, setDetailData] = useState<TaskDetailResponse | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
@@ -125,6 +135,13 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   const [detailPage, setDetailPage] = useState(1)
   const [detailLoading, setDetailLoading] = useState(false)
   const detailSeqRef = useRef(0)
+  const detailSessionRef = useRef(0)
+  const detailTargetRef = useRef<{ kind: string; id: string } | null>(null)
+  detailTargetRef.current = detailTarget
+  const detailPageRef = useRef(detailPage)
+  detailPageRef.current = detailPage
+  const detailModeRef = useRef(detailMode)
+  detailModeRef.current = detailMode
 
   // Independent per-group retry tracking via Set<string>
   const [retryingIds, setRetryingIds] = useState<Set<string>>(new Set())
@@ -155,24 +172,50 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     return () => window.clearTimeout(timer)
   }, [searchInput])
 
+  // Clear search input & debounced query immediately when entering privacy mode (anti-side-channel)
+  useEffect(() => {
+    if (privacyMode) {
+      setSearchInput('')
+      setDebouncedQuery('')
+    }
+  }, [privacyMode])
+
   const fetchQueue = async () => {
     const seq = ++fetchSeqRef.current
     const startVersion = dataVersionRef.current
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
+    knownEpochRef.current = startEpoch
+    knownScopeRef.current = startScope
     setLoading(true)
     setLoadError(null)
     try {
       const res = await api.listTasks('all', 200)
-      if (seq !== fetchSeqRef.current) return
+      if (
+        seq !== fetchSeqRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
       // Do not overwrite fresher SSE push that arrived while HTTP request was in flight
       if (dataVersionRef.current > startVersion) return
       dataVersionRef.current += 1
-      setCachedTasks(res)
+      if (isKnownAccountScope(startScope)) {
+        setCachedTasks(res, startEpoch)
+      }
       setQueueData(res)
     } catch (err: any) {
-      if (seq !== fetchSeqRef.current) return
+      if (
+        seq !== fetchSeqRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
       const msg = err?.message || '加载任务队列失败'
       setLoadError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '加载任务队列失败')
     } finally {
       if (seq === fetchSeqRef.current) {
         setLoading(false)
@@ -181,32 +224,90 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   }
 
   useEffect(() => {
+    let cancelled = false
+    const sseEpoch = getClientCacheEpoch()
+    const sseScope = getCurrentAccountScope()
     void fetchQueue()
     setSseState('connecting')
     const es = new EventSource('/api/v1/events/stream', { withCredentials: true })
-    es.onopen = () => setSseState('connected')
-    es.onerror = () => setSseState('disconnected')
+    es.onopen = () => {
+      if (!cancelled) setSseState('connected')
+    }
+    es.onerror = () => {
+      if (!cancelled) setSseState('disconnected')
+    }
+    es.addEventListener('auth_expired', () => {
+      es.close()
+      if (cancelled) return
+      setSseState('disconnected')
+      // P2-05: Confirm session expiration via /api/v1/auth/me before logging out
+      void verifySessionAfterAuthExpired().then((result) => {
+        if (cancelled) return
+        if (result === 'valid') {
+          setSseReconnectNonce((n) => n + 1)
+        } else if (result === 'expired') {
+          toast.warning('登录会话已过期，请重新登录')
+        }
+      })
+    })
     es.addEventListener('tasks', (ev: MessageEvent) => {
       try {
+        if (
+          cancelled ||
+          sseEpoch !== getClientCacheEpoch() ||
+          sseScope !== getCurrentAccountScope()
+        ) {
+          return
+        }
         const parsed = JSON.parse(ev.data) as TasksListResponse
         dataVersionRef.current += 1
-        setCachedTasks(parsed)
+        if (isKnownAccountScope(sseScope)) {
+          setCachedTasks(parsed, sseEpoch)
+        }
         setQueueData(parsed)
         setLoadError(null)
         setLoading(false)
         setSseState('connected')
       } catch {}
     })
-    return () => es.close()
+    return () => {
+      cancelled = true
+      es.close()
+    }
   }, [sseReconnectNonce])
 
   const closeDetailDrawer = () => {
     detailSeqRef.current += 1
+    detailSessionRef.current += 1
+    detailTargetRef.current = null
     setDetailTarget(null)
     setDetailData(null)
     setDetailError(null)
     setDetailLoading(false)
   }
+
+  // P1-03A3: React immediately when global cacheEpoch / accountScope changes (account switch / identity loss / logout)
+  useEffect(() => {
+    return subscribeClientCacheEpoch(({ epoch, accountScope }) => {
+      if (epoch === knownEpochRef.current && accountScope === knownScopeRef.current) return
+      knownEpochRef.current = epoch
+      knownScopeRef.current = accountScope
+      fetchSeqRef.current += 1
+      dataVersionRef.current += 1
+      detailSeqRef.current += 1
+      detailSessionRef.current += 1
+      detailTargetRef.current = null
+      setQueueData(null)
+      setLoadError(null)
+      setSelectedGroups(new Set())
+      setConfirmState(null)
+      setDetailTarget(null)
+      setDetailData(null)
+      setDetailError(null)
+      setDetailLoading(false)
+      setSseReconnectNonce((n) => n + 1)
+    })
+  }, [])
 
   useOverlayLayer(Boolean(detailTarget), closeDetailDrawer, {
     priority: OVERLAY_PRIORITY.DRAWER,
@@ -220,10 +321,17 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     const byCat = filter === 'all' ? allTasks : allTasks.filter((t) => t.category === filter)
     if (!debouncedQuery) return byCat
     return byCat.filter((t) => {
+      if (privacyMode) {
+        // Under privacy mode, search ONLY matches masked display fields (never raw title/ID)
+        const maskedTitle = maskResourceName(t.title || t.id)
+        const statusLabel = getCategoryMeta(t.category).label
+        const hay = `${maskedTitle} ${statusLabel} ${t.next_retry_text || ''}`.toLowerCase()
+        return hay.includes(debouncedQuery)
+      }
       const hay = `${t.title || ''} ${t.id || ''} ${t.stage || ''} ${t.next_retry_text || ''}`.toLowerCase()
       return hay.includes(debouncedQuery)
     })
-  }, [allTasks, filter, debouncedQuery])
+  }, [allTasks, filter, debouncedQuery, privacyMode])
 
   const totalPages = Math.max(1, Math.ceil(visibleTasks.length / LIST_PAGE_SIZE))
   const safePage = Math.min(page, totalPages)
@@ -233,10 +341,38 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     if (page > totalPages) setPage(totalPages)
   }, [page, totalPages])
 
+  const visibleGroupIds = useMemo(
+    () => visibleTasks.filter((t) => t.kind === 'group').map((t) => t.id),
+    [visibleTasks],
+  )
+
+  // P2-04: Prune selectedGroups to currently visible filtered/searched groups
+  useEffect(() => {
+    const visibleSet = new Set(visibleGroupIds)
+    setSelectedGroups((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<string>()
+      prev.forEach((id) => {
+        if (visibleSet.has(id)) next.add(id)
+        else changed = true
+      })
+      return changed ? next : prev
+    })
+  }, [visibleGroupIds])
+
   const selectableGroupIds = pageTasks.filter((t) => t.kind === 'group').map((t) => t.id)
   const allPageSelected =
     selectableGroupIds.length > 0 && selectableGroupIds.every((id) => selectedGroups.has(id))
   const selectedCount = selectedGroups.size
+  const isSearchPending = searchInput.trim().toLowerCase() !== debouncedQuery
+
+  const isSearchPendingRef = useRef(isSearchPending)
+  isSearchPendingRef.current = isSearchPending
+  const visibleGroupIdSetRef = useRef<Set<string>>(new Set())
+  visibleGroupIdSetRef.current = new Set(visibleGroupIds)
+  const selectedGroupsRef = useRef<Set<string>>(selectedGroups)
+  selectedGroupsRef.current = selectedGroups
 
   const handleFilterSelect = (next: TaskFilter) => {
     setFilter(next)
@@ -272,18 +408,32 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
 
   const loadDetail = async (kind: string, id: string, targetPage = 1, mode: 'all' | 'failed' = 'all') => {
     const seq = ++detailSeqRef.current
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
     setDetailLoading(true)
     setDetailError(null)
     try {
       const res =
         kind === 'live' ? await api.getLiveTask(id) : await api.getGroupDetail(id, targetPage, mode)
-      if (seq !== detailSeqRef.current) return
+      if (
+        seq !== detailSeqRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
       setDetailData(res)
     } catch (err: any) {
-      if (seq !== detailSeqRef.current) return
+      if (
+        seq !== detailSeqRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
       const msg = err?.message || '获取任务明细失败'
       setDetailError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '获取任务明细失败')
     } finally {
       if (seq === detailSeqRef.current) {
         setDetailLoading(false)
@@ -292,6 +442,8 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   }
 
   const openDetail = (task: UnifiedTaskItem) => {
+    detailSessionRef.current += 1
+    detailTargetRef.current = { kind: task.kind, id: task.id }
     setDetailTarget({ kind: task.kind, id: task.id })
     const defaultMode = task.category === 'retry' || task.category === 'fail' ? 'failed' : 'all'
     setDetailMode(defaultMode)
@@ -303,6 +455,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
 
   const handleRetryGroup = async (groupId: string) => {
     if (retryingIds.has(groupId)) return
+    const openedSession = detailSessionRef.current
     setRetryingIds((prev) => {
       const next = new Set(prev)
       next.add(groupId)
@@ -310,14 +463,18 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     })
     try {
       const res = await api.retryGroup(groupId)
-      if (res.ok) toast.success(res.message || '已触发立即重试')
-      else toast.error(res.message || '触发重试失败')
+      if (res.ok) toastPrivacyMessage('success', '已触发立即重试', res.message)
+      else toastPrivacyError(res.message ? new Error(res.message) : null, '触发重试失败')
       void fetchQueue()
-      if (detailTarget?.id === groupId) {
-        void loadDetail('group', groupId, detailPage, detailMode)
+      if (
+        detailTargetRef.current?.kind === 'group' &&
+        detailTargetRef.current?.id === groupId &&
+        detailSessionRef.current === openedSession
+      ) {
+        void loadDetail('group', groupId, detailPageRef.current, detailModeRef.current)
       }
     } catch (err: any) {
-      toast.error(err?.message || '触发重试失败')
+      toastPrivacyError(err, '触发重试失败')
     } finally {
       setRetryingIds((prev) => {
         const next = new Set(prev)
@@ -329,11 +486,10 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
 
   const requestDeleteGroup = (groupId: string, title?: string) => {
     const rawTarget = (title || '').trim() || groupId
-    const safeTitle = privacyMode ? maskResourceName(rawTarget) : rawTarget
     setConfirmState({
       title: '删除任务组记录',
       description: '仅从本地任务队列移除该批次记录，不会删除 115 网盘中已下载的文件。',
-      targetLabel: safeTitle,
+      rawTarget,
       confirmLabel: '确认删除记录',
       tone: 'danger',
       run: async () => {
@@ -344,7 +500,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
           next.delete(groupId)
           return next
         })
-        if (detailTarget?.id === groupId) {
+        if (detailTargetRef.current?.id === groupId) {
           closeDetailDrawer()
         }
         await fetchQueue()
@@ -352,8 +508,31 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     })
   }
 
+  const verifyBatchSelectionScope = (snapshotIds: string[]): boolean => {
+    if (isSearchPendingRef.current) {
+      toast.warning('搜索筛选尚未完成，已取消本次批量操作，请重新确认')
+      return false
+    }
+    const liveVisible = visibleGroupIdSetRef.current
+    const liveSelected = selectedGroupsRef.current
+    const liveVisibleSelected: string[] = []
+    liveSelected.forEach((id) => {
+      if (liveVisible.has(id)) liveVisibleSelected.push(id)
+    })
+    const stillMatches =
+      liveVisibleSelected.length === snapshotIds.length &&
+      snapshotIds.every((id) => liveVisible.has(id) && liveSelected.has(id))
+    if (!stillMatches) {
+      setSelectedGroups(new Set(liveVisibleSelected))
+      toast.warning('当前筛选结果或选中范围已变化，已中止批量操作并更新选中集，请重新确认')
+      return false
+    }
+    return true
+  }
+
   const requestBatchRetry = () => {
-    const ids = Array.from(selectedGroups)
+    if (batchBusy || isSearchPending) return
+    const ids = visibleGroupIds.filter((id) => selectedGroups.has(id))
     if (ids.length === 0) return
     setConfirmState({
       title: `批量立即重试 (${ids.length} 组)`,
@@ -361,11 +540,17 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       confirmLabel: '立即重试已选',
       tone: 'info',
       run: async () => {
+        if (!verifyBatchSelectionScope(ids)) return
         setBatchBusy(true)
         try {
           const res = await api.batchRetryGroups(ids)
           if (res.rate_limited) {
-            toast.warning(res.error || '触发 115 接口限流，部分任务未重试，请稍后再试')
+            toast.warning(
+              getPrivacySafeErrorMessage(
+                res.error ? new Error(res.error) : null,
+                '触发 115 接口限流，部分任务未重试，请稍后再试',
+              ),
+            )
           } else if (res.failed > 0) {
             toast.info(`批量重试完成：触发 ${res.retried} 组，跳过/失败 ${res.failed} 组`)
           } else {
@@ -381,7 +566,8 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   }
 
   const requestBatchDelete = () => {
-    const ids = Array.from(selectedGroups)
+    if (batchBusy || isSearchPending) return
+    const ids = visibleGroupIds.filter((id) => selectedGroups.has(id))
     if (ids.length === 0) return
     setConfirmState({
       title: `批量删除任务记录 (${ids.length} 组)`,
@@ -389,6 +575,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       confirmLabel: '确认批量删除',
       tone: 'danger',
       run: async () => {
+        if (!verifyBatchSelectionScope(ids)) return
         setBatchBusy(true)
         try {
           const res = await api.batchDeleteGroups(ids)
@@ -425,7 +612,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       await confirmState.run()
       setConfirmState(null)
     } catch (err: any) {
-      toast.error(err?.message || '操作执行失败')
+      toastPrivacyError(err, '操作执行失败')
     } finally {
       setConfirmBusy(false)
     }
@@ -437,8 +624,8 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
         <button
           type="button"
           onClick={toggleSelectAllPage}
-          disabled={batchBusy}
-          className="prism-btn-secondary h-8 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5"
+          disabled={batchBusy || isSearchPending}
+          className="prism-btn-secondary h-8 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
         >
           {allPageSelected ? (
             <CheckSquare className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
@@ -455,7 +642,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
           </span>
           <button
             type="button"
-            disabled={batchBusy}
+            disabled={batchBusy || isSearchPending}
             onClick={requestBatchRetry}
             className="prism-btn-primary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1 disabled:opacity-50"
           >
@@ -464,7 +651,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
           </button>
           <button
             type="button"
-            disabled={batchBusy}
+            disabled={batchBusy || isSearchPending}
             onClick={requestBatchDelete}
             className="h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-transform active:scale-[0.97] disabled:opacity-50"
             style={{
@@ -702,7 +889,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
                 加载任务队列失败
               </h2>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                {loadError}
+                {getPrivacySafeErrorMessage(loadError, '加载任务队列失败，请检查服务连接后重试', privacyMode)}
               </p>
             </div>
           </div>
@@ -776,7 +963,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
                           e.stopPropagation()
                           toggleGroupSelect(t.id)
                         }}
-                        className="relative mt-0.5 p-0.5 rounded shrink-0 after:content-[''] after:absolute after:-inset-2"
+                        className="relative mt-0.5 p-0.5 rounded shrink-0 after:content-[''] after:absolute after:-inset-3"
                         aria-label={`选择任务组 ${privacyMode ? maskResourceName(t.title || t.id) : (t.title || t.id)}`}
                       >
                         {isSelected ? (
@@ -980,7 +1167,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
                     }}
                   >
                     <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      读取任务明细失败：{detailError}
+                      {getPrivacySafeErrorMessage(detailError, '读取任务明细失败，请稍后重试', privacyMode)}
                     </div>
                     <button
                       type="button"
@@ -1097,7 +1284,10 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
                       ) : (
                         (detailData.items || []).map((it) => {
                           const reason = getDetailItemReason(it)
-                          const nextRetry = getDetailItemNextRetry(it, detailData.next_retry_text)
+                          const nextRetry = getDetailItemNextRetry(
+                            it,
+                            detailData.kind === 'group' ? detailData.next_retry_text : undefined,
+                          )
                           return (
                             <div
                               key={it.index}
@@ -1129,7 +1319,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
                                   <div className="pl-6 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs">
                                     {reason && (
                                       <span style={{ color: it.status === 'dead' ? 'var(--danger)' : 'var(--warning)' }}>
-                                        {privacyMode ? maskText(reason) : reason}
+                                        {getPrivacySafeMessage('任务执行异常，请稍后重试或关闭隐私模式查看详情', reason, privacyMode)}
                                       </span>
                                     )}
                                     {nextRetry && (
@@ -1183,7 +1373,13 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
         open={Boolean(confirmState)}
         title={confirmState?.title || ''}
         description={confirmState?.description || ''}
-        targetLabel={confirmState?.targetLabel}
+        targetLabel={
+          confirmState?.rawTarget
+            ? privacyMode
+              ? maskResourceName(confirmState.rawTarget)
+              : confirmState.rawTarget
+            : undefined
+        }
         confirmLabel={confirmState?.confirmLabel || '确认'}
         tone={confirmState?.tone || 'danger'}
         loading={confirmBusy}

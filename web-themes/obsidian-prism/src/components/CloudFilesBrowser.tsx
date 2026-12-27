@@ -25,9 +25,11 @@ import {
 } from '@shared/api/client'
 import { ThemedCheckbox } from '@shared/components/ThemedCheckbox'
 import {
+  getPrivacySafeErrorMessage,
+  getSafeFileExtLabel,
   maskPath,
   maskResourceName,
-  maskText,
+  toastPrivacyError,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { CloudExtractDrawer } from './CloudExtractDrawer'
@@ -70,17 +72,20 @@ export function CloudFilesBrowser({
 }: CloudFilesBrowserProps) {
   const { privacyMode } = usePrivacyMode()
 
-  // Directory navigation breadcrumb stack
+  // Directory navigation breadcrumb stack (committed ONLY after API succeeds — P1-06)
   const [crumbs, setCrumbs] = useState<CrumbNode[]>([
     { cid: '0', name: '根目录', fullPath: '/' },
   ])
   const currentCrumb = crumbs[crumbs.length - 1]
+  const currentCrumbRef = useRef(currentCrumb)
+  currentCrumbRef.current = currentCrumb
 
   // OpenAPI file list state
   const [listData, setListData] = useState<CloudFilesResponse | null>(null)
   const [items, setItems] = useState<CloudFileItem[]>([])
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [pendingNavLabel, setPendingNavLabel] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [updatedTimeText, setUpdatedTimeText] = useState<string>('')
   const [onlyArchives, setOnlyArchives] = useState(false)
@@ -159,10 +164,15 @@ export function CloudFilesBrowser({
       archiveOnly: boolean,
       offset = 0,
       append = false,
+      commitCrumbs?: CrumbNode[],
+      targetNavLabel?: string,
     ) => {
       const seq = ++reqSeqRef.current
       if (append) setLoadingMore(true)
-      else setLoading(true)
+      else {
+        setLoading(true)
+        setPendingNavLabel(targetNavLabel || null)
+      }
       setLoadError(null)
 
       try {
@@ -174,6 +184,12 @@ export function CloudFilesBrowser({
           offset,
         })
         if (seq !== reqSeqRef.current) return
+        // Atomically commit breadcrumb/cid alongside new directory items ONLY after success
+        if (commitCrumbs && !append) {
+          setCrumbs(commitCrumbs)
+          setSearchInput('')
+          setDebouncedSearch('')
+        }
         setListData(res)
         setItems((prev) => (append ? [...prev, ...res.items] : res.items))
         setUpdatedTimeText(formatNowTime())
@@ -181,11 +197,12 @@ export function CloudFilesBrowser({
         if (seq !== reqSeqRef.current) return
         const msg = err?.message || '读取 115 网盘文件列表失败'
         setLoadError(msg)
-        toast.error(msg)
+        toastPrivacyError(err, '读取 115 网盘文件列表失败')
       } finally {
         if (seq === reqSeqRef.current) {
           setLoading(false)
           setLoadingMore(false)
+          setPendingNavLabel(null)
         }
       }
     },
@@ -197,8 +214,8 @@ export function CloudFilesBrowser({
   }, [loadExtractMeta])
 
   useEffect(() => {
-    void loadFiles(currentCrumb.cid, onlyArchives, 0, false)
-  }, [currentCrumb.cid, onlyArchives, loadFiles])
+    void loadFiles(currentCrumbRef.current.cid, onlyArchives, 0, false)
+  }, [onlyArchives, loadFiles])
 
   // Gentle background polling for active task strip when drawer is closed & tab is visible
   useEffect(() => {
@@ -262,28 +279,28 @@ export function CloudFilesBrowser({
   }
 
   const handleEnterDirectory = (item: CloudFileItem) => {
-    if (!item.is_dir || !item.file_id) return
+    if (loading || !item.is_dir || !item.file_id) return
     const nextPath =
       currentCrumb.fullPath === '/'
         ? `/${item.name}`
         : `${currentCrumb.fullPath}/${item.name}`
-    setSearchInput('')
-    setDebouncedSearch('')
-    setCrumbs((prev) => [
-      ...prev,
+    const nextCrumbs = [
+      ...crumbs,
       { cid: item.file_id, name: item.name, fullPath: nextPath },
-    ])
+    ]
+    void loadFiles(item.file_id, onlyArchives, 0, false, nextCrumbs, item.name)
   }
 
   const handleClickBreadcrumb = (idx: number) => {
-    if (idx === crumbs.length - 1) return
-    setSearchInput('')
-    setDebouncedSearch('')
-    setCrumbs((prev) => prev.slice(0, idx + 1))
+    if (loading || idx === crumbs.length - 1) return
+    const target = crumbs[idx]
+    if (!target) return
+    const nextCrumbs = crumbs.slice(0, idx + 1)
+    void loadFiles(target.cid, onlyArchives, 0, false, nextCrumbs, target.name)
   }
 
   const handleOpenExtractForFile = (item: CloudFileItem) => {
-    if (!item.extractable) return
+    if (loading || !item.extractable) return
     setDrawerInitialActiveTask(null)
     setDrawerFile(item)
     setDrawerOpen(true)
@@ -319,7 +336,10 @@ export function CloudFilesBrowser({
     if (!debouncedSearch) return items
     return items.filter((item) => {
       const displayName = privacyMode ? maskResourceName(item.name) : item.name
-      return `${displayName} ${item.ext}`.toLowerCase().includes(debouncedSearch)
+      const extSearchToken = privacyMode
+        ? getSafeFileExtLabel(item.name, item.ext, true)
+        : item.ext
+      return `${displayName} ${extSearchToken}`.toLowerCase().includes(debouncedSearch)
     })
   }, [items, debouncedSearch, privacyMode])
 
@@ -396,7 +416,8 @@ export function CloudFilesBrowser({
       )
     }
     if (item.extractable) {
-      const extLabel = item.ext ? item.ext.replace(/^\./, '').toUpperCase() : '压缩包'
+      const safeExt = getSafeFileExtLabel(item.name, item.ext, privacyMode)
+      const extLabel = safeExt === '文件' ? '压缩包' : safeExt
       return (
         <span
           className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap"
@@ -413,7 +434,11 @@ export function CloudFilesBrowser({
     if (item.is_split_archive) {
       return (
         <span
-          title={item.extract_block_reason || '115 云端在线解压暂不支持分卷压缩包'}
+          title={
+            privacyMode
+              ? '当前压缩包不可直接在线解压'
+              : item.extract_block_reason || '115 云端在线解压暂不支持分卷压缩包'
+          }
           className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap"
           style={{
             backgroundColor: 'var(--warning-soft)',
@@ -428,7 +453,11 @@ export function CloudFilesBrowser({
     if (item.is_archive) {
       return (
         <span
-          title={item.extract_block_reason || '暂不支持云端在线解压'}
+          title={
+            privacyMode
+              ? '当前压缩包不可直接在线解压'
+              : item.extract_block_reason || '暂不支持云端在线解压'
+          }
           className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap"
           style={{
             backgroundColor: 'var(--warning-soft)',
@@ -440,7 +469,7 @@ export function CloudFilesBrowser({
         </span>
       )
     }
-    const extBadge = item.ext ? item.ext.replace(/^\./, '').toUpperCase() : '文件'
+    const extBadge = getSafeFileExtLabel(item.name, item.ext, privacyMode)
     return (
       <span
         className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap"
@@ -464,8 +493,9 @@ export function CloudFilesBrowser({
       return (
         <button
           type="button"
+          disabled={loading}
           onClick={() => handleEnterDirectory(item)}
-          className={`prism-btn-secondary ${sizeCls} inline-flex items-center justify-center gap-1`}
+          className={`prism-btn-secondary ${sizeCls} inline-flex items-center justify-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed`}
         >
           <span>进入目录</span>
           <ChevronRight className="w-3.5 h-3.5 shrink-0" />
@@ -477,8 +507,9 @@ export function CloudFilesBrowser({
       return (
         <button
           type="button"
+          disabled={loading}
           onClick={() => handleOpenExtractForFile(item)}
-          className={`${sizeCls} font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-[background-color,border-color,transform] duration-150 active:scale-[0.97]`}
+          className={`${sizeCls} font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-[background-color,border-color,transform] duration-150 active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100`}
           style={{
             backgroundColor: 'var(--accent-soft)',
             color: 'var(--accent)',
@@ -496,7 +527,11 @@ export function CloudFilesBrowser({
         <button
           type="button"
           disabled
-          title={item.extract_block_reason || '115 云端在线解压暂不支持分卷压缩包'}
+          title={
+            privacyMode
+              ? '当前压缩包不可直接在线解压'
+              : item.extract_block_reason || '115 云端在线解压暂不支持分卷压缩包'
+          }
           className={`${sizeCls} font-medium inline-flex items-center justify-center opacity-55 cursor-not-allowed`}
           style={{
             backgroundColor: 'var(--bg-subtle)',
@@ -513,7 +548,13 @@ export function CloudFilesBrowser({
       <button
         type="button"
         disabled
-        title={item.extract_block_reason || '非支持的在线解压压缩包'}
+        title={
+          privacyMode
+            ? item.is_archive
+              ? '当前压缩包不可直接在线解压'
+              : '非压缩包'
+            : item.extract_block_reason || '非支持的在线解压压缩包'
+        }
         className={`${sizeCls} font-medium inline-flex items-center justify-center opacity-50 cursor-not-allowed`}
         style={{
           backgroundColor: 'var(--bg-subtle)',
@@ -709,8 +750,9 @@ export function CloudFilesBrowser({
                       ) : (
                         <button
                           type="button"
+                          disabled={loading}
                           onClick={() => handleClickBreadcrumb(idx)}
-                          className="px-2 py-1 rounded-lg font-medium whitespace-nowrap cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]"
+                          className="px-2 py-1 rounded-lg font-medium whitespace-nowrap cursor-pointer transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-45 disabled:cursor-not-allowed"
                           style={{ color: 'var(--text-secondary)' }}
                         >
                           {label}
@@ -720,6 +762,23 @@ export function CloudFilesBrowser({
                   )
                 })}
               </nav>
+
+              {loading && pendingNavLabel && (
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap"
+                  style={{
+                    backgroundColor: 'var(--info-soft)',
+                    color: 'var(--info)',
+                    border: '1px solid var(--info-border)',
+                  }}
+                >
+                  <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin shrink-0" />
+                  <span>
+                    正在进入「{pendingNavLabel === '根目录' ? pendingNavLabel : privacyMode ? maskPath(pendingNavLabel) : pendingNavLabel}」…
+                  </span>
+                </span>
+              )}
 
               {listData && (
                 <span
@@ -791,7 +850,7 @@ export function CloudFilesBrowser({
                     无法读取 115 网盘文件列表
                   </div>
                   <div style={{ color: 'var(--text-secondary)' }}>
-                    {privacyMode ? maskText(loadError) : loadError}
+                    {getPrivacySafeErrorMessage(loadError, '加载云端目录失败，请重试', privacyMode)}
                   </div>
                 </div>
               </div>
@@ -906,8 +965,9 @@ export function CloudFilesBrowser({
                       {item.is_dir ? (
                         <button
                           type="button"
+                          disabled={loading}
                           onClick={() => handleEnterDirectory(item)}
-                          className="flex items-center gap-2.5 min-w-0 max-w-full text-left cursor-pointer group"
+                          className="flex items-center gap-2.5 min-w-0 max-w-full text-left cursor-pointer group disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <Folder className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
                           <span
@@ -994,8 +1054,9 @@ export function CloudFilesBrowser({
                           {item.is_dir ? (
                             <button
                               type="button"
+                              disabled={loading}
                               onClick={() => handleEnterDirectory(item)}
-                              className="block text-left text-sm font-medium break-all cursor-pointer hover:underline"
+                              className="block text-left text-sm font-medium break-all cursor-pointer hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
                               style={{ color: 'var(--text-primary)' }}
                             >
                               {displayName}
@@ -1022,7 +1083,9 @@ export function CloudFilesBrowser({
 
                     {item.is_split_archive && item.extract_block_reason && (
                       <p className="text-xs leading-relaxed" style={{ color: 'var(--warning)' }}>
-                        {item.extract_block_reason}
+                        {privacyMode
+                          ? '当前压缩包不可直接在线解压（不支持分卷压缩包）'
+                          : item.extract_block_reason}
                       </p>
                     )}
 
@@ -1040,7 +1103,7 @@ export function CloudFilesBrowser({
               >
                 <button
                   type="button"
-                  disabled={loadingMore}
+                  disabled={loading || loadingMore}
                   onClick={() => void loadFiles(currentCrumb.cid, onlyArchives, items.length, true)}
                   className="prism-btn-secondary h-9 min-w-[140px] px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >

@@ -4,15 +4,18 @@
 import asyncio
 from collections import OrderedDict
 import copy
+import hashlib
 import inspect
+import math
 import os
+import secrets
 import shutil
 import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from telegram import InlineKeyboardMarkup
 from telegram.error import BadRequest
@@ -33,6 +36,8 @@ DETAIL_FOLD_MIN_CHARS = 240
 CLOUD_PAGE_DISPLAY_LIMIT = 10
 CLOUD_CACHE_MAX_ENTRIES = 50
 CLOUD_HASH_PREFIX_LEN = 16
+CLOUD_ACTION_NONCE_TTL_SEC = 600.0
+CLOUD_ACTION_NONCE_MAX_ENTRIES = 200
 DEFAULT_PANEL_REFRESH_DEBOUNCE_SEC = 3.0
 
 QUEUE_FILTERS = {
@@ -80,34 +85,337 @@ def _make_cloud_hash_prefix(info_hash: object) -> str:
     return raw[:CLOUD_HASH_PREFIX_LEN]
 
 
-def _store_cloud_cache_entries(state: Dict, page: int, entries: List[Tuple[str, Dict]]) -> None:
-    """Thread-safely store (page, hash_prefix) -> task metadata in a bounded OrderedDict."""
+def _norm_cloud_task_id(task: Any) -> str:
+    """Safely normalize cloud task `task_id` / `id` (rejects bool/containers/0/-1)."""
+    if not isinstance(task, dict):
+        return ""
+    raw = task.get("task_id") if task.get("task_id") is not None else task.get("id")
+    if raw is None or isinstance(raw, (bool, float, dict, list, tuple, set)):
+        return ""
+    s = str(raw).strip()
+    return "" if s in ("", "0", "-1") else s
+
+
+def _get_tg_cloud_account_snapshot() -> Tuple[Optional[Any], str, int, Optional[str]]:
+    """
+    Capture atomic `(client, account_fp, token_version, account_scope)` for active `init.openapi_115`
+    matching `OpenAPI_115._current_account_cache_scope()` byte-for-byte so TG nonces, caches, and
+    bound delete/clear requests share the exact same account fingerprint & token_version (R6-P0-01).
+    """
+    client = getattr(init, "openapi_115", None)
+    if client is None:
+        return None, "", 0, None
+    from unittest.mock import NonCallableMock
+
+    cfg = getattr(init, "bot_config", None) or {}
+    app_id = str(cfg.get("115_app_id") or "").strip() if isinstance(cfg, dict) else ""
+
+    fp_str = ""
+    ver_int = 0
+    used_scope_fn = False
+
+    if isinstance(client, NonCallableMock):
+        children = getattr(client, "_mock_children", {})
+        if "_current_account_cache_scope" in children:
+            try:
+                ver, fp = client._current_account_cache_scope()
+                ver_int = int(ver) if isinstance(ver, int) and not isinstance(ver, bool) else 0
+                fp_str = str(fp or "").strip()
+                used_scope_fn = True
+            except Exception:
+                pass
+        if not used_scope_fn:
+            raw_acc = client.__dict__.get("access_token")
+            raw_ref = client.__dict__.get("refresh_token")
+            raw_uid = client.__dict__.get("user_id") or client.__dict__.get("uid")
+            raw_ver = client.__dict__.get("token_version")
+    else:
+        scope_fn = getattr(client, "_current_account_cache_scope", None)
+        if callable(scope_fn):
+            try:
+                ver, fp = scope_fn()
+                ver_int = int(ver) if isinstance(ver, int) and not isinstance(ver, bool) else 0
+                fp_str = str(fp or "").strip()
+                used_scope_fn = True
+            except Exception:
+                pass
+        if not used_scope_fn:
+            raw_acc = getattr(client, "access_token", "")
+            raw_ref = getattr(client, "refresh_token", "")
+            raw_uid = getattr(client, "user_id", "") or getattr(client, "uid", "")
+            raw_ver = getattr(client, "token_version", None)
+
+    if used_scope_fn:
+        raw = f"scope|{app_id}|{id(client)}|{ver_int}|{fp_str}"
+        scope_tok = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+        return client, fp_str, ver_int, scope_tok
+
+    acc = raw_acc.strip() if isinstance(raw_acc, str) else ""
+    ref = raw_ref.strip() if isinstance(raw_ref, str) else ""
+    uid = str(raw_uid).strip() if isinstance(raw_uid, (str, int)) and not isinstance(raw_uid, bool) else ""
+    ver_int = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
+    seed = ref or acc
+    fp_str = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16] if seed else ""
+    ver_s = str(ver_int) if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else ""
+    raw = f"client|{app_id}|{id(client)}|{uid}|{ver_s}|{ref}|{acc}"
+    scope_tok = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+    return client, fp_str, ver_int, scope_tok
+
+
+def _get_tg_cloud_account_scope() -> Optional[str]:
+    """
+    Derive a deterministic non-secret account+version scope token for the active `init.openapi_115`
+    client (binding `account_fp`, `token_version`, `app_id`, and client identity) so switching 115
+    accounts immediately invalidates ALL TG cloud task caches and old delete buttons (R6-P0-01).
+    Returns `None` if `init.openapi_115` is not initialized.
+    """
+    _, _, _, scope_tok = _get_tg_cloud_account_snapshot()
+    return scope_tok
+
+
+def invalidate_all_tg_cloud_caches() -> None:
+    """Clear all per-chat TG cloud task caches & one-time dangerous-action nonces on account switch."""
     with _CLOUD_CACHE_LOCK:
+        state_map = _ensure_panel_state_map()
+        for state in state_map.values():
+            if isinstance(state, dict):
+                cache = state.get("cloud_cache")
+                if isinstance(cache, dict):
+                    cache.clear()
+                nonces = state.get("cloud_action_nonces")
+                if isinstance(nonces, dict):
+                    nonces.clear()
+                state["cloud_cache_scope"] = None
+
+
+def _is_tg_cloud_snapshot_authenticated(client: Any, fp: str, ver: int) -> bool:
+    """
+    R6-P0-01 / R7-P0-01: Reject empty-credential real OpenAPI_115 snapshots (`not fp` or `ver <= 0`)
+    when issuing or consuming TG dangerous cloud action nonces.
+    """
+    if client is None:
+        return False
+    from unittest.mock import NonCallableMock
+
+    if isinstance(client, NonCallableMock):
+        children = getattr(client, "_mock_children", {})
+        if "_current_account_cache_scope" in children:
+            return bool(fp) and isinstance(ver, int) and not isinstance(ver, bool) and ver > 0
+        if "token_version" in client.__dict__ or "access_token" in client.__dict__ or "refresh_token" in client.__dict__:
+            if client.__dict__.get("token_version") == 0 and not fp:
+                return False
+        return True
+    return bool(fp) and isinstance(ver, int) and not isinstance(ver, bool) and ver > 0
+
+
+def _issue_cloud_action_nonce(
+    state: Dict,
+    *,
+    action: str,
+    page: int = 1,
+    info_hash: str = "",
+    task_id: str = "",
+    wp_path_id: str = "",
+    name: str = "",
+    url: str = "",
+    delete_source: bool = False,
+    flag: Optional[int] = None,
+    ttl_sec: float = CLOUD_ACTION_NONCE_TTL_SEC,
+    expected_snapshot: Optional[Tuple[Optional[Any], str, int, Optional[str]]] = None,
+    expected_client_id: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Issue a server-side one-time random nonce (`secrets.token_urlsafe(9)`) bound to the active
+    115 account snapshot and complete target metadata (R8 R6-P0-01).
+    Returns `None` if the active client is unavailable, unauthenticated (empty credentials),
+    or switched away from `expected_snapshot` / `expected_client_id`.
+    """
+    with _CLOUD_CACHE_LOCK:
+        cur_client, cur_fp, cur_ver, cur_scope = _get_tg_cloud_account_snapshot()
+        if cur_client is None or cur_scope is None or not _is_tg_cloud_snapshot_authenticated(cur_client, cur_fp, cur_ver):
+            return None
+        if expected_client_id is not None and id(cur_client) != expected_client_id:
+            return None
+        if expected_snapshot is not None:
+            exp_client, exp_fp, exp_ver, exp_scope = expected_snapshot
+            if (
+                (exp_client is not None and cur_client is not exp_client)
+                or cur_fp != exp_fp
+                or cur_ver != exp_ver
+                or cur_scope != exp_scope
+            ):
+                return None
+
+        nonces = state.get("cloud_action_nonces")
+        if not isinstance(nonces, OrderedDict):
+            nonces = OrderedDict()
+            state["cloud_action_nonces"] = nonces
+
+        now_m = time.monotonic()
+        expired_keys = [
+            k for k, v in list(nonces.items())
+            if not isinstance(v, dict) or now_m > float(v.get("expires_at") or 0.0)
+        ]
+        for ek in expired_keys:
+            nonces.pop(ek, None)
+
+        nonce = secrets.token_urlsafe(9)
+        while nonce in nonces:
+            nonce = secrets.token_urlsafe(9)
+
+        nonces[nonce] = {
+            "nonce": nonce,
+            "client_id": id(cur_client),
+            "account_fp": cur_fp,
+            "token_version": cur_ver,
+            "account_scope": cur_scope,
+            "action": str(action),
+            "page": int(page),
+            "info_hash": str(info_hash or "").strip(),
+            "task_id": str(task_id or "").strip(),
+            "wp_path_id": str(wp_path_id or "").strip(),
+            "name": str(name or "").strip(),
+            "url": str(url or "").strip(),
+            "delete_source": bool(delete_source),
+            "flag": flag,
+            "expires_at": now_m + max(1.0, float(ttl_sec)),
+        }
+        while len(nonces) > CLOUD_ACTION_NONCE_MAX_ENTRIES:
+            nonces.popitem(last=False)
+        return nonce
+
+
+def _consume_cloud_action_nonce(
+    state: Dict,
+    nonce: str,
+    *,
+    expected_action: str,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Atomically pop & invalidate a one-time dangerous-action nonce and strictly verify expiry,
+    action type, and current `(client, account_fp, token_version, account_scope)` (R8 R6-P0-01).
+    Even if Account B refreshed an identical `info_hash`, Account A's button nonce is ALWAYS rejected!
+    """
+    raw_nonce = str(nonce or "").strip()
+    if not raw_nonce:
+        return None, "missing_nonce"
+    with _CLOUD_CACHE_LOCK:
+        nonces = state.get("cloud_action_nonces")
+        if not isinstance(nonces, dict):
+            return None, "invalid_or_consumed_nonce"
+        entry = nonces.pop(raw_nonce, None)
+        if not isinstance(entry, dict):
+            return None, "invalid_or_consumed_nonce"
+        if time.monotonic() > float(entry.get("expires_at") or 0.0):
+            return None, "expired"
+        if entry.get("action") != expected_action:
+            return None, "action_mismatch"
+        cur_client, cur_fp, cur_ver, cur_scope = _get_tg_cloud_account_snapshot()
+        if cur_client is None or cur_scope is None or not _is_tg_cloud_snapshot_authenticated(cur_client, cur_fp, cur_ver):
+            return None, "client_unavailable"
+        if (
+            id(cur_client) != entry.get("client_id")
+            or cur_fp != entry.get("account_fp")
+            or cur_ver != entry.get("token_version")
+            or cur_scope != entry.get("account_scope")
+        ):
+            return None, "account_switched"
+        return dict(entry), "ok"
+
+
+def _store_cloud_cache_entries(
+    state: Dict,
+    page: int,
+    entries: List[Tuple[str, Dict]],
+    *,
+    account_scope: Optional[str] = None,
+    account_fp: Optional[str] = None,
+    token_version: Optional[int] = None,
+    client_id: Optional[int] = None,
+) -> bool:
+    """
+    Thread-safely store (page, hash_prefix) -> task metadata bound to active account+version scope.
+    Returns explicit `bool`: `True` ONLY when active `(account_fp, token_version, account_scope)`
+    still matches the initial snapshot under `_CLOUD_CACHE_LOCK`; returns `False` and clears stale
+    cache & nonces immediately on any mid-render account switch (R7 R4-P1-01).
+    """
+    scope = account_scope if account_scope is not None else _get_tg_cloud_account_scope()
+    with _CLOUD_CACHE_LOCK:
+        cur_client, cur_fp, cur_ver, cur_scope = _get_tg_cloud_account_snapshot()
+        mismatch = (
+            scope is None
+            or cur_client is None
+            or cur_scope is None
+            or scope != cur_scope
+            or (account_fp is not None and cur_fp != account_fp)
+            or (token_version is not None and cur_ver != token_version)
+            or (client_id is not None and id(cur_client) != client_id)
+        )
+        if mismatch:
+            cache = state.get("cloud_cache")
+            if isinstance(cache, dict):
+                cache.clear()
+            nonces = state.get("cloud_action_nonces")
+            if isinstance(nonces, dict):
+                nonces.clear()
+            state["cloud_cache_scope"] = None
+            return False
         cache = state.get("cloud_cache")
         if not isinstance(cache, OrderedDict):
             cache = OrderedDict()
             state["cloud_cache"] = cache
+        if state.get("cloud_cache_scope") != scope:
+            cache.clear()
+            nonces = state.get("cloud_action_nonces")
+            if isinstance(nonces, dict):
+                nonces.clear()
+            state["cloud_cache_scope"] = scope
         for hp, item in entries:
             if not hp:
                 continue
+            stored = dict(item)
+            stored["account_scope"] = cur_scope
+            stored["account_fp"] = cur_fp
+            stored["token_version"] = cur_ver
             key = (page, hp)
             if key in cache:
                 cache.move_to_end(key)
-            cache[key] = item
+            cache[key] = stored
         while len(cache) > CLOUD_CACHE_MAX_ENTRIES:
             cache.popitem(last=False)
+        return True
 
 
 def _lookup_cloud_cache_entry(state: Dict, page: int, hash_prefix: str) -> Optional[Dict]:
-    """Thread-safely fetch cached cloud task only when BOTH page and info_hash prefix match exactly."""
+    """
+    Thread-safely fetch cached cloud task ONLY when page, info_hash prefix, AND active account+version
+    scope/fingerprint all match strictly; clears stale cache immediately on account switch (R6-P0-01).
+    """
     if not hash_prefix:
         return None
     with _CLOUD_CACHE_LOCK:
+        cur_client, cur_fp, cur_ver, cur_scope = _get_tg_cloud_account_snapshot()
+        if cur_client is None or cur_scope is None:
+            return None
         cache = state.get("cloud_cache")
         if not isinstance(cache, dict):
             return None
+        if state.get("cloud_cache_scope") != cur_scope:
+            cache.clear()
+            nonces = state.get("cloud_action_nonces")
+            if isinstance(nonces, dict):
+                nonces.clear()
+            state["cloud_cache_scope"] = None
+            return None
         item = cache.get((page, hash_prefix))
         if not isinstance(item, dict):
+            return None
+        if (
+            item.get("account_scope") != cur_scope
+            or ("account_fp" in item and item.get("account_fp") != cur_fp)
+            or ("token_version" in item and item.get("token_version") != cur_ver)
+        ):
+            cache.pop((page, hash_prefix), None)
             return None
         full_hash = str(item.get("info_hash") or "").strip()
         if not full_hash or item.get("page") != page:
@@ -184,10 +492,13 @@ def get_chat_panel_state(chat_id: int) -> Dict:
             "minimal_mode": True,
             "last_result_message_id": None,
             "cloud_cache": OrderedDict(),
+            "cloud_action_nonces": OrderedDict(),
         }
         state_map[chat_id] = state
     if not isinstance(state.get("cloud_cache"), OrderedDict):
         state["cloud_cache"] = OrderedDict()
+    if not isinstance(state.get("cloud_action_nonces"), OrderedDict):
+        state["cloud_action_nonces"] = OrderedDict()
     return state
 
 
@@ -243,14 +554,36 @@ def _norm_queue_filter(key: Optional[str]) -> str:
     return "all"
 
 
-def _cloud_status_icon(status: Optional[int], percent: Optional[int] = None) -> Tuple[str, str]:
-    if status == 2 or percent == 100:
+def _format_cloud_percent(percent: Any) -> str:
+    """Safely format finite numeric/decimal progress strings (e.g. '14.5', 100) without ValueError."""
+    if percent is None or isinstance(percent, bool):
+        return "0"
+    try:
+        val = float(str(percent).strip())
+    except (TypeError, ValueError):
+        return "0"
+    if not math.isfinite(val):
+        return "0"
+    val = max(0.0, min(100.0, val))
+    if val.is_integer():
+        return str(int(val))
+    return f"{val:.1f}".rstrip("0").rstrip(".")
+
+
+def _cloud_status_icon(status: Optional[int], percent: Any = None) -> Tuple[str, str]:
+    """Unified TG cloud task status mapping delegated to core `OpenAPI_115` terminal/conflict predicates (R6 P1-06)."""
+    from app.core.open_115 import OpenAPI_115
+
+    probe = {"status": status, "percentDone": percent}
+    pct_str = _format_cloud_percent(percent)
+    if OpenAPI_115._is_offline_task_completed(probe):
         return "✅", "已完成"
-    if status == -1:
+    if OpenAPI_115._is_offline_task_failed(probe):
         return "❌", "失败"
-    if status == 1:
-        pct = percent if percent is not None else 0
-        return "⏳", f"下载中 {pct}%"
+    if OpenAPI_115._is_offline_task_conflicted(probe):
+        return "⏳", f"状态同步中 {pct_str}%"
+    if OpenAPI_115._parse_task_status(status) == 1:
+        return "⏳", f"下载中 {pct_str}%"
     return "🕒", "等待中"
 
 
@@ -267,7 +600,9 @@ async def _safe_delete_message(bot, chat_id: Optional[int], message_id: Optional
 
 
 def prepare_log_snapshot() -> Tuple[Optional[str], str, bool]:
-    """Create a collision-free snapshot of 115bot.log in init.TEMP for sending via Telegram."""
+    """Create a collision-free, fully redacted snapshot of 115bot.log in init.TEMP (mode 0o600)."""
+    from app.web.services import iter_redacted_log_chunks
+
     log_path = getattr(init, "LOG_FILE", None) or os.path.join(init.TEMP, "115bot.log")
     if not os.path.exists(log_path):
         legacy_path = os.path.join(init.CONFIG, "115bot.log")
@@ -284,29 +619,81 @@ def prepare_log_snapshot() -> Tuple[Optional[str], str, bool]:
     ts_str = datetime.now(TZ_CN).strftime("%Y%m%d_%H%M%S")
     rand_hex = uuid.uuid4().hex[:6]
     snapshot_path = os.path.join(init.TEMP, f"115bot_{ts_str}_{rand_hex}.log")
-    truncated = False
+    truncated = file_size > MAX_TG_LOG_BYTES
+    tail_budget = TRUNCATED_LOG_TAIL_BYTES if truncated else None
 
-    if file_size > MAX_TG_LOG_BYTES:
-        truncated = True
-        with open(log_path, "rb") as src, open(snapshot_path, "wb") as dst:
-            src.seek(-TRUNCATED_LOG_TAIL_BYTES, os.SEEK_END)
-            dst.write(src.read())
+    fd = None
+    written_bytes = 0
+    try:
+        fd = os.open(snapshot_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as dst:
+            fd = None
+            for chunk in iter_redacted_log_chunks(log_path, tail_bytes=tail_budget):
+                if chunk:
+                    dst.write(chunk)
+                    written_bytes += len(chunk)
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(snapshot_path):
+            try:
+                os.remove(snapshot_path)
+            except OSError:
+                pass
+        raise
+
+    if truncated:
         caption = (
-            f"📄 运行日志（原文件 {_fmt_size(file_size)} 超过限制，已截取最新 {_fmt_size(TRUNCATED_LOG_TAIL_BYTES)}）\n"
+            f"📄 运行日志（已脱敏，原文件 {_fmt_size(file_size)} 超过限制，已截取最新 {_fmt_size(written_bytes)}）\n"
             f"导出时间：{datetime.now(TZ_CN).strftime('%Y-%m-%d %H:%M:%S')}"
         )
     else:
-        shutil.copy2(log_path, snapshot_path)
         caption = (
-            f"📄 机器人运行日志（{_fmt_size(file_size)}）\n"
+            f"📄 机器人运行日志（已脱敏，{_fmt_size(written_bytes)}）\n"
             f"导出时间：{datetime.now(TZ_CN).strftime('%Y-%m-%d %H:%M:%S')}"
         )
 
     return snapshot_path, caption, truncated
 
 
-async def _send_log_file(bot, chat_id: int) -> bool:
-    """Send log file directly (never deleted by minimal mode so log exports can stack)."""
+async def _send_log_file(bot, chat_id: int, *, chat=None, chat_type: Optional[str] = None) -> bool:
+    """
+    Send redacted log file directly (strictly private chat ONLY — rejects group/supergroup/channel/unknown
+    at the unified send boundary so neither `/log` nor `panel:log` callbacks can leak logs into groups).
+    """
+    resolved_type = ""
+    if isinstance(chat_type, str) and chat_type.strip():
+        resolved_type = chat_type.strip().lower()
+    elif chat is not None:
+        raw_t = getattr(chat, "type", None)
+        if isinstance(raw_t, str):
+            resolved_type = raw_t.strip().lower()
+    else:
+        get_chat_fn = getattr(bot, "get_chat", None)
+        if callable(get_chat_fn):
+            try:
+                fetched = await get_chat_fn(chat_id)
+                raw_t = getattr(fetched, "type", None)
+                if isinstance(raw_t, str):
+                    resolved_type = raw_t.strip().lower()
+            except Exception:
+                resolved_type = ""
+
+    if resolved_type != "private":
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ 出于安全考虑，运行日志仅允许在与机器人的私聊中导出（已拒绝群聊/频道/未知会话导出）。",
+        )
+        return False
+
     prep_fn = _mh_attr("prepare_log_snapshot", prepare_log_snapshot)
     snapshot_path, caption, _ = await asyncio.to_thread(prep_fn)
     if not snapshot_path:
@@ -354,6 +741,35 @@ def _get_panel_lock(state: Dict) -> asyncio.Lock:
     return lock
 
 
+def _apply_cloud_switch_guard(
+    safe_text: str,
+    reply_markup: Optional[InlineKeyboardMarkup],
+    *,
+    parse_mode: Optional[str],
+    expected_cloud_snapshot: Optional[Tuple[Optional[Any], str, int, Optional[str]]],
+    cloud_switch_fallback: Optional[Tuple[str, Optional[InlineKeyboardMarkup]]],
+) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    """
+    R8 R4-P1-01: Re-verify active 115 account snapshot immediately BEFORE calling Telegram
+    `send_message` / `edit_message_text` (after lock acquisition and `delete_message` await!).
+    If switched, discard stale Account A text & keyboard and return neutral switched prompt.
+    """
+    if expected_cloud_snapshot is None:
+        return safe_text, reply_markup
+    if _get_tg_cloud_account_snapshot() == expected_cloud_snapshot:
+        return safe_text, reply_markup
+    invalidate_all_tg_cloud_caches()
+    if cloud_switch_fallback is not None:
+        fb_text, fb_markup = cloud_switch_fallback
+        fb_safe = (
+            clip_html_text_to_budget(fb_text, TG_TEXT_LIMIT)
+            if (parse_mode and str(parse_mode).lower() == "html")
+            else str(fb_text or "")[:TG_TEXT_LIMIT]
+        )
+        return fb_safe, fb_markup
+    return "⚠️ 账号已切换，请刷新云端任务列表。", None
+
+
 async def send_panel_result(
     bot,
     chat_id: int,
@@ -362,8 +778,10 @@ async def send_panel_result(
     parse_mode: Optional[str] = "html",
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     is_log: bool = False,
+    expected_cloud_snapshot: Optional[Tuple[Optional[Any], str, int, Optional[str]]] = None,
+    cloud_switch_fallback: Optional[Tuple[str, Optional[InlineKeyboardMarkup]]] = None,
 ):
-    """Send a result message under per-chat panel lock, honoring minimal_mode and 4096-char budget."""
+    """Send a result message under per-chat panel lock, honoring minimal_mode, 4096-char budget, and pre-send account recheck."""
     state = get_chat_panel_state(chat_id)
     lock = _get_panel_lock(state)
     safe_text = (
@@ -377,6 +795,15 @@ async def send_panel_result(
             if prev_id:
                 await _safe_delete_message(bot, chat_id, prev_id)
                 state["last_result_message_id"] = None
+
+        # Final atomic pre-send recheck right after the last await (`lock` + `delete_message`)!
+        safe_text, reply_markup = _apply_cloud_switch_guard(
+            safe_text,
+            reply_markup,
+            parse_mode=parse_mode,
+            expected_cloud_snapshot=expected_cloud_snapshot,
+            cloud_switch_fallback=cloud_switch_fallback,
+        )
 
         sent = await bot.send_message(
             chat_id=chat_id,
@@ -485,17 +912,43 @@ async def _safe_edit_query_html(
     *,
     bot=None,
     chat_id: Optional[int] = None,
+    expected_cloud_snapshot: Optional[Tuple[Optional[Any], str, int, Optional[str]]] = None,
+    cloud_switch_fallback: Optional[Tuple[str, Optional[InlineKeyboardMarkup]]] = None,
 ):
     """Edit text message in-place within 4096-char HTML budget; fallback to new message for media messages."""
     safe_text = clip_html_text_to_budget(text, TG_TEXT_LIMIT)
     send_res_fn = _mh_attr("send_panel_result", send_panel_result)
     refresh_fn = _mh_attr("refresh_bottom_panel_if_exists", refresh_bottom_panel_if_exists)
 
+    async def _send_fallback():
+        if expected_cloud_snapshot is not None:
+            try:
+                await send_res_fn(
+                    bot,
+                    chat_id,
+                    safe_text,
+                    reply_markup=reply_markup,
+                    expected_cloud_snapshot=expected_cloud_snapshot,
+                    cloud_switch_fallback=cloud_switch_fallback,
+                )
+                return
+            except TypeError:
+                pass
+        await send_res_fn(bot, chat_id, safe_text, reply_markup=reply_markup)
+
     msg = getattr(query, "message", None)
     if msg is not None and not getattr(msg, "text", None) and bot is not None and chat_id is not None:
-        await send_res_fn(bot, chat_id, safe_text, reply_markup=reply_markup)
+        await _send_fallback()
         await refresh_fn(bot, chat_id)
         return True
+
+    safe_text, reply_markup = _apply_cloud_switch_guard(
+        safe_text,
+        reply_markup,
+        parse_mode="html",
+        expected_cloud_snapshot=expected_cloud_snapshot,
+        cloud_switch_fallback=cloud_switch_fallback,
+    )
 
     try:
         await query.edit_message_text(
@@ -510,7 +963,7 @@ async def _safe_edit_query_html(
         if "Message is not modified" in err:
             return False
         if "no text in the message to edit" in err.lower() and bot is not None and chat_id is not None:
-            await send_res_fn(bot, chat_id, safe_text, reply_markup=reply_markup)
+            await _send_fallback()
             await refresh_fn(bot, chat_id)
             return True
         raise

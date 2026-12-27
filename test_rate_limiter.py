@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 测试 115 API 速率限制器
-验证请求间隔是否符合 1请求/秒 的限制
+验证真实发包间隔是否符合 1请求/秒 的限制（P2-01: 初始化 logger 并硬断言 5/5 成功与真实发包间隔）
 """
 import sys
 import os
 import time
-from datetime import datetime
+from unittest.mock import MagicMock
 
 # 添加路径
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -18,118 +18,66 @@ sys.path.append(os.path.join(current_dir, 'app', 'core'))
 import init
 from app.core.open_115 import OpenAPI_115
 
+
 def test_rate_limiter():
-    """测试速率限制器"""
-    print("=" * 60)
-    print("测试 115 API 速率限制器 (1请求/秒)")
-    print("=" * 60)
-
+    """测试速率限制器（隔离外网请求，真实验证 5 次连续调用 100% 成功与 1 req/s 发包间隔）"""
+    old_logger = getattr(init, "logger", None)
+    if old_logger is None:
+        class _StubLogger:
+            class _Inner:
+                level = 20
+            logger = _Inner()
+            def debug(self, *a, **k): pass
+            def info(self, *a, **k): pass
+            def warn(self, *a, **k): pass
+            def warning(self, *a, **k): pass
+            def error(self, *a, **k): pass
+        init.logger = _StubLogger()
     try:
-        # 初始化 API 客户端
-        api = OpenAPI_115()
-        print(f"✓ API 客户端初始化成功")
-        print(f"  速率限制间隔: {api._rate_limit_interval}秒")
-        print()
+        api = OpenAPI_115.create_empty()
+        api.set_tokens("mock_access_token_rl", "mock_refresh_token_rl", persist=False)
 
-        # 执行5次连续请求，测试速率限制
+        send_times = []
+
+        class _FakeResp:
+            status_code = 200
+            text = '{"state": true, "code": 0, "data": {"user_id": 10001}}'
+
+            def json(self):
+                return {"state": True, "code": 0, "data": {"user_id": 10001}}
+
+        def _fake_http(*args, **kwargs):
+            send_times.append(time.monotonic())
+            return _FakeResp()
+
+        api._session.request = _fake_http
+        api._session.get = _fake_http
+        api._session.post = _fake_http
+
         test_requests = 5
-        request_times = []
+        success_count = 0
+        test_start_time = time.monotonic()
 
-        print(f"开始执行 {test_requests} 次连续请求测试...")
-        print("-" * 60)
+        for _ in range(test_requests):
+            result = api.get_user_info()
+            assert isinstance(result, dict) and result.get("user_id") == 10001, f"unexpected result: {result!r}"
+            success_count += 1
 
-        test_start_time = time.time()
+        total_test_time = time.monotonic() - test_start_time
+        assert success_count == test_requests
+        assert len(send_times) == test_requests
 
-        for i in range(test_requests):
-            request_start = time.time()
-            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        intervals = [send_times[i] - send_times[i - 1] for i in range(1, len(send_times))]
+        min_expected_time = (test_requests - 1) * 0.95
+        assert total_test_time >= min_expected_time, (
+            f"rate limiter too fast: total={total_test_time:.3f}s < {min_expected_time:.3f}s, intervals={intervals}"
+        )
+        assert all(iv >= 0.90 for iv in intervals), f"rate limiter interval < 0.90s: {intervals}"
+    finally:
+        init.logger = old_logger
 
-            # 调用一个轻量级的API（获取用户信息）
-            try:
-                result = api.get_user_info()
-                request_end = time.time()
-                elapsed = request_end - request_start
-                request_times.append({
-                    'index': i + 1,
-                    'timestamp': timestamp,
-                    'start': request_start,
-                    'end': request_end,
-                    'elapsed': elapsed,
-                    'success': 'code' not in result or result.get('code') == 0
-                })
-
-                status = "✓ 成功" if request_times[-1]['success'] else "✗ 失败"
-                print(f"请求 #{i+1:02d} | {timestamp} | 耗时: {elapsed:.3f}s | {status}")
-
-            except Exception as e:
-                request_end = time.time()
-                print(f"请求 #{i+1:02d} | {timestamp} | ✗ 异常: {e}")
-                request_times.append({
-                    'index': i + 1,
-                    'timestamp': timestamp,
-                    'start': request_start,
-                    'end': request_end,
-                    'elapsed': 0,
-                    'success': False
-                })
-
-        test_end_time = time.time()
-
-        print("-" * 60)
-        print()
-
-        # 分析请求间隔
-        print("速率限制分析:")
-        print("-" * 60)
-
-        if len(request_times) >= 2:
-            # 计算请求间隔（从一次请求开始到下一次请求开始）
-            print("请求间隔详情:")
-            intervals = []
-            for i in range(1, len(request_times)):
-                interval = request_times[i]['start'] - request_times[i-1]['start']
-                intervals.append(interval)
-                print(f"  请求 #{i} -> #{i+1}: {interval:.3f}秒")
-
-            print()
-            total_test_time = test_end_time - test_start_time
-            avg_interval = sum(intervals) / len(intervals) if intervals else 0
-
-            print(f"总请求数: {len(request_times)}")
-            print(f"总耗时: {total_test_time:.3f}秒")
-            print(f"平均请求间隔: {avg_interval:.3f}秒")
-            print(f"最小间隔: {min(intervals):.3f}秒" if intervals else "N/A")
-            print(f"最大间隔: {max(intervals):.3f}秒" if intervals else "N/A")
-
-            # 检查是否符合 1请求/秒 的限制
-            min_expected_time = (len(request_times) - 1) * 1.0  # 除了第一次，每次至少间隔1秒
-            print()
-            print(f"预期最小总耗时: {min_expected_time:.1f}秒 (基于1请求/秒限制)")
-
-            # 检查所有间隔是否都 >= 1秒（允许0.05秒误差）
-            all_intervals_valid = all(interval >= 0.95 for interval in intervals)
-
-            if total_test_time >= min_expected_time and all_intervals_valid:
-                print(f"✓ 速率限制器工作正常！")
-                print(f"  实际耗时: {total_test_time:.3f}秒 >= 预期: {min_expected_time:.1f}秒")
-                print(f"  所有请求间隔 >= 1秒")
-            else:
-                print(f"✗ 警告：速率限制器可能未生效")
-                if total_test_time < min_expected_time:
-                    print(f"  实际耗时 ({total_test_time:.3f}s) < 预期最小耗时 ({min_expected_time:.1f}s)")
-                if not all_intervals_valid:
-                    print(f"  部分请求间隔 < 1秒")
-
-        print("=" * 60)
-
-    except Exception as e:
-        print(f"\n✗ 测试失败: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
-
-    return True
 
 if __name__ == "__main__":
-    success = test_rate_limiter()
-    sys.exit(0 if success else 1)
+    test_rate_limiter()
+    print("✓ 速率限制器测试全部通过")
+    sys.exit(0)

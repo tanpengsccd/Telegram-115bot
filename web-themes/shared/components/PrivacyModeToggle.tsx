@@ -26,11 +26,12 @@ export function PrivacyModeToggle({ privacyMode, onToggle, variant = 'pill' }: P
       }
 
   if (variant === 'icon' || variant === 'icon-md' || variant === 'icon-lg') {
-    const dimCls =
+    // P1-UI01: Guarantee a genuine 44x44px mobile touch target with zero overlap while preserving crisp compact icon styling
+    const innerCls =
       variant === 'icon-lg'
         ? 'w-11 h-11 rounded-xl'
         : variant === 'icon-md'
-        ? 'w-10 h-10 sm:w-11 sm:h-11 rounded-xl'
+        ? 'w-9 h-9 sm:w-10 sm:h-10 rounded-xl'
         : 'w-9 h-9 rounded-xl'
     return (
       <button
@@ -39,14 +40,18 @@ export function PrivacyModeToggle({ privacyMode, onToggle, variant = 'pill' }: P
         aria-label={titleText}
         title={titleText}
         onClick={onToggle}
-        className={`${dimCls} inline-flex items-center justify-center shrink-0 transition-colors duration-150 active:scale-[0.97]`}
-        style={activeStyle}
+        className="w-11 h-11 inline-flex items-center justify-center shrink-0 rounded-xl transition-transform duration-150 active:scale-[0.97]"
       >
-        {privacyMode ? (
-          <ShieldCheck className="w-4 h-4" />
-        ) : (
-          <EyeOff className="w-4 h-4" />
-        )}
+        <span
+          className={`${innerCls} inline-flex items-center justify-center transition-colors duration-150`}
+          style={activeStyle}
+        >
+          {privacyMode ? (
+            <ShieldCheck className="w-4 h-4" />
+          ) : (
+            <EyeOff className="w-4 h-4" />
+          )}
+        </span>
       </button>
     )
   }

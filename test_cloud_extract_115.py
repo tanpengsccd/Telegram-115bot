@@ -148,6 +148,7 @@ def extract_env():
     from app.utils.operation_log import reset_operation_log_cache
     from app.web.app import create_web_app
     from app.web.auth import hash_password
+    from app.web.mcp import reset_mcp_auth_rate_limiter
     from app.web.services import reset_web_caches
 
     old_cfg_dir = init.CONFIG
@@ -176,6 +177,7 @@ def extract_env():
         init.logger = logger
 
         api_key = "t115_cloud_extract_test_key_0001"
+        mcp_token = "t115_mcp_cloud_extract_test_token_0001"
         cfg = {
             "config_version": 2,
             "db_schema_version": 2,
@@ -204,7 +206,7 @@ def extract_env():
                 "mode": "full",
                 "allow_destructive": False,
                 "mask_sensitive": False,
-                "token": "",
+                "token": mcp_token,
             },
             "cloud_extract": {
                 "enabled": False,
@@ -216,6 +218,7 @@ def extract_env():
         reset_operation_log_cache()
         btm.initialize_batch_task_tables(reset_sql=False)
         reset_web_caches()
+        reset_mcp_auth_rate_limiter()
         reset_cloud_extract_runtime()
         reset_extract_tg_sessions()
 
@@ -228,6 +231,7 @@ def extract_env():
                 "client": client,
                 "headers": {"X-API-Key": api_key},
                 "api_key": api_key,
+                "mcp_token": mcp_token,
                 "cfg_dir": cfg_dir,
                 "cookie_file": init.COOKIE_FILE,
                 "config_file": init.CONFIG_FILE,
@@ -239,6 +243,7 @@ def extract_env():
             reset_cloud_extract_runtime()
             reset_extract_tg_sessions()
             reset_web_caches()
+            reset_mcp_auth_rate_limiter()
             init.CONFIG = old_cfg_dir
             init.CONFIG_FILE = old_cfg_file
             init.COOKIE_FILE = old_cookie_file
@@ -608,13 +613,27 @@ def test_04_extract_flow_password_error_concurrency_lock_and_auto_mkdir(extract_
         from app.core import cloud_extract_115 as ce_mod
         ce_mod._last_extract_op_mono = 0.0
 
-        # Destination `/新解压目录/剧集` does not exist -> auto-created via OpenAPI!
+        # Empty selection without explicit extract_all=True MUST be rejected with HTTP 422
+        r_start_empty = client.post(
+            "/api/v1/cloud/extract/start",
+            json={
+                "pick_code": "pc_zip_ok",
+                "to_path": "/新解压目录/剧集",
+                "archive_name": "movie_pack.zip",
+            },
+            headers=hdr,
+        )
+        assert r_start_empty.status_code == 422
+        fake_p115.extract_file.assert_not_called()
+
+        # Destination `/新解压目录/剧集` does not exist -> auto-created via OpenAPI with explicit extract_all=True!
         r_start = client.post(
             "/api/v1/cloud/extract/start",
             json={
                 "pick_code": "pc_zip_ok",
                 "to_path": "/新解压目录/剧集",
                 "archive_name": "movie_pack.zip",
+                "extract_all": True,
             },
             headers=hdr,
         )
@@ -635,7 +654,7 @@ def test_04_extract_flow_password_error_concurrency_lock_and_auto_mkdir(extract_
         ce_mod._last_extract_op_mono = 0.0
         r_conflict = client.post(
             "/api/v1/cloud/extract/start",
-            json={"pick_code": "pc_7z_ok", "to_pid": "0", "archive_name": "series.7z"},
+            json={"pick_code": "pc_7z_ok", "to_pid": "0", "archive_name": "series.7z", "extract_all": True},
             headers=hdr,
         )
         assert r_conflict.status_code == 409
@@ -658,7 +677,7 @@ def test_04_extract_flow_password_error_concurrency_lock_and_auto_mkdir(extract_
         fake_p115.extract_file.return_value = {"state": True, "data": {"extract_id": "ext_job_002"}}
         r_next = client.post(
             "/api/v1/cloud/extract/start",
-            json={"pick_code": "pc_7z_ok", "to_pid": "0", "archive_name": "series.7z"},
+            json={"pick_code": "pc_7z_ok", "to_pid": "0", "archive_name": "series.7z", "extract_all": True},
             headers=hdr,
         )
         assert r_next.status_code == 200
@@ -680,12 +699,20 @@ def test_05_mcp_cloud_extract_tools_permissions_and_masking(extract_env):
 
     client = extract_env["client"]
     hdr = extract_env["headers"]
-    tok = extract_env["api_key"]
+    tok = extract_env["mcp_token"]
     fake_p115 = _make_fake_p115()
 
     c_str, c_dict = ce_mod.normalize_cookie_string(SAMPLE_COOKIE_RAW)
     ce_mod._save_cookie_record(c_dict, c_str, verified_ok=True)
     client.put("/api/v1/cloud/extract/config", json={"enabled": True, "min_interval_seconds": 1}, headers=hdr)
+
+    # Web API key MUST NOT authenticate /mcp (strict independent MCP token isolation)
+    r_webkey_mcp = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {extract_env['api_key']}", "Content-Type": "application/json"},
+        json={"jsonrpc": "2.0", "id": 0, "method": "ping"},
+    )
+    assert r_webkey_mcp.status_code == 401
 
     def _mcp_call(name: str, arguments: dict):
         r = client.post(
@@ -734,10 +761,25 @@ def test_05_mcp_cloud_extract_tools_permissions_and_masking(extract_env):
         assert "Episode01.mkv" not in prev_blob
         assert "pc_zip_ok" not in prev_blob
 
+        # Empty selection without extract_all=True MUST be rejected cleanly by MCP (zero upstream calls)
+        ce_mod._last_extract_op_mono = 0.0
+        res_ext_empty = _mcp_call(
+            "tg115_extract_cloud_archive",
+            {"pick_code": "pc_zip_ok", "to_path": "/影视", "archive_name": "SecretPrivatePack.zip"},
+        )
+        assert res_ext_empty["isError"] is True
+        fake_p115.extract_file.assert_not_called()
+
+        # Explicit extract_all=True succeeds and redacts all sensitive paths/names/pick_codes
         ce_mod._last_extract_op_mono = 0.0
         res_ext_m = _mcp_call(
             "tg115_extract_cloud_archive",
-            {"pick_code": "pc_zip_ok", "to_path": "/影视", "archive_name": "SecretPrivatePack.zip"},
+            {
+                "pick_code": "pc_zip_ok",
+                "to_path": "/影视",
+                "archive_name": "SecretPrivatePack.zip",
+                "extract_all": True,
+            },
         )
         assert res_ext_m["isError"] is False
         ext_blob = json.dumps(res_ext_m["structuredContent"], ensure_ascii=False)
@@ -748,7 +790,10 @@ def test_05_mcp_cloud_extract_tools_permissions_and_masking(extract_env):
 
         # Single-task lock still enforced via MCP
         ce_mod._last_extract_op_mono = 0.0
-        res_ext_conflict = _mcp_call("tg115_extract_cloud_archive", {"pick_code": "pc_7z_ok", "to_pid": "0"})
+        res_ext_conflict = _mcp_call(
+            "tg115_extract_cloud_archive",
+            {"pick_code": "pc_7z_ok", "to_pid": "0", "extract_all": True},
+        )
         assert res_ext_conflict["isError"] is True
         assert res_ext_conflict["structuredContent"]["error"] == "extract_in_progress"
 
@@ -803,7 +848,7 @@ def test_06_telegram_extract_flow_collapsible_preview_and_handler_safety(extract
 
     # 4. Clicking archive previews contents inside `<blockquote expandable>` with green confirm, blue refresh, red cancel
     fake_p115 = _make_fake_p115()
-    sess = ceh._get_session(100)
+    sess = ceh._get_session(100, 42)
     zip_idx = next(i for i, it in enumerate(sess["items"]) if it["name"] == "movie_pack.zip")
 
     q = MagicMock(data=f"cext:arch:{zip_idx}", answer=AsyncMock(), edit_message_text=AsyncMock(), message=MagicMock(message_id=99, chat_id=100))

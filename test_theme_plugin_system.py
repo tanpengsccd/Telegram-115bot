@@ -962,7 +962,7 @@ def test_11_forged_preview_cookie_uninitialized_preview_and_zip_bomb_size(theme_
         assert migrated["web"]["active_theme"] == "obsidian-prism"
         assert migrated["mcp"] == {
             "enabled": True,
-            "mode": "full",
+            "mode": "read_only",
             "allow_destructive": False,
             "mask_sensitive": False,
             "token": "",

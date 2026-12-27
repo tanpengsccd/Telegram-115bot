@@ -259,9 +259,9 @@ def test_batch_download_all_rate_limited_single_message_zero_polling(tmp_path):
         assert "无法获取离线任务状态" not in sent_msg
         assert "排查" in sent_msg
 
-        # Zero sleep, zero polling, zero post-processing
+        # Zero sleep, zero post-submit polling (only 1 pre-submit snapshot before rate-limited submit), zero post-processing
         mock_sleep.assert_not_called()
-        fake_115.get_offline_tasks_for_links.assert_not_called()
+        assert fake_115.get_offline_tasks_for_links.call_count == 1
         fake_115.clear_cloud_task.assert_not_called()
 
         # Tracker marked failed & reaction is ERROR
@@ -311,7 +311,7 @@ def test_batch_download_all_rate_limited_single_message_zero_polling(tmp_path):
         assert res3["ok"] is False and res3["rate_limited"] is False
         assert mock_queue3.call_count == 1
         assert "无法获取离线任务状态" not in (mock_queue3.call_args.kwargs.get("message") or "")
-        fake_115_fail.get_offline_tasks_for_links.assert_not_called()
+        assert fake_115_fail.get_offline_tasks_for_links.call_count == 1  # pre-submit snapshot only, 0 post-submit polls
         mock_sleep3.assert_not_called()
     finally:
         task_tracker.clear_tasks()
@@ -337,6 +337,7 @@ def test_batch_download_partial_success_then_rate_limit_and_poll_rate_limit(tmp_
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_partial"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status") as mock_upd_item, \
          patch("app.core.batch_task_manager.update_task_group_counts") as mock_upd_cnt, \
          patch("app.utils.message_queue.add_task_to_queue") as mock_queue:
@@ -346,7 +347,7 @@ def test_batch_download_partial_success_then_rate_limit_and_poll_rate_limit(tmp_
 
     assert res["ok"] is False and res["rate_limited"] is True
     assert fake_115.offline_download_specify_path_batch.call_count == 2
-    fake_115.get_offline_tasks_for_links.assert_not_called()
+    assert fake_115.get_offline_tasks_for_links.call_count == 1  # pre-submit snapshot only, 0 post-submit polls
     assert mock_queue.call_count == 1
     msg = mock_queue.call_args.kwargs.get("message") or ""
     assert "115/150" in msg
@@ -359,15 +360,16 @@ def test_batch_download_partial_success_then_rate_limit_and_poll_rate_limit(tmp_
     # 2. Submission succeeds, then polling raises RateLimitAPIError -> 1 clear rate-limit message, no "无法获取离线任务状态"
     fake_115_poll = MagicMock()
     fake_115_poll.offline_download_specify_path_batch.return_value = True
-    fake_115_poll.get_file_info.return_value = {"file_id": "cid_1"}
+    fake_115_poll.get_file_info.return_value = {"file_id": "1001"}
     fake_115_poll.get_file_list.return_value = []
-    fake_115_poll.get_offline_tasks_for_links.side_effect = RateLimitAPIError(code=770004)
+    fake_115_poll.get_offline_tasks_for_links.side_effect = [[], RateLimitAPIError(code=770004)]
     init.openapi_115 = fake_115_poll
 
     single_link = [{"link": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_poll_rl"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.utils.message_queue.add_task_to_queue") as mock_queue_poll:
         res_poll = _download_tasks_batch_impl(
@@ -419,6 +421,7 @@ def test_web_service_rest_mcp_tg_and_retry_handle_rate_limit(tmp_path):
         init.logger = _DummyLogger()
 
         web_api_key = "t115_rate_limit_test_key_0123456789abcdef"
+        mcp_token = "t115_mcp_rate_limit_test_token_01234567"
         cfg = build_default_config()
         cfg.update({
             "allowed_user": [777],
@@ -439,7 +442,7 @@ def test_web_service_rest_mcp_tg_and_retry_handle_rate_limit(tmp_path):
             "mode": "full",
             "allow_destructive": False,
             "mask_sensitive": False,
-            "token": "",
+            "token": mcp_token,
         })
         save_config_atomic(cfg, config_file=init.CONFIG_FILE)
         init.init_db()
@@ -528,7 +531,7 @@ def test_web_service_rest_mcp_tg_and_retry_handle_rate_limit(tmp_path):
                     "method": "tools/call",
                     "params": {"name": tool_name, "arguments": arguments or {}},
                 },
-                headers={"Authorization": f"Bearer {web_api_key}", "Content-Type": "application/json"},
+                headers={"Authorization": f"Bearer {mcp_token}", "Content-Type": "application/json"},
             )
             assert resp.status_code == 200
             return resp.json()["result"]

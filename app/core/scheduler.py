@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Idempotent BackgroundScheduler lifecycle manager for background batch-retry jobs."""
 
+from datetime import datetime
 import threading
 from typing import Optional
 
@@ -9,15 +10,45 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 import init
-from app.core.batch_task_retry import execute_batch_retry
+from app.core.batch_task_retry import execute_batch_retry, recover_orphaned_pending_tasks
 
 _scheduler_lock = threading.RLock()
 _scheduler: Optional[BackgroundScheduler] = None
 scheduler: Optional[BackgroundScheduler] = None
 
-# 定义任务列表：统一任务队列的自动重试（每 2 分钟仅查询本地数据库，到期项才会调用 115 接口）
+
+def reconcile_overwrite_recoveries_safe() -> None:
+    """
+    定期触发覆盖上传失败冷却期满后的恢复补偿（异常全隔离，绝不影响主调度）。
+    """
+    try:
+        from app.web.services import reconcile_pending_overwrite_recoveries
+
+        res = reconcile_pending_overwrite_recoveries()
+        if isinstance(res, dict) and (res.get("resolved") or res.get("pending")):
+            if getattr(init, "logger", None):
+                init.logger.info(
+                    f"🔄 覆盖上传恢复补偿巡检完成: checked={res.get('checked', 0)}, "
+                    f"resolved={res.get('resolved', 0)}, pending={res.get('pending', 0)}"
+                )
+    except Exception as e:
+        if getattr(init, "logger", None):
+            init.logger.warn(f"⚠️ 覆盖上传恢复补偿巡检异常（已隔离）: {e}")
+
+
+def run_scheduled_maintenance() -> None:
+    """统一后台定时巡检周期：先执行覆盖上传恢复补偿，再执行批量任务重试与孤立 pending 恢复（彼此异常隔离）。"""
+    reconcile_overwrite_recoveries_safe()
+    try:
+        execute_batch_retry()
+    except Exception as e:
+        if getattr(init, "logger", None):
+            init.logger.warn(f"⚠️ 后台批量重试巡检异常（已隔离）: {e}")
+
+
+# 定义任务列表：每 60 秒执行一次统一巡检（覆盖上传失败冷却期满恢复补偿 + 批量重试/孤立 pending 恢复）
 tasks = [
-    {"id": "batch_task_retry", "func": execute_batch_retry, "interval": 2 * 60, "task_type": "interval"},
+    {"id": "batch_task_retry", "func": run_scheduled_maintenance, "interval": 60, "task_type": "interval"},
 ]
 
 
@@ -56,15 +87,23 @@ def get_scheduler() -> BackgroundScheduler:
 
 
 def start_scheduler() -> BackgroundScheduler:
-    """幂等启动后台定时任务调度器（模块锁防并发重入与重复注册）。"""
+    """幂等启动后台定时任务调度器（模块锁防并发重入与重复注册；首次启动非阻塞触发一次恢复补偿）。"""
     global _scheduler, scheduler
+    started_fresh = False
     with _scheduler_lock:
         sched = get_scheduler()
         _register_jobs(sched)
         if not sched.running:
             sched.start()
+            started_fresh = True
         scheduler = sched
-        return sched
+    if started_fresh:
+        threading.Thread(
+            target=reconcile_overwrite_recoveries_safe,
+            name="overwrite-recovery-startup",
+            daemon=True,
+        ).start()
+    return sched
 
 
 def shutdown_scheduler(wait: bool = True) -> None:

@@ -17,17 +17,30 @@ import {
 import { toast } from 'sonner'
 import {
   api,
+  bumpConfigWriteVersion,
+  getCachedFullConfig,
+  getClientCacheEpoch,
+  getConfigWriteVersion,
+  setCachedFullConfig,
   type CloudExtractConfigPayload,
   type CloudExtractQrApp,
   type CloudExtractQrAppOption,
   type CloudExtractQrSession,
   type ManageCloudExtractCookieResponse,
 } from '@shared/api/client'
+import { CollapsiblePanel } from '@shared/components/CollapsiblePanel'
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
 import { LockedControlGuard } from '@shared/components/LockedControlGuard'
 import { QrSafeFrame } from '@shared/components/QrSafeFrame'
 import { SegmentedControl } from '@shared/components/SegmentedControl'
-import { maskAccount, maskText, maskUid, usePrivacyMode } from '@shared/hooks/usePrivacyMode'
+import {
+  getPrivacySafeErrorMessage,
+  getPrivacySafeMessage,
+  maskAccount,
+  maskUid,
+  toastPrivacyError,
+  usePrivacyMode,
+} from '@shared/hooks/usePrivacyMode'
 import { EmeraldSwitch } from './EmeraldSwitch'
 
 type AcquireMode = 'paste' | 'qr'
@@ -94,7 +107,30 @@ interface VerifyBannerState {
   latencyMs?: number
 }
 
-export function CloudExtractCookieCard() {
+interface CloudExtractCookieCardProps {
+  onConfigUpdated?: (updated: CloudExtractConfigPayload) => void
+}
+
+function syncCloudExtractToFullConfigCache(
+  updated: CloudExtractConfigPayload,
+  expectedEpoch: number,
+) {
+  const cached = getCachedFullConfig()
+  if (!cached) return
+  setCachedFullConfig(
+    {
+      ...cached,
+      cloud_extract: {
+        enabled: updated.enabled,
+        qr_app: updated.qr_app,
+        min_interval_seconds: updated.min_interval_seconds,
+      },
+    },
+    expectedEpoch,
+  )
+}
+
+export function CloudExtractCookieCard({ onConfigUpdated }: CloudExtractCookieCardProps = {}) {
   const { privacyMode, setPrivacyMode } = usePrivacyMode()
 
   const [config, setConfig] = useState<CloudExtractConfigPayload | null>(null)
@@ -126,6 +162,8 @@ export function CloudExtractCookieCard() {
   const loadSeqRef = useRef(0)
   const qrPollGenRef = useRef(0)
   const qrPollTimerRef = useRef<number | null>(null)
+  const qrSessionRef = useRef<CloudExtractQrSession | null>(null)
+  qrSessionRef.current = qrSession
 
   const stopQrPolling = useCallback(() => {
     qrPollGenRef.current += 1
@@ -133,34 +171,72 @@ export function CloudExtractCookieCard() {
       window.clearTimeout(qrPollTimerRef.current)
       qrPollTimerRef.current = null
     }
+    setQrStarting(false)
   }, [])
+
+  const configRef = useRef<CloudExtractConfigPayload | null>(config)
+  configRef.current = config
+
+  const applyConfigUpdate = useCallback(
+    (updated: CloudExtractConfigPayload, isWrite: boolean, expectedEpoch: number) => {
+      if (isWrite) {
+        bumpConfigWriteVersion()
+      }
+      setConfig(updated)
+      syncCloudExtractToFullConfigCache(updated, expectedEpoch)
+      onConfigUpdated?.(updated)
+    },
+    [onConfigUpdated],
+  )
 
   useEffect(() => {
     return () => {
       stopQrPolling()
+      const active = qrSessionRef.current
+      if (active?.session_id && (active.status === 'waiting' || active.status === 'scanned')) {
+        void api.cancelCloudExtractQr(active.session_id).catch(() => {})
+      }
     }
   }, [stopQrPolling])
 
-  const loadConfig = useCallback(async (silent = false) => {
-    const seq = ++loadSeqRef.current
-    if (!silent) setLoading(true)
-    setLoadError(null)
-    try {
-      const res = await api.getCloudExtractConfig()
-      if (seq !== loadSeqRef.current) return
-      setConfig(res)
-      setIntervalInput(String(res.min_interval_seconds ?? 3))
-      setQrApp(res.qr_app || 'alipaymini')
-    } catch (err: any) {
-      if (seq !== loadSeqRef.current) return
-      const msg = err?.message || '读取 115 云端在线解压配置失败'
-      setLoadError(msg)
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false)
+  const loadConfig = useCallback(
+    async (silent = false, retryCount = 0) => {
+      const seq = ++loadSeqRef.current
+      const startEpoch = getClientCacheEpoch()
+      const startWriteVer = getConfigWriteVersion()
+      if (!silent) setLoading(true)
+      setLoadError(null)
+      try {
+        const res = await api.getCloudExtractConfig()
+        if (seq !== loadSeqRef.current || startEpoch !== getClientCacheEpoch()) {
+          return
+        }
+        if (startWriteVer !== getConfigWriteVersion()) {
+          // P1-01B: Coalesce a bounded fresh load if no snapshot exists yet so card never strands blank
+          if (!configRef.current) {
+            if (retryCount < 2) {
+              void loadConfig(silent, retryCount + 1)
+              return
+            }
+            setLoadError('配置在加载期间发生了并发更新，请点击重试加载最新状态')
+          }
+          return
+        }
+        applyConfigUpdate(res, false, startEpoch)
+        setIntervalInput(String(res.min_interval_seconds ?? 3))
+        setQrApp(res.qr_app || 'alipaymini')
+      } catch (err: any) {
+        if (seq !== loadSeqRef.current || startEpoch !== getClientCacheEpoch()) return
+        const msg = err?.message || '读取 115 云端在线解压配置失败'
+        setLoadError(msg)
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoading(false)
+        }
       }
-    }
-  }, [])
+    },
+    [applyConfigUpdate],
+  )
 
   useEffect(() => {
     void loadConfig(false)
@@ -197,10 +273,7 @@ export function CloudExtractCookieCard() {
     qrSession?.status === 'waiting' || qrSession?.status === 'scanned'
 
   const startQrPolling = useCallback(
-    (sessionId: string) => {
-      stopQrPolling()
-      const gen = qrPollGenRef.current
-
+    (sessionId: string, gen: number) => {
       const pollOnce = async () => {
         if (gen !== qrPollGenRef.current) return
         try {
@@ -209,6 +282,7 @@ export function CloudExtractCookieCard() {
           setQrSession(res)
 
           if (res.status === 'authorized') {
+            bumpConfigWriteVersion()
             setQrError(null)
             setVerifyFeedback({
               ok: true,
@@ -247,24 +321,28 @@ export function CloudExtractCookieCard() {
         void pollOnce()
       }, 1500)
     },
-    [stopQrPolling, loadConfig],
+    [loadConfig],
   )
 
   const handleToggleEnabled = async (next: boolean) => {
     if (togglingEnabled || !config) return
+    const startEpoch = getClientCacheEpoch()
     setTogglingEnabled(true)
     try {
-      if (!next && qrIsActive && qrSession?.session_id) {
+      if (!next) {
+        const active = qrSessionRef.current
         stopQrPolling()
-        void api.cancelCloudExtractQr(qrSession.session_id).catch(() => {})
+        if (active?.session_id && (active.status === 'waiting' || active.status === 'scanned')) {
+          void api.cancelCloudExtractQr(active.session_id).catch(() => {})
+        }
         setQrSession(null)
         setQrError(null)
       }
       const updated = await api.updateCloudExtractConfig({ enabled: next })
-      setConfig(updated)
+      applyConfigUpdate(updated, true, startEpoch)
       toast.success(next ? '已启用 115 云端在线解压通道' : '已关闭 115 云端在线解压通道')
     } catch (err: any) {
-      toast.error(err?.message || '更新云端在线解压开关失败')
+      toastPrivacyError(err, '更新云端在线解压开关失败')
     } finally {
       setTogglingEnabled(false)
     }
@@ -281,15 +359,16 @@ export function CloudExtractCookieCard() {
     setIntervalInput(String(clamped))
     if (clamped === config.min_interval_seconds) return
 
+    const startEpoch = getClientCacheEpoch()
     setSavingInterval(true)
     try {
       const updated = await api.updateCloudExtractConfig({ min_interval_seconds: clamped })
-      setConfig(updated)
+      applyConfigUpdate(updated, true, startEpoch)
       setIntervalInput(String(updated.min_interval_seconds))
       toast.success(`最小请求冷却间隔已更新为 ${updated.min_interval_seconds} 秒`)
     } catch (err: any) {
       setIntervalInput(String(config.min_interval_seconds ?? 3))
-      toast.error(err?.message || '更新最小请求冷却间隔失败')
+      toastPrivacyError(err, '更新最小请求冷却间隔失败')
     } finally {
       setSavingInterval(false)
     }
@@ -322,6 +401,7 @@ export function CloudExtractCookieCard() {
         cookie: trimmed,
         verify: true,
       })
+      bumpConfigWriteVersion()
       applyCookieResponse(res)
       // One-time paste input: immediately clear plaintext after atomic save
       setCookieInput('')
@@ -329,7 +409,7 @@ export function CloudExtractCookieCard() {
     } catch (err: any) {
       const msg = err?.message || '校验并保存 Cookie 失败'
       setVerifyFeedback({ ok: false, message: msg })
-      toast.error(msg)
+      toastPrivacyError(err, '校验并保存 Cookie 失败')
     } finally {
       setSavingCookie(false)
     }
@@ -337,9 +417,14 @@ export function CloudExtractCookieCard() {
 
   const handleTestCookie = async () => {
     if (testingCookie || savingCookie || clearingCookie) return
-    const trimmed = privacyMode ? '' : cookieInput.trim()
+    // In QR mode, NEVER read or send stale pasted cookie text — only test the saved credential
+    const trimmed = acquireMode === 'paste' && !privacyMode ? cookieInput.trim() : ''
     if (!trimmed && !config?.cookie.configured) {
-      toast.error('尚未保存 Cookie，请先粘贴 Cookie 或通过扫码获取')
+      toast.error(
+        acquireMode === 'qr'
+          ? '尚未保存 Cookie，请先完成扫码后再测试'
+          : '尚未保存 Cookie，请先粘贴 Cookie 或通过扫码获取',
+      )
       return
     }
     setTestingCookie(true)
@@ -356,12 +441,15 @@ export function CloudExtractCookieCard() {
           `Cookie 有效${res.latency_ms ? `（耗时 ${res.latency_ms}ms）` : ''}`,
         )
       } else {
-        toast.error(res.message || 'Cookie 校验未通过或已过期')
+        toastPrivacyError(
+          res.message ? new Error(res.message) : null,
+          'Cookie 校验未通过或已过期',
+        )
       }
     } catch (err: any) {
       const msg = err?.message || '测试 Cookie 有效性失败'
       setVerifyFeedback({ ok: false, message: msg })
-      toast.error(msg)
+      toastPrivacyError(err, '测试 Cookie 有效性失败')
     } finally {
       setTestingCookie(false)
     }
@@ -373,6 +461,7 @@ export function CloudExtractCookieCard() {
     try {
       stopQrPolling()
       const res = await api.manageCloudExtractCookie({ action: 'clear' })
+      bumpConfigWriteVersion()
       setConfig((prev) => (prev ? { ...prev, cookie: res.cookie } : prev))
       setCookieInput('')
       setVerifyFeedback(null)
@@ -381,7 +470,7 @@ export function CloudExtractCookieCard() {
       setConfirmClearOpen(false)
       toast.success('已清除本地 115 Cookie 凭据文件')
     } catch (err: any) {
-      toast.error(err?.message || '清除 Cookie 失败')
+      toastPrivacyError(err, '清除 Cookie 失败')
     } finally {
       setClearingCookie(false)
     }
@@ -391,17 +480,22 @@ export function CloudExtractCookieCard() {
     if (next === qrApp) return
     setQrApp(next)
     setQrError(null)
-    if (qrIsActive && qrSession?.session_id) {
+    const active = qrSessionRef.current
+    if (qrStarting || (active && (active.status === 'waiting' || active.status === 'scanned'))) {
       stopQrPolling()
-      void api.cancelCloudExtractQr(qrSession.session_id).catch(() => {})
+      setQrStarting(false)
+      if (active?.session_id) {
+        void api.cancelCloudExtractQr(active.session_id).catch(() => {})
+      }
       setQrSession(null)
     }
     if (config && config.qr_app !== next) {
+      const startEpoch = getClientCacheEpoch()
       try {
         const updated = await api.updateCloudExtractConfig({ qr_app: next })
-        setConfig(updated)
+        applyConfigUpdate(updated, true, startEpoch)
       } catch (err: any) {
-        toast.error(err?.message || '保存默认扫码槽位失败')
+        toastPrivacyError(err, '保存默认扫码槽位失败')
       }
     }
   }
@@ -409,36 +503,53 @@ export function CloudExtractCookieCard() {
   const handleStartQr = async () => {
     if (qrStarting || privacyMode || !config?.enabled) return
     stopQrPolling()
+    const gen = qrPollGenRef.current
     setQrStarting(true)
     setQrError(null)
     setQrSession(null)
     try {
       const sess = await api.startCloudExtractQr(qrApp)
+      if (gen !== qrPollGenRef.current) {
+        if (sess?.session_id) {
+          void api.cancelCloudExtractQr(sess.session_id).catch(() => {})
+        }
+        return
+      }
       setQrSession(sess)
-      startQrPolling(sess.session_id)
+      startQrPolling(sess.session_id, gen)
     } catch (err: any) {
+      if (gen !== qrPollGenRef.current) return
       const msg = err?.message || '生成 115 扫码二维码失败'
       setQrError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '生成 115 扫码二维码失败')
     } finally {
-      setQrStarting(false)
+      if (gen === qrPollGenRef.current) {
+        setQrStarting(false)
+      }
     }
   }
 
   const handleCancelQr = async () => {
-    if (!qrSession?.session_id || qrCancelling) return
+    const active = qrSessionRef.current
+    if (!active?.session_id || qrCancelling) return
     setQrCancelling(true)
     stopQrPolling()
+    setQrStarting(false)
+    // Immediately clear stale QR image so cancelled/expired codes cannot still be scanned
+    setQrSession(null)
+    setQrError(null)
     try {
-      await api.cancelCloudExtractQr(qrSession.session_id)
-      setQrSession((prev) =>
-        prev
-          ? { ...prev, status: 'cancelled', message: '已取消本次扫码，原有 Cookie 保持不变' }
-          : null,
-      )
-      toast.info('已取消 115 Cookie 扫码会话')
+      const res = await api.cancelCloudExtractQr(active.session_id)
+      if (res?.cancelled) {
+        toast.info('已取消 115 Cookie 扫码会话，原有凭据不受影响')
+      } else {
+        toast.warning('服务端未确认取消该扫码会话（可能已过期或已完成），已清理本地二维码')
+        void loadConfig(true)
+      }
     } catch (err: any) {
-      toast.error(err?.message || '取消扫码失败')
+      toast.warning(
+        `${getPrivacySafeErrorMessage(err, '取消扫码请求未送达服务端')}，已停止本地轮询并清理二维码`,
+      )
     } finally {
       setQrCancelling(false)
     }
@@ -552,7 +663,11 @@ export function CloudExtractCookieCard() {
       }
       return {
         ok: false,
-        text: privacyMode ? maskText(verifyFeedback.message) : verifyFeedback.message,
+        text: getPrivacySafeMessage(
+          'Cookie 校验未通过，请重新测试或更新凭据',
+          verifyFeedback.message,
+          privacyMode,
+        ),
       }
     }
 
@@ -572,63 +687,53 @@ export function CloudExtractCookieCard() {
 
   return (
     <>
-      <section
-        data-setting-id="cloud-extract-cookie"
-        className="scroll-mt-24 sm:scroll-mt-28 em-panel rounded-xl space-y-4"
-      >
-        {/* 1. Card Header with Status Pill, Fixed-Width Indicator Slot & Master Switch */}
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1 min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <KeyRound className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                115 云端在线解压（可选 Cookie 通道）
-              </h2>
+      <CollapsiblePanel
+        settingId="cloud-extract-cookie"
+        scrollMarginClassName="scroll-mt-24 sm:scroll-mt-28"
+        title="115 云端在线解压（可选 Cookie 通道）"
+        summary="与官方 OpenAPI 令牌完全解耦，按需开启云端压缩包在线解压 · 即时生效"
+        icon={<KeyRound className="w-4 h-4" />}
+        badge={
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <span
+              className="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              即时生效
+            </span>
+            {statusPill && (
               <span
-                className="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full"
+                className="inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-full"
                 style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--text-secondary)',
-                  border: '1px solid var(--border-subtle)',
+                  backgroundColor: statusPill.bg,
+                  color: statusPill.fg,
+                  border: `1px solid ${statusPill.border}`,
                 }}
               >
-                即时生效
-              </span>
-              {statusPill && (
                 <span
-                  className="inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-full"
-                  style={{
-                    backgroundColor: statusPill.bg,
-                    color: statusPill.fg,
-                    border: `1px solid ${statusPill.border}`,
-                  }}
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: statusPill.dot }}
-                  />
-                  {statusPill.label}
-                </span>
-              )}
-            </div>
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              与官方 OpenAPI 完全解耦；关闭此开关或 Cookie 过期时，绝不影响离线下载、任务队列与官方 OpenAPI 网盘目录浏览。
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            {/* Fixed-width saving indicator prevents switch horizontal jitter */}
-            <div className="min-w-[68px] flex justify-end">
-              {(loading || togglingEnabled || savingInterval) && (
-                <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
-                  <Loader2
-                    data-loading-spinner="true"
-                    className="w-3.5 h-3.5 animate-spin shrink-0"
-                  />
-                  <span>{loading ? '加载中' : '保存中'}</span>
-                </span>
-              )}
-            </div>
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: statusPill.dot }}
+                />
+                {statusPill.label}
+              </span>
+            )}
+          </span>
+        }
+        headerRight={
+          <div className="flex items-center gap-2 shrink-0">
+            {(loading || togglingEnabled || savingInterval) && (
+              <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
+                <Loader2
+                  data-loading-spinner="true"
+                  className="w-3.5 h-3.5 animate-spin shrink-0"
+                />
+                <span className="hidden sm:inline">{loading ? '加载中' : '保存中'}</span>
+              </span>
+            )}
             <EmeraldSwitch
               checked={Boolean(config?.enabled)}
               disabled={loading || !config || togglingEnabled}
@@ -636,8 +741,10 @@ export function CloudExtractCookieCard() {
               ariaLabel="启用或关闭 115 云端在线解压 Cookie 通道"
             />
           </div>
-        </div>
-
+        }
+        defaultOpen={false}
+      >
+        <div className="space-y-4">
         {/* 2. Persistent Amber Security & Risk Boundary Notice (>=12px) */}
         <div
           className="rounded-xl px-3.5 py-3 flex items-start gap-2.5 text-xs leading-relaxed"
@@ -660,7 +767,7 @@ export function CloudExtractCookieCard() {
         </div>
 
         {/* 3. Body: Error / Skeleton / LockedControlGuard Workspace */}
-        {loadError ? (
+        {(loadError || (!loading && !config)) ? (
           <div
             role="alert"
             className="rounded-xl px-3.5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -670,7 +777,11 @@ export function CloudExtractCookieCard() {
               color: 'var(--danger)',
             }}
           >
-            <span className="font-medium">{privacyMode ? maskText(loadError) : loadError}</span>
+            <span className="font-medium">
+              {loadError
+                ? getPrivacySafeErrorMessage(loadError, '读取云端在线解压配置失败，请重试', privacyMode)
+                : '115 云端在线解压配置尚未完成加载，请点击重试'}
+            </span>
             <button
               type="button"
               onClick={() => void loadConfig(false)}
@@ -789,7 +900,23 @@ export function CloudExtractCookieCard() {
                   ariaLabel="115 Cookie 获取方式"
                   size="sm"
                   value={acquireMode}
-                  onChange={setAcquireMode}
+                  onChange={(next) => {
+                    if (next === acquireMode) return
+                    if (acquireMode === 'qr') {
+                      const active = qrSessionRef.current
+                      stopQrPolling()
+                      setQrStarting(false)
+                      if (active?.session_id && (active.status === 'waiting' || active.status === 'scanned')) {
+                        void api.cancelCloudExtractQr(active.session_id).catch(() => {})
+                      }
+                      setQrSession(null)
+                      setQrError(null)
+                    } else if (next === 'qr') {
+                      // Clear unsaved pasted cookie input when leaving paste mode
+                      setCookieInput('')
+                    }
+                    setAcquireMode(next)
+                  }}
                   options={[
                     {
                       value: 'paste',
@@ -943,9 +1070,11 @@ export function CloudExtractCookieCard() {
                       src={qrSession?.qr_data_url}
                       alt="115 云端解压 Cookie 扫码二维码"
                       loadingLabel="正在向 115 请求临时二维码…"
-                      errorMessage={
-                        qrError || qrSession?.message || '二维码已过期或获取失败'
-                      }
+                      errorMessage={getPrivacySafeMessage(
+                        '二维码已过期或获取失败，请重新生成',
+                        qrError || qrSession?.message,
+                        privacyMode,
+                      )}
                       onRetry={() => void handleStartQr()}
                       retrying={qrStarting}
                     />
@@ -1031,7 +1160,17 @@ export function CloudExtractCookieCard() {
                           />
                         )}
                         <span className="min-w-0">
-                          {privacyMode ? maskText(qrSession.message) : qrSession.message}
+                          {getPrivacySafeMessage(
+                            qrSession.status === 'authorized'
+                              ? '扫码成功，Cookie 已加密保存'
+                              : qrSession.status === 'scanned'
+                              ? '已扫码，请在手机 115 App 确认'
+                              : qrSession.status === 'waiting'
+                              ? '等待手机 115 App 扫描二维码'
+                              : '扫码会话异常或已失效，请重新生成',
+                            qrSession.message,
+                            privacyMode,
+                          )}
                         </span>
                       </div>
                     )}
@@ -1150,7 +1289,7 @@ export function CloudExtractCookieCard() {
                     testingCookie ||
                     savingCookie ||
                     clearingCookie ||
-                    (!config.cookie.configured && (privacyMode || !cookieInput.trim()))
+                    (!config.cookie.configured && (acquireMode !== 'paste' || privacyMode || !cookieInput.trim()))
                   }
                   onClick={() => void handleTestCookie()}
                   className="em-btn-secondary h-9 min-w-[132px] px-3.5 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
@@ -1194,7 +1333,8 @@ export function CloudExtractCookieCard() {
             </div>
           </LockedControlGuard>
         ) : null}
-      </section>
+        </div>
+      </CollapsiblePanel>
 
       <DangerConfirmModal
         open={confirmClearOpen}

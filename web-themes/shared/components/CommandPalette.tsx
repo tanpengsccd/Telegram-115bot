@@ -25,6 +25,23 @@ interface Props {
   placeholder?: string
 }
 
+function filterCommandItems(items: CommandItem[], rawQuery: string): CommandItem[] {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return items
+  const tokens = q.split(/\s+/).filter(Boolean)
+  return items.filter((item) => {
+    const hay = [
+      item.label,
+      item.breadcrumb || '',
+      item.group,
+      ...(item.keywords || []),
+    ]
+      .join(' ')
+      .toLowerCase()
+    return tokens.every((tk) => hay.includes(tk))
+  })
+}
+
 export function CommandPalette({
   open,
   onOpenChange,
@@ -88,22 +105,10 @@ export function CommandPalette({
     return () => window.clearTimeout(timer)
   }, [query])
 
-  const filtered = useMemo(() => {
-    const q = debouncedQuery.trim().toLowerCase()
-    if (!q) return items
-    const tokens = q.split(/\s+/).filter(Boolean)
-    return items.filter((item) => {
-      const hay = [
-        item.label,
-        item.breadcrumb || '',
-        item.group,
-        ...(item.keywords || []),
-      ]
-        .join(' ')
-        .toLowerCase()
-      return tokens.every((tk) => hay.includes(tk))
-    })
-  }, [items, debouncedQuery])
+  const filtered = useMemo(
+    () => filterCommandItems(items, debouncedQuery),
+    [items, debouncedQuery],
+  )
 
   useEffect(() => {
     setActiveIndex(0)
@@ -143,6 +148,19 @@ export function CommandPalette({
     if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
       return
     }
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      // Always compute synchronously against the latest raw `query` so fast Enter never runs a stale debounced item
+      if (query !== debouncedQuery) {
+        const liveFiltered = filterCommandItems(items, query)
+        const target = liveFiltered[0]
+        if (target) executeItem(target)
+      } else {
+        const target = filtered[activeIndex] ?? filtered[0]
+        if (target) executeItem(target)
+      }
+      return
+    }
     if (filtered.length === 0) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
@@ -156,10 +174,6 @@ export function CommandPalette({
     } else if (e.key === 'End') {
       e.preventDefault()
       setActiveIndex(filtered.length - 1)
-    } else if (e.key === 'Enter') {
-      e.preventDefault()
-      const target = filtered[activeIndex]
-      if (target) executeItem(target)
     }
   }
 

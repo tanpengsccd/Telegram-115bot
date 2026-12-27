@@ -116,24 +116,18 @@ def test_rate_limiter():
         all_intervals_valid = all(interval >= 0.95 for interval in intervals)
 
         print()
-        if total_test_time >= min_expected_time and all_intervals_valid:
-            print(f"✓✓✓ 速率限制器工作正常！")
-            print(f"  实际耗时: {total_test_time:.3f}秒 >= 预期: {min_expected_time:.1f}秒")
-            print(f"  所有请求间隔 >= 1秒")
-            result = True
-        else:
-            print(f"✗✗✗ 警告：速率限制器未正常工作")
-            if total_test_time < min_expected_time:
-                print(f"  实际耗时 ({total_test_time:.3f}s) < 预期最小耗时 ({min_expected_time:.1f}s)")
-            if not all_intervals_valid:
-                print(f"  部分请求间隔 < 1秒")
-            result = False
+        assert total_test_time >= min_expected_time, (
+            f"实际耗时 ({total_test_time:.3f}s) < 预期最小耗时 ({min_expected_time:.1f}s)"
+        )
+        assert all_intervals_valid, f"部分请求间隔 < 0.95s: {intervals}"
+        print(f"✓✓✓ 速率限制器工作正常！")
+        print(f"  实际耗时: {total_test_time:.3f}秒 >= 预期: {min_expected_time:.1f}秒")
+        print(f"  所有请求间隔 >= 1秒")
+    else:
+        raise AssertionError("请求记录数不足，无法验证速率限制")
 
     print("=" * 60)
-    return result
 
 
 if __name__ == "__main__":
-    import sys
-    success = test_rate_limiter()
-    sys.exit(0 if success else 1)
+    test_rate_limiter()

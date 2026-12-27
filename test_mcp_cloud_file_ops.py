@@ -314,6 +314,7 @@ def fileops_env(tmp_path, monkeypatch):
     monkeypatch.setattr(themes_mod, "OFFICIAL_THEMES_DIR", str(official_dir))
 
     web_api_key = "t115_fileops_test_key_1234567890abcdef"
+    mcp_token = "t115_mcp_fileops_test_token_1234567890"
     cfg = build_default_config()
     cfg.update({
         "allowed_user": [555666777],
@@ -345,7 +346,7 @@ def fileops_env(tmp_path, monkeypatch):
         "mode": "full",
         "allow_destructive": False,
         "mask_sensitive": False,
-        "token": "",
+        "token": mcp_token,
     })
     save_config_atomic(cfg, config_file=init.CONFIG_FILE)
     init.init_db()
@@ -358,7 +359,8 @@ def fileops_env(tmp_path, monkeypatch):
     try:
         yield {
             "client": client,
-            "tok": web_api_key,
+            "tok": mcp_token,
+            "web_api_key": web_api_key,
             "whdr": web_headers,
             "fake_115": fake_115,
             "by_id": by_id,
@@ -485,7 +487,7 @@ def test_01_openapi_low_level_move_delete_rename_and_upload(tmp_path):
                 }
             return {
                 "code": 0,
-                "data": {"status": 2, "file_id": "fid_instant_777"},
+                "data": {"status": 2, "file_id": "777001"},
             }
 
         api._make_api_request = MagicMock(side_effect=_fake_req_instant)
@@ -494,7 +496,7 @@ def test_01_openapi_low_level_move_delete_rename_and_upload(tmp_path):
             file_name="payload.bin",
             to_cid="200",
         )
-        assert up_res == {"ok": True, "instant_upload": True, "file_id": "fid_instant_777", "error": ""}
+        assert up_res == {"ok": True, "instant_upload": True, "file_id": "777001", "error": ""}
         assert init_calls[0]["target"] == "U_1_200"
         assert init_calls[0]["fileid"] == expected_sha1
         assert init_calls[1]["sign_key"] == "sk_range_01"
@@ -930,10 +932,11 @@ def test_04_upload_cloud_file_validation_and_overwrite(fileops_env):
     assert r_ow_dir["isError"] is True
     assert "同名文件夹" in r_ow_dir["content"][0]["text"]
 
-    # 4g. overwrite=True zero-data-loss 3-step exact order:
+    # 4g. overwrite=True zero-data-loss 4-step transactional backup-rename & swap exact order:
     #     (1) upload under unique temp name .__tg115_ow_<8hex>_existing.txt
-    #     (2) delete old file 401 under lock
-    #     (3) rename temp file to existing.txt
+    #     (2) under lock, rename old file 401 to unique backup name .__tg115_bak_<8hex>_existing.txt
+    #     (3) rename temp file 8888 to existing.txt
+    #     (4) ONLY AFTER new file is in place, delete backup file 401 to recycle bin
     events = []
 
     def _step_upload(**kw):
@@ -950,6 +953,10 @@ def test_04_upload_cloud_file_validation_and_overwrite(fileops_env):
 
     def _step_rename(fid, new_name):
         events.append(("rename", fid, new_name))
+        # Reflect remote rename in mock directory listing so Step 5a in-place verification sees new_fid at existing.txt
+        for entry in dir_listings["200"]:
+            if str(entry.get("fid")) == str(fid):
+                entry["fn"] = new_name
         return True, ""
 
     fake_115.upload_file_to_cid.side_effect = _step_upload
@@ -971,15 +978,24 @@ def test_04_upload_cloud_file_validation_and_overwrite(fileops_env):
     assert sc_ow["renamed"] is True
     assert sc_ow["old_file_id"] == "401"
     assert sc_ow["file_id"] == "8888"
+    assert sc_ow["backup_file_name"].startswith(".__tg115_bak_") and sc_ow["backup_file_name"].endswith("_existing.txt")
 
-    assert len(events) == 3
+    assert len(events) == 4
     assert events[0][0] == "upload"
     assert events[0][1].startswith(".__tg115_ow_") and events[0][1].endswith("_existing.txt")
     assert events[0][2] == "200"
-    assert events[1] == ("delete", ["401"])
+    assert events[1][0] == "rename" and events[1][1] == "401"
+    assert events[1][2].startswith(".__tg115_bak_") and events[1][2].endswith("_existing.txt")
     assert events[2] == ("rename", "8888", "existing.txt")
+    assert events[3] == ("delete", ["401"])
 
-    # 4h. Overwrite Step 1 failure -> MUST NOT delete old file!
+    # Restore mock directory listing back to original `fid=401 -> existing.txt` for subsequent failure-path scenarios
+    dir_listings["200"][:] = [e for e in dir_listings["200"] if str(e.get("fid")) != "8888"]
+    for entry in dir_listings["200"]:
+        if str(entry.get("fid")) == "401":
+            entry["fn"] = "existing.txt"
+
+    # 4h. Overwrite Step 1 failure -> MUST NOT touch or delete old file!
     events.clear()
     fake_115.upload_file_to_cid.side_effect = lambda **kw: (
         events.append(("upload_fail", kw["file_name"])),
@@ -998,13 +1014,37 @@ def test_04_upload_cloud_file_validation_and_overwrite(fileops_env):
     assert sc_f1["old_deleted"] is False
     assert [e[0] for e in events] == ["upload_fail"]
 
-    # 4i. Overwrite Step 3 rename failure -> reports partial=True, old_deleted=True, renamed=False honestly
-    fake_115.upload_file_to_cid.side_effect = None
-    fake_115.upload_file_to_cid.return_value = {"ok": True, "instant_upload": True, "file_id": "8899", "error": ""}
+    # 4i. Overwrite Step 3 rename failure -> auto-rollback restores old backup to existing.txt & NEVER deletes old file!
+    rb_events = []
+
+    def _upload_4i(**kw):
+        dir_listings["200"] = [e for e in dir_listings["200"] if str(e.get("fid")) != "8899"]
+        dir_listings["200"].append(
+            {"fid": "8899", "pid": "200", "fn": kw["file_name"], "fc": "1", "fs": 2, "pc": "pc_new_4i"}
+        )
+        return {"ok": True, "instant_upload": True, "file_id": "8899", "error": ""}
+
+    def _rename_fail_temp_then_rollback(fid, new_name):
+        rb_events.append((fid, new_name))
+        if fid == "401" and new_name.startswith(".__tg115_bak_"):
+            for entry in dir_listings["200"]:
+                if str(entry.get("fid")) == "401":
+                    entry["fn"] = new_name
+            return True, ""
+        if fid == "8899" and new_name == "existing.txt":
+            return False, "rename upstream error"
+        if fid == "401" and new_name == "existing.txt":
+            for entry in dir_listings["200"]:
+                if str(entry.get("fid")) == "401":
+                    entry["fn"] = new_name
+            return True, ""
+        return False, "unexpected"
+
+    fake_115.upload_file_to_cid.side_effect = _upload_4i
+    fake_115.delete_files_by_ids.reset_mock()
     fake_115.delete_files_by_ids.side_effect = None
     fake_115.delete_files_by_ids.return_value = (True, "")
-    fake_115.rename_file_by_id_with_detail.side_effect = None
-    fake_115.rename_file_by_id_with_detail.return_value = (False, "rename upstream error")
+    fake_115.rename_file_by_id_with_detail.side_effect = _rename_fail_temp_then_rollback
     r_fail3 = _call_tool(
         client,
         tok,
@@ -1015,9 +1055,13 @@ def test_04_upload_cloud_file_validation_and_overwrite(fileops_env):
     sc_f3 = r_fail3["structuredContent"]
     assert sc_f3["ok"] is False
     assert sc_f3["partial"] is True
-    assert sc_f3["old_deleted"] is True
+    assert sc_f3["old_deleted"] is False
     assert sc_f3["renamed"] is False
     assert sc_f3["stage"] == "rename_temp"
+    assert sc_f3["rollback"]["attempted"] is True
+    assert sc_f3["rollback"]["restored"] is True
+    assert rb_events[-1] == ("401", "existing.txt")
+    fake_115.delete_files_by_ids.assert_not_called()
     assert not [d for d in os.listdir(str(tmp_dir)) if d.startswith("cloud_up_")]
 
 

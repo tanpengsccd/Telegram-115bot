@@ -309,6 +309,7 @@ def parity_env(tmp_path, monkeypatch):
     monkeypatch.setattr(themes_mod, "OFFICIAL_THEMES_DIR", str(official_dir))
 
     web_api_key = "t115_parity_master_key_abcdef1234567890"
+    mcp_token = "t115_mcp_parity_test_token_abcdef123456"
     cfg = build_default_config()
     cfg.update({
         "allowed_user": [777888999],
@@ -343,7 +344,7 @@ def parity_env(tmp_path, monkeypatch):
         "mode": "full",
         "allow_destructive": False,
         "mask_sensitive": False,
-        "token": "",
+        "token": mcp_token,
     })
     cfg["cloud_extract"].update({
         "enabled": True,
@@ -361,7 +362,8 @@ def parity_env(tmp_path, monkeypatch):
     try:
         yield {
             "client": client,
-            "token": web_api_key,
+            "token": mcp_token,
+            "web_api_key": web_api_key,
             "web_headers": web_headers,
             "fake_115": fake_115,
             "logger": logger,

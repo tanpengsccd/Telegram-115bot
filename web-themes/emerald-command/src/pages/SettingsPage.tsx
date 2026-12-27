@@ -27,6 +27,7 @@ import {
   Radio,
   WifiOff,
   Tv,
+  ArrowRight,
   Search,
   X,
   Pause,
@@ -37,11 +38,21 @@ import { toast } from 'sonner'
 import { motion } from 'motion/react'
 import {
   api,
+  bumpConfigWriteVersion,
+  clearAccountScopedCaches,
+  getAuthSessionGen,
   getCachedFullConfig,
   getCachedSettings,
+  getClientCacheEpoch,
+  getConfigFieldWriteVersion,
+  getConfigWriteVersion,
+  sanitizeFullConfigForCache,
   setCachedFullConfig,
   setCachedSettings,
+  verifySessionAfterAuthExpired,
+  type CloudExtractConfigPayload,
   type FullConfigPayload,
+  type McpSettingsPayload,
   type SettingsPayload,
 } from '@shared/api/client'
 import {
@@ -57,11 +68,15 @@ import { ThemedCheckbox } from '@shared/components/ThemedCheckbox'
 import { McpSettingsCard } from '@shared/components/McpSettingsCard'
 import { copyToClipboard } from '@shared/utils/clipboard'
 import {
+  formatSafeTgState,
+  getPrivacySafeErrorMessage,
   maskAccount,
   maskPath,
   maskResourceName,
   maskText,
   maskUid,
+  toastPrivacyError,
+  toastPrivacyMessage,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { EmeraldSwitch } from '../components/EmeraldSwitch'
@@ -71,7 +86,42 @@ interface Props {
   section: SettingsSection
   onSectionChange: (next: SettingsSection) => void
   onDirtyChange?: (dirty: boolean) => void
+  onSaveBarHeightChange?: (height: number) => void
+  onUsernameChange?: (nextUsername: string) => void
+  discardSignal?: number
   docsEnabled?: boolean
+}
+
+function buildEditableConfigPayload(
+  cfg: FullConfigPayload,
+  allowedUsers: string[],
+): Record<string, any> {
+  // Explicit allowlist: NEVER spread `...cfg`, preventing stale snapshots from overwriting
+  // independently managed fields (mcp, cloud_extract, 115 tokens/p115, web.api_key, quick settings).
+  return {
+    tg_enabled: Boolean(cfg.tg_enabled),
+    bot_token: cfg.bot_token || '',
+    allowed_user: allowedUsers.join(', '),
+    app_id_115: cfg.app_id_115 || '',
+    default_save_path: cfg.default_save_path || '',
+    bot_name: cfg.bot_name || '',
+    tg_api_id: cfg.tg_api_id ?? '',
+    tg_api_hash: cfg.tg_api_hash || '',
+    category_folder: cfg.category_folder || [],
+    clean_policy: {
+      switch: cfg.clean_policy?.switch === 'off' ? 'off' : 'on',
+      less_than: cfg.clean_policy?.less_than || '400M',
+    },
+    log_level: cfg.log_level || 'info',
+    msgs_merge_interval: cfg.msgs_merge_interval ?? 3000,
+    panel_refresh_debounce_sec: cfg.panel_refresh_debounce_sec ?? 3,
+    file_confirm_auto_timeout_sec: cfg.file_confirm_auto_timeout_sec ?? 30,
+    create_strm: Boolean(cfg.create_strm),
+    mount_root: cfg.mount_root || '',
+    strm_root: cfg.strm_root || '',
+    emby_server: cfg.emby_server || '',
+    emby_api_key: cfg.emby_api_key || '',
+  }
 }
 
 const SECTION_META: Record<SettingsSection, { title: string; subtitle: string }> = {
@@ -142,6 +192,9 @@ export default function SettingsPage({
   section,
   onSectionChange,
   onDirtyChange,
+  onSaveBarHeightChange,
+  onUsernameChange,
+  discardSignal = 0,
   docsEnabled = false,
 }: Props) {
   const { privacyMode, setPrivacyMode } = usePrivacyMode()
@@ -150,13 +203,50 @@ export default function SettingsPage({
 
   const [settings, setSettings] = useState<SettingsPayload | null>(cachedSettings)
   const [cfg, setCfg] = useState<FullConfigPayload | null>(cachedCfg)
+  const [savedCfg, setSavedCfg] = useState<FullConfigPayload | null>(cachedCfg)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const settingsRef = useRef<SettingsPayload | null>(cachedSettings)
+  settingsRef.current = settings
+  const cfgRef = useRef<FullConfigPayload | null>(cachedCfg)
+  cfgRef.current = cfg
+  const savedCfgRef = useRef<FullConfigPayload | null>(cachedCfg)
+  savedCfgRef.current = savedCfg
+
+  const commitSettingsSnapshot = (
+    next: SettingsPayload,
+    expectedEpoch: number,
+    expectedAuthGen: number,
+  ): boolean => {
+    if (
+      !mountedRef.current ||
+      expectedAuthGen !== getAuthSessionGen() ||
+      expectedEpoch !== getClientCacheEpoch()
+    ) {
+      return false
+    }
+    settingsRef.current = next
+    setCachedSettings(next, expectedEpoch)
+    setSettings(next)
+    return true
+  }
+  const saveBarRef = useRef<HTMLDivElement | null>(null)
   const [loading, setLoading] = useState(!cachedSettings || !cachedCfg)
   const [loadError, setLoadError] = useState<string | null>(null)
 
   const [allowedUserIds, setAllowedUserIds] = useState<string[]>(() =>
     (cachedCfg?.allowed_user || []).map((v) => String(v)),
   )
+  const [savedAllowedUserIds, setSavedAllowedUserIds] = useState<string[]>(() =>
+    (cachedCfg?.allowed_user || []).map((v) => String(v)),
+  )
   const [dirty, setDirty] = useState(false)
+  const dirtyRef = useRef(false)
 
   // Independent single-flight operation locks
   const [patchingField, setPatchingField] = useState<string | null>(null)
@@ -199,29 +289,55 @@ export default function SettingsPage({
 
   const loadSeqRef = useRef(0)
 
-  const loadAll = useCallback(async (isDiscard = false) => {
+  const loadAll = useCallback(async (isDiscard = false, forceReplace = false, retryCount = 0) => {
     const seq = ++loadSeqRef.current
+    const startEpoch = getClientCacheEpoch()
+    const startWriteVer = getConfigWriteVersion()
     if (isDiscard) setDiscardingCfg(true)
     else setLoading(true)
     setLoadError(null)
     try {
-      const [sRes, cRes] = await Promise.all([api.getSettings(), api.getFullConfig()])
-      if (seq !== loadSeqRef.current) return
-      setCachedSettings(sRes)
-      setCachedFullConfig(cRes)
+      const [sRes, rawCRes] = await Promise.all([api.getSettings(), api.getFullConfig()])
+      // P1-01 & P1-03: Discard late GET if unmounted, a newer reload, or account/session switch occurred
+      if (!mountedRef.current || seq !== loadSeqRef.current || startEpoch !== getClientCacheEpoch()) {
+        return
+      }
+      if (startWriteVer !== getConfigWriteVersion()) {
+        // P1-01B: Coalesce a bounded fresh read when initial snapshot is missing so UI never strands blank
+        const missingSnapshot =
+          (!settingsRef.current && !getCachedSettings()) ||
+          (!cfgRef.current && !getCachedFullConfig())
+        if (missingSnapshot) {
+          if (retryCount < 2) {
+            void loadAll(isDiscard, forceReplace, retryCount + 1)
+            return
+          }
+          setLoadError('配置在加载期间发生了并发更新，请点击重试获取最新配置')
+        }
+        return
+      }
+      const cRes = sanitizeFullConfigForCache(rawCRes)
+      settingsRef.current = sRes
+      setCachedSettings(sRes, startEpoch)
+      setCachedFullConfig(cRes, startEpoch)
       setSettings(sRes)
-      setCfg(cRes)
       setNewUser(sRes.username || 'admin')
-      setAllowedUserIds((cRes.allowed_user || []).map((v) => String(v)))
-      setDirty(false)
+      const uids = (cRes.allowed_user || []).map((v) => String(v))
+      if (isDiscard || forceReplace || !dirtyRef.current) {
+        setSavedCfg(cRes)
+        setSavedAllowedUserIds(uids)
+        setCfg(cRes)
+        setAllowedUserIds(uids)
+        setDirty(false)
+      }
       if (isDiscard) toast.info('已放弃未保存的修改')
     } catch (err: any) {
-      if (seq !== loadSeqRef.current) return
+      if (!mountedRef.current || seq !== loadSeqRef.current || startEpoch !== getClientCacheEpoch()) return
       const msg = err?.message || '读取系统配置失败'
       setLoadError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '读取系统配置失败')
     } finally {
-      if (seq === loadSeqRef.current) {
+      if (mountedRef.current && seq === loadSeqRef.current) {
         setLoading(false)
         setDiscardingCfg(false)
       }
@@ -234,8 +350,51 @@ export default function SettingsPage({
 
   // Sync dirty state to parent (for in-app navigation guard) & browser beforeunload
   useEffect(() => {
+    dirtyRef.current = dirty
     onDirtyChange?.(dirty)
   }, [dirty, onDirtyChange])
+
+  // Restore saved snapshot immediately when parent confirms discarding unsaved edits
+  const prevDiscardRef = useRef(discardSignal)
+  useEffect(() => {
+    if (discardSignal !== prevDiscardRef.current) {
+      prevDiscardRef.current = discardSignal
+      if (savedCfg) {
+        setCfg(savedCfg)
+        setAllowedUserIds(savedAllowedUserIds)
+      }
+      setDirty(false)
+    }
+  }, [discardSignal, savedCfg, savedAllowedUserIds])
+
+  const handleSyncCloudExtractBaseline = useCallback((updated: CloudExtractConfigPayload) => {
+    const patch = {
+      enabled: updated.enabled,
+      qr_app: updated.qr_app,
+      min_interval_seconds: updated.min_interval_seconds,
+    }
+    setSavedCfg((prev) => (prev ? { ...prev, cloud_extract: patch } : prev))
+    setCfg((prev) => (prev ? { ...prev, cloud_extract: patch } : prev))
+  }, [])
+
+  const handleSyncMcpBaseline = useCallback((updated: McpSettingsPayload) => {
+    const mergeSanitizedMcp = (prev: FullConfigPayload | null) => {
+      if (!prev) return prev
+      const nextMcp: Record<string, any> = {
+        ...(prev.mcp && typeof prev.mcp === 'object' ? prev.mcp : {}),
+        enabled: updated.enabled,
+        mode: updated.mode,
+        allow_destructive: updated.allow_destructive,
+        mask_sensitive: updated.mask_sensitive,
+      }
+      delete nextMcp.token
+      delete nextMcp.effective_token
+      delete nextMcp.custom_token
+      return { ...prev, mcp: nextMcp }
+    }
+    setSavedCfg(mergeSanitizedMcp)
+    setCfg(mergeSanitizedMcp)
+  }, [])
 
   useEffect(() => {
     if (!dirty) return
@@ -264,10 +423,29 @@ export default function SettingsPage({
       setPausedNewCount(0)
       return
     }
+    let cancelled = false
     setLogSseStatus('connecting')
     const es = new EventSource('/api/v1/logs/stream?lines=150', { withCredentials: true })
-    es.onopen = () => setLogSseStatus('connected')
-    es.onerror = () => setLogSseStatus('disconnected')
+    es.onopen = () => {
+      if (!cancelled) setLogSseStatus('connected')
+    }
+    es.onerror = () => {
+      if (!cancelled) setLogSseStatus('disconnected')
+    }
+    es.addEventListener('auth_expired', () => {
+      es.close()
+      if (cancelled) return
+      setLogSseStatus('disconnected')
+      // P2-05: Verify current cookie via /api/v1/auth/me before logging out (another tab may have re-authenticated)
+      void verifySessionAfterAuthExpired().then((result) => {
+        if (cancelled) return
+        if (result === 'valid') {
+          setLogSseNonce((n) => n + 1)
+        } else if (result === 'expired') {
+          toast.warning('登录会话已过期，请重新登录')
+        }
+      })
+    })
     es.addEventListener('log_init', (ev: MessageEvent) => {
       try {
         const data = JSON.parse(ev.data)
@@ -291,7 +469,10 @@ export default function SettingsPage({
         setLogSseStatus('connected')
       } catch {}
     })
-    return () => es.close()
+    return () => {
+      cancelled = true
+      es.close()
+    }
   }, [section, logSseNonce])
 
   const logLevelCounts = useMemo(() => {
@@ -393,6 +574,8 @@ export default function SettingsPage({
   useEffect(() => {
     if (privacyMode) {
       setShowKey(false)
+      setLogQueryInput('')
+      setDebouncedLogQuery('')
     }
   }, [privacyMode])
 
@@ -403,75 +586,278 @@ export default function SettingsPage({
 
   const patchQuick = async (fieldKey: string, body: Record<string, any>, msg?: string) => {
     if (patchingField !== null) return
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
+    const startWriteVer = getConfigWriteVersion()
+    const bodyKeys = Object.keys(body)
+    const startFieldVers: Record<string, number> = {}
+    for (const k of bodyKeys) {
+      startFieldVers[k] = getConfigFieldWriteVersion(k)
+    }
     setPatchingField(fieldKey)
     try {
       const res = await api.updateSettings(body)
-      setCachedSettings(res)
-      setSettings(res)
-      if (body.auto_retry_enabled === true || Boolean(res.auto_retry_guide_html)) {
-        setShowRetryGuide(true)
-      } else if (body.auto_retry_enabled === false) {
-        setShowRetryGuide(false)
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
       }
-      if (msg) toast.success(msg)
+      const hadInterleavedWrite = startWriteVer !== getConfigWriteVersion()
+      // P1-01: Merge ONLY non-conflicting fields explicitly patched in `body` onto the latest committed snapshot
+      // so unrelated concurrent updates (e.g. username change) are NEVER reverted, while this PATCH's
+      // succeeded toggle/fields survive even if a follow-up reconciliation GET returns 503!
+      const safeKeys = new Set(
+        bodyKeys.filter((k) => getConfigFieldWriteVersion(k) === startFieldVers[k]),
+      )
+
+      if (safeKeys.size > 0) {
+        bumpConfigWriteVersion(Array.from(safeKeys))
+        const base = getCachedSettings() ?? settingsRef.current ?? res
+        const mergedSettings: SettingsPayload = { ...base }
+        if (safeKeys.has('auto_retry_enabled')) {
+          mergedSettings.auto_retry_enabled = res.auto_retry_enabled
+          if (res.auto_retry_guide_html !== undefined) {
+            mergedSettings.auto_retry_guide_html = res.auto_retry_guide_html
+          }
+        }
+        if (safeKeys.has('retry_max_wait_hours')) {
+          mergedSettings.retry_max_wait_hours = res.retry_max_wait_hours
+          if (res.retry_wait_chain !== undefined) mergedSettings.retry_wait_chain = res.retry_wait_chain
+          if (res.retry_cap_options !== undefined) mergedSettings.retry_cap_options = res.retry_cap_options
+        }
+        if (safeKeys.has('notify_tg_on_web_download')) {
+          mergedSettings.notify_tg_on_web_download = res.notify_tg_on_web_download
+        }
+        if (safeKeys.has('default_save_path')) {
+          mergedSettings.default_save_path = res.default_save_path
+        }
+
+        if (!commitSettingsSnapshot(mergedSettings, startEpoch, startAuthGen)) {
+          return
+        }
+
+        const syncQuick = (prev: FullConfigPayload | null) => {
+          if (!prev) return prev
+          const next: FullConfigPayload = { ...prev }
+          if (safeKeys.has('auto_retry_enabled')) next.auto_retry_enabled = res.auto_retry_enabled
+          if (safeKeys.has('retry_max_wait_hours')) next.retry_max_wait_hours = res.retry_max_wait_hours
+          if (safeKeys.has('default_save_path') && res.default_save_path !== undefined) {
+            next.default_save_path = res.default_save_path
+          }
+          if (safeKeys.has('notify_tg_on_web_download')) {
+            next.web = {
+              ...(prev.web && typeof prev.web === 'object' ? prev.web : {}),
+              notify_tg_on_web_download: res.notify_tg_on_web_download,
+            }
+          }
+          return sanitizeFullConfigForCache(next)
+        }
+        const cachedFull = getCachedFullConfig()
+        if (cachedFull) {
+          const nextCached = syncQuick(cachedFull)
+          if (nextCached) setCachedFullConfig(nextCached, startEpoch)
+        }
+        setSavedCfg(syncQuick)
+        setCfg(syncQuick)
+        if (safeKeys.has('auto_retry_enabled')) {
+          if (body.auto_retry_enabled === true || Boolean(res.auto_retry_guide_html)) {
+            setShowRetryGuide(true)
+          } else if (body.auto_retry_enabled === false) {
+            setShowRetryGuide(false)
+          }
+        }
+      }
+
+      // P1-01: Emit success toast ONLY when all patched fields were non-conflicting and applied
+      if (safeKeys.size === bodyKeys.length) {
+        if (msg) toast.success(msg)
+      } else {
+        toast.info('检测到并发配置保存，正在同步最新状态…')
+      }
+      if (hadInterleavedWrite) {
+        // Background reconcile with authoritative server state (non-destructive if GET returns 503)
+        void loadAll(false, false)
+      }
     } catch (err: any) {
-      toast.error(err?.message || '更新设置失败')
+      if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        toastPrivacyError(err, '更新设置失败')
+      }
     } finally {
-      setPatchingField(null)
+      if (mountedRef.current) {
+        setPatchingField(null)
+      }
     }
   }
 
   const handleResetDefaultPath = async () => {
     if (resettingPath) return
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
     setResettingPath(true)
     try {
       await api.resetDefaultPath()
-      await loadAll(false)
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
+      }
+      bumpConfigWriteVersion()
+      await loadAll(false, true)
       toast.success('已重置记住的默认目录')
     } catch (err: any) {
-      toast.error(err?.message || '重置默认目录失败')
+      if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        toastPrivacyError(err, '重置默认目录失败')
+      }
     } finally {
-      setResettingPath(false)
+      if (mountedRef.current) {
+        setResettingPath(false)
+      }
     }
   }
 
   const handleReloadConfig = async () => {
     if (reloadingCfg) return
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
     setReloadingCfg(true)
     try {
       await api.reloadConfig()
-      await loadAll(false)
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
+      }
+      bumpConfigWriteVersion()
+      await loadAll(false, true)
       toast.success('已从磁盘重载 config.yaml')
     } catch (err: any) {
-      toast.error(err?.message || '重载磁盘配置失败')
+      if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        toastPrivacyError(err, '重载磁盘配置失败')
+      }
     } finally {
-      setReloadingCfg(false)
+      if (mountedRef.current) {
+        setReloadingCfg(false)
+      }
     }
   }
 
   const saveConfigForm = async (): Promise<boolean> => {
     if (!cfg || savingCfg) return false
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
+    const startFullVer = getConfigFieldWriteVersion('__full_config__')
+    const quickTrackedFields = [
+      'auto_retry_enabled',
+      'retry_max_wait_hours',
+      'notify_tg_on_web_download',
+      'default_save_path',
+    ] as const
+    const startQuickVers: Record<string, number> = {}
+    for (const k of quickTrackedFields) {
+      startQuickVers[k] = getConfigFieldWriteVersion(k)
+    }
     setSavingCfg(true)
     try {
-      const payload = {
-        ...cfg,
-        allowed_user: allowedUserIds.join(', '),
+      const payload = buildEditableConfigPayload(cfg, allowedUserIds)
+      const saved = sanitizeFullConfigForCache(await api.saveFullConfig(payload))
+      // P1-01: Guard full config save against unmount, session switch, or newer full config write
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        getConfigFieldWriteVersion('__full_config__') !== startFullVer
+      ) {
+        return false
       }
-      const saved = await api.saveFullConfig(payload)
-      setCachedFullConfig(saved)
-      setCfg(saved)
-      setAllowedUserIds((saved.allowed_user || []).map((v) => String(v)))
-      const sRes = await api.getSettings()
-      setCachedSettings(sRes)
-      setSettings(sRes)
+      // P1-01: Preserve any quick-patched field updated while this full PUT was in flight
+      const latestSettings = getCachedSettings() ?? settingsRef.current
+      const latestFull = getCachedFullConfig()
+      const mergedSaved: FullConfigPayload = { ...saved }
+      const autoRetryMoved =
+        getConfigFieldWriteVersion('auto_retry_enabled') > startQuickVers.auto_retry_enabled
+      const retryMaxMoved =
+        getConfigFieldWriteVersion('retry_max_wait_hours') > startQuickVers.retry_max_wait_hours
+      const notifyTgMoved =
+        getConfigFieldWriteVersion('notify_tg_on_web_download') >
+        startQuickVers.notify_tg_on_web_download
+      const defaultPathMoved =
+        getConfigFieldWriteVersion('default_save_path') > startQuickVers.default_save_path
+      if (autoRetryMoved) {
+        const nextVal = latestSettings?.auto_retry_enabled ?? latestFull?.auto_retry_enabled
+        if (nextVal !== undefined) mergedSaved.auto_retry_enabled = nextVal
+      }
+      if (retryMaxMoved) {
+        const nextVal = latestSettings?.retry_max_wait_hours ?? latestFull?.retry_max_wait_hours
+        if (nextVal !== undefined) mergedSaved.retry_max_wait_hours = nextVal
+      }
+      if (notifyTgMoved) {
+        const nextVal =
+          latestSettings?.notify_tg_on_web_download ?? latestFull?.web?.notify_tg_on_web_download
+        if (nextVal !== undefined) {
+          mergedSaved.web = {
+            ...(mergedSaved.web && typeof mergedSaved.web === 'object' ? mergedSaved.web : {}),
+            notify_tg_on_web_download: nextVal,
+          }
+        }
+      }
+      if (defaultPathMoved) {
+        const nextVal = latestSettings?.default_save_path ?? latestFull?.default_save_path
+        if (nextVal !== undefined) mergedSaved.default_save_path = nextVal
+      }
+      const sanitizedMerged = sanitizeFullConfigForCache(mergedSaved)
+      // Bump ONLY fields actually submitted by this PUT (excluding independently managed quick toggles
+      // and any concurrently quick-patched default_save_path) so concurrent PATCH never false-conflicts!
+      const bumpedFields = [
+        '__full_config__',
+        ...Object.keys(payload).filter((k) => !(k === 'default_save_path' && defaultPathMoved)),
+      ]
+      const postSaveWriteVer = bumpConfigWriteVersion(bumpedFields)
+      const uids = (sanitizedMerged.allowed_user || []).map((v) => String(v))
+      setCachedFullConfig(sanitizedMerged, startEpoch)
+      setCfg(sanitizedMerged)
+      setSavedCfg(sanitizedMerged)
+      setAllowedUserIds(uids)
+      setSavedAllowedUserIds(uids)
       setDirty(false)
+      // Sync default_save_path into settings cache immediately so even a 503 follow-up GET preserves it
+      if (!defaultPathMoved && latestSettings && sanitizedMerged.default_save_path !== undefined) {
+        commitSettingsSnapshot(
+          { ...latestSettings, default_save_path: sanitizedMerged.default_save_path },
+          startEpoch,
+          startAuthGen,
+        )
+      }
+      api
+        .getSettings()
+        .then((sRes) => {
+          if (
+            !mountedRef.current ||
+            startAuthGen !== getAuthSessionGen() ||
+            startEpoch !== getClientCacheEpoch() ||
+            postSaveWriteVer !== getConfigWriteVersion()
+          ) {
+            return
+          }
+          commitSettingsSnapshot(sRes, startEpoch, startAuthGen)
+        })
+        .catch(() => {})
       toast.success('配置已原子保存至 config.yaml 并热生效')
       return true
     } catch (err: any) {
-      toast.error(err?.message || '保存配置失败')
+      if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        toastPrivacyError(err, '保存配置失败')
+      }
       return false
     } finally {
-      setSavingCfg(false)
+      if (mountedRef.current) {
+        setSavingCfg(false)
+      }
     }
   }
 
@@ -481,34 +867,70 @@ export default function SettingsPage({
       const savedOk = await saveConfigForm()
       if (!savedOk) return
     }
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
     setRestartingTg(true)
     try {
       const st = await api.tgRestart()
-      setCfg((prev) => {
-        const next = prev ? { ...prev, tg_status: st } : prev
-        if (next) setCachedFullConfig(next)
-        return next
-      })
-      toast.success(`TG Bot 状态已同步：${st.state}`)
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
+      }
+      bumpConfigWriteVersion(['tg_status'])
+      // P1-01C: Merge ONLY tg_status into the saved snapshot cache; NEVER write unsaved draft `cfg` into shared cache.
+      const savedSnapshot = getCachedFullConfig() ?? savedCfgRef.current
+      if (savedSnapshot) {
+        setCachedFullConfig(
+          sanitizeFullConfigForCache({ ...savedSnapshot, tg_status: st }),
+          startEpoch,
+        )
+      }
+      setSavedCfg((prev) => (prev ? sanitizeFullConfigForCache({ ...prev, tg_status: st }) : prev))
+      setCfg((prev) => (prev ? sanitizeFullConfigForCache({ ...prev, tg_status: st }) : prev))
+      toast.success(`TG Bot 状态已同步：${formatSafeTgState(st.state)}`)
     } catch (err: any) {
-      toast.error(err?.message || '重启 TG Bot 失败')
+      if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        toastPrivacyError(err, '重启 TG Bot 失败')
+      }
     } finally {
-      setRestartingTg(false)
+      if (mountedRef.current) {
+        setRestartingTg(false)
+      }
     }
   }
 
   const executeImportConfig = async () => {
     if (!pendingImportFile || importing) return
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
     setImporting(true)
     try {
       const res = await api.importConfigFile(pendingImportFile)
-      toast.success(res.message || '配置导入成功并已热生效')
+      // P1-R05: Late config import response from an unmounted page or expired session MUST NEVER
+      // bump configWriteVersion, clear global/new-session caches, wipe DownloadPage drafts, or reload.
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
+      }
+      bumpConfigWriteVersion()
+      clearAccountScopedCaches()
+      toastPrivacyMessage('success', '配置导入成功并已热生效', res.message)
       setPendingImportFile(null)
-      await loadAll(false)
+      await loadAll(false, true)
     } catch (err: any) {
-      toast.error(err?.message || '导入配置失败')
+      if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        toastPrivacyError(err, '导入配置失败')
+      }
     } finally {
-      setImporting(false)
+      if (mountedRef.current) {
+        setImporting(false)
+      }
     }
   }
 
@@ -526,23 +948,42 @@ export default function SettingsPage({
 
   const executeRotateKey = async () => {
     if (rotatingKey) return
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
     setRotatingKey(true)
     try {
       const res = await api.rotateApiKey()
-      setSettings((s) => {
-        const next = s ? { ...s, api_key: res.api_key } : s
-        if (next) setCachedSettings(next)
-        return next
-      })
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
+      }
+      bumpConfigWriteVersion(['api_key'])
+      const baseSettings = getCachedSettings() ?? settingsRef.current
+      if (baseSettings) {
+        commitSettingsSnapshot({ ...baseSettings, api_key: res.api_key }, startEpoch, startAuthGen)
+      }
+      const cachedFull = getCachedFullConfig()
+      if (cachedFull) {
+        setCachedFullConfig(cachedFull, startEpoch)
+      }
+      setSavedCfg((prev) => (prev ? sanitizeFullConfigForCache(prev) : prev))
+      setCfg((prev) => (prev ? sanitizeFullConfigForCache(prev) : prev))
       if (!privacyMode) {
         setShowKey(true)
       }
       setConfirmRotateKey(false)
       toast.success('已生成新的 API Key 并写入 config.yaml')
     } catch (err: any) {
-      toast.error(err?.message || '重置 API Key 失败')
+      if (mountedRef.current) {
+        toastPrivacyError(err, '重置 API Key 失败')
+      }
     } finally {
-      setRotatingKey(false)
+      if (mountedRef.current) {
+        setRotatingKey(false)
+      }
     }
   }
 
@@ -550,7 +991,8 @@ export default function SettingsPage({
     e.preventDefault()
     if (changingPwd) return
     setPwdError(null)
-    if (!newUser.trim()) {
+    const nextUsername = newUser.trim()
+    if (!nextUsername) {
       setPwdError('管理员用户名不能为空')
       return
     }
@@ -562,19 +1004,41 @@ export default function SettingsPage({
       setPwdError('新密码长度至少为 6 位')
       return
     }
+    const startEpoch = getClientCacheEpoch()
+    const startAuthGen = getAuthSessionGen()
     setChangingPwd(true)
     try {
-      await api.changePassword(curPwd, newPwd, newUser.trim())
+      await api.changePassword(curPwd, newPwd, nextUsername)
+      // P1-R03 & P1-01: Verify auth session generation, cache epoch & mount state BEFORE bumping write version,
+      // mutating cache/state, or invoking parent onUsernameChange!
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch()
+      ) {
+        return
+      }
+      bumpConfigWriteVersion(['username'])
+      const baseSettings = getCachedSettings() ?? settingsRef.current
+      if (baseSettings) {
+        commitSettingsSnapshot({ ...baseSettings, username: nextUsername }, startEpoch, startAuthGen)
+      }
+      setNewUser(nextUsername)
+      onUsernameChange?.(nextUsername)
       setCurPwd('')
       setNewPwd('')
       setPwdError(null)
       toast.success('登录账号与密码已更新并写入 config.yaml')
     } catch (err: any) {
-      const msg = err?.message || '修改密码失败，请检查当前密码是否正确'
-      setPwdError(msg)
-      toast.error(msg)
+      if (mountedRef.current) {
+        const msg = err?.message || '修改密码失败，请检查当前密码是否正确'
+        setPwdError(msg)
+        toastPrivacyError(err, '修改密码失败，请检查当前密码是否正确')
+      }
     } finally {
-      setChangingPwd(false)
+      if (mountedRef.current) {
+        setChangingPwd(false)
+      }
     }
   }
 
@@ -669,6 +1133,48 @@ export default function SettingsPage({
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://panel.example.com'
   const meta = SECTION_META[section]
   const showStickySave = section === 'core' || section === 'media'
+  const stickySaveVisible = Boolean(showStickySave && cfg && dirty)
+
+  // P2-R01 & P1-1: Measure actual viewport-bottom clearance of sticky save bar (handles both stuck-bottom & short-page natural-flow)
+  useEffect(() => {
+    if (!onSaveBarHeightChange) return
+    if (!stickySaveVisible) {
+      onSaveBarHeightChange(0)
+      return
+    }
+    const el = saveBarRef.current
+    if (!el) {
+      onSaveBarHeightChange(68)
+      return
+    }
+    const report = () => {
+      const rect = el.getBoundingClientRect()
+      if (rect.height <= 0 || rect.bottom <= 0 || rect.top >= window.innerHeight) {
+        onSaveBarHeightChange(0)
+        return
+      }
+      const fromBottom = Math.max(
+        Math.ceil(rect.height) + 12,
+        Math.ceil(window.innerHeight - rect.top),
+      )
+      onSaveBarHeightChange(fromBottom)
+    }
+    report()
+    window.addEventListener('resize', report)
+    window.addEventListener('scroll', report, { passive: true })
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(report)
+      ro.observe(el)
+      if (el.parentElement) ro.observe(el.parentElement)
+    }
+    return () => {
+      window.removeEventListener('resize', report)
+      window.removeEventListener('scroll', report)
+      ro?.disconnect()
+      onSaveBarHeightChange(0)
+    }
+  }, [stickySaveVisible, section, onSaveBarHeightChange])
   const activeRetryCapLabel =
     settings?.retry_cap_options?.find((opt) => opt.hours === settings.retry_max_wait_hours)?.label ||
     `${settings?.retry_max_wait_hours ?? 24} 小时`
@@ -706,7 +1212,7 @@ export default function SettingsPage({
       {/* Section-Level Initial Skeleton or Fault Retry Card (eliminates white screens) */}
       {sectionMissingData && loading ? (
         <SettingsSectionSkeleton />
-      ) : sectionMissingData && loadError ? (
+      ) : sectionMissingData ? (
         <div
           role="alert"
           className="em-panel rounded-2xl text-center space-y-3.5 py-8"
@@ -723,7 +1229,9 @@ export default function SettingsPage({
               系统配置加载失败
             </h2>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--danger)' }}>
-              {privacyMode ? maskText(loadError) : loadError}
+              {loadError
+                ? getPrivacySafeErrorMessage(loadError, '系统配置加载失败', privacyMode)
+                : '系统配置尚未完成加载或期间发生并发更新，请点击重试获取最新配置'}
             </p>
           </div>
           <button
@@ -740,24 +1248,44 @@ export default function SettingsPage({
       {/* SECTION 1: 常规运行 */}
       {section === 'general' && settings && (
         <div className="space-y-4">
-          <section data-setting-id="auto-retry" className="scroll-mt-28 em-panel rounded-xl space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    自动重试机制
-                  </h2>
-                  {patchingField === 'auto_retry_enabled' && (
-                    <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
-                      <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
-                      保存中…
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                  默认关闭；开启后对对话内超时或连续 10 分钟无进展的离线任务，按 2 倍指数退避自动重新投递至 115，直至补全或达到等待上限。
-                </p>
-              </div>
+          <CollapsiblePanel
+            settingId="auto-retry"
+            scrollMarginClassName="scroll-mt-28"
+            title="自动重试机制"
+            summary={
+              settings.auto_retry_enabled
+                ? `已开启 · 最长等待上限 ${activeRetryCapLabel}`
+                : '默认关闭；开启后按 2 倍指数退避自动重新投递未完成离线任务'
+            }
+            icon={<RefreshCw className="w-4 h-4" />}
+            badge={
+              patchingField === 'auto_retry_enabled' ? (
+                <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
+                  <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
+                  保存中…
+                </span>
+              ) : (
+                <span
+                  className="text-xs font-medium px-2 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: settings.auto_retry_enabled
+                      ? 'var(--success-soft)'
+                      : 'var(--bg-subtle)',
+                    color: settings.auto_retry_enabled
+                      ? 'var(--success)'
+                      : 'var(--text-secondary)',
+                    border: `1px solid ${
+                      settings.auto_retry_enabled
+                        ? 'var(--success-border)'
+                        : 'var(--border-subtle)'
+                    }`,
+                  }}
+                >
+                  {settings.auto_retry_enabled ? '已开启' : '已关闭'}
+                </span>
+              )
+            }
+            headerRight={
               <EmeraldSwitch
                 checked={Boolean(settings.auto_retry_enabled)}
                 disabled={patchingField !== null}
@@ -770,174 +1298,164 @@ export default function SettingsPage({
                 }
                 ariaLabel="切换自动重试机制"
               />
-            </div>
-
-            {showRetryGuide && settings.auto_retry_enabled && (
-              <div
-                className="rounded-lg p-3.5 text-xs space-y-1.5"
-                style={{
-                  backgroundColor: 'var(--accent-soft)',
-                  border: '1px solid var(--accent-border)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent-ink)' }}>
-                  <Info className="w-3.5 h-3.5 shrink-0" />
-                  自动重试使用说明
-                </div>
-                <ol
-                  className="list-decimal list-inside space-y-1 leading-relaxed"
-                  style={{ color: 'var(--text-secondary)' }}
+            }
+            defaultOpen={true}
+          >
+            <div className="space-y-4">
+              {showRetryGuide && settings.auto_retry_enabled && (
+                <div
+                  className="rounded-lg p-3.5 text-xs space-y-1.5"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    border: '1px solid var(--accent-border)',
+                    color: 'var(--text-primary)',
+                  }}
                 >
-                  <li>
-                    <strong style={{ color: 'var(--text-primary)' }}>触发条件</strong>
-                    ：离线任务在对话内超时，或连续 10 分钟无进度变化时，会自动转入后台重试队列。
-                  </li>
-                  <li>
-                    <strong style={{ color: 'var(--text-primary)' }}>2 倍指数退避</strong>
-                    ：每轮自动重新向 115 提交未完成的磁力，本轮等待时间是上一轮的 2 倍，尽量减少接口调用频率。
-                  </li>
-                  <li>
-                    <strong style={{ color: 'var(--text-primary)' }}>当前最长等待上限</strong>：
-                    <strong className="tabular-nums" style={{ color: 'var(--text-primary)' }}>
-                      {activeRetryCapLabel}
-                    </strong>
-                    {settings.retry_attempt_count ? `（共 ${settings.retry_attempt_count} 次尝试）` : ''}
-                  </li>
-                  <li>
-                    <strong style={{ color: 'var(--text-primary)' }}>随时管理</strong>
-                    ：可在「任务队列 → 待重试」查看尝试次数与下次重试时间，也可随时手动点击「立即重试」或关闭开关。
-                  </li>
-                </ol>
-              </div>
-            )}
+                  <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent-ink)' }}>
+                    <Info className="w-3.5 h-3.5 shrink-0" />
+                    自动重试使用说明
+                  </div>
+                  <ol
+                    className="list-decimal list-inside space-y-1 leading-relaxed"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <li>
+                      <strong style={{ color: 'var(--text-primary)' }}>触发条件</strong>
+                      ：离线任务在对话内超时，或连续 10 分钟无进度变化时，会自动转入后台重试队列。
+                    </li>
+                    <li>
+                      <strong style={{ color: 'var(--text-primary)' }}>2 倍指数退避</strong>
+                      ：每轮自动重新向 115 提交未完成的磁力，本轮等待时间是上一轮的 2 倍，尽量减少接口调用频率。
+                    </li>
+                    <li>
+                      <strong style={{ color: 'var(--text-primary)' }}>当前最长等待上限</strong>：
+                      <strong className="tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                        {activeRetryCapLabel}
+                      </strong>
+                      {settings.retry_attempt_count ? `（共 ${settings.retry_attempt_count} 次尝试）` : ''}
+                    </li>
+                    <li>
+                      <strong style={{ color: 'var(--text-primary)' }}>随时管理</strong>
+                      ：可在「任务队列 → 待重试」查看尝试次数与下次重试时间，也可随时手动点击「立即重试」或关闭开关。
+                    </li>
+                  </ol>
+                </div>
+              )}
 
-            <div
-              data-setting-id="retry-max-wait"
-              className="scroll-mt-28 pt-3.5 space-y-2.5"
-              style={{ borderTop: '1px solid var(--border-subtle)' }}
-            >
-              <LockedControlGuard
-                locked={!settings.auto_retry_enabled}
-                reason="自动重试机制当前处于关闭状态，等待上限暂不生效；开启上方总开关后可选择退避档位。"
-                actionLabel="开启自动重试"
-                onAction={() =>
-                  void patchQuick(
-                    'auto_retry_enabled',
-                    { auto_retry_enabled: true },
-                    '已开启自动重试机制',
-                  )
-                }
+              <div
+                data-setting-id="retry-max-wait"
+                className="scroll-mt-28 pt-3.5 space-y-2.5"
+                style={{ borderTop: '1px solid var(--border-subtle)' }}
               >
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                      最长等待上限（每次间隔翻倍，达到上限后自动标记为已失败）
-                    </span>
-                    {patchingField === 'retry_max_wait_hours' && (
-                      <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
-                        <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
-                        保存中…
+                <LockedControlGuard
+                  locked={!settings.auto_retry_enabled}
+                  reason="自动重试机制当前处于关闭状态，等待上限暂不生效；开启上方总开关后可选择退避档位。"
+                  actionLabel="开启自动重试"
+                  onAction={() =>
+                    void patchQuick(
+                      'auto_retry_enabled',
+                      { auto_retry_enabled: true },
+                      '已开启自动重试机制',
+                    )
+                  }
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                        最长等待上限（每次间隔翻倍，达到上限后自动标记为已失败）
                       </span>
+                      {patchingField === 'retry_max_wait_hours' && (
+                        <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
+                          <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
+                          保存中…
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(settings.retry_cap_options || []).map((opt) => {
+                        const active = settings.retry_max_wait_hours === opt.hours
+                        return (
+                          <button
+                            key={opt.hours}
+                            type="button"
+                            disabled={patchingField !== null}
+                            onClick={() =>
+                              void patchQuick(
+                                'retry_max_wait_hours',
+                                { retry_max_wait_hours: opt.hours },
+                                `重试上限已改为 ${opt.label}`,
+                              )
+                            }
+                            className="h-8 px-3 rounded-lg text-xs font-medium transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-50"
+                            style={{
+                              backgroundColor: active ? 'var(--accent-solid)' : 'var(--bg-subtle)',
+                              color: active ? 'var(--accent-solid-fg)' : 'var(--text-primary)',
+                              border: `1px solid ${active ? 'var(--accent-solid)' : 'var(--border-control)'}`,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    {retryWaitSegments.length > 0 && (
+                      <div
+                        className="rounded-lg px-3 py-2 text-xs font-mono tabular-nums flex flex-wrap items-center gap-x-1 gap-y-0.5"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          border: '1px solid var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <span className="whitespace-nowrap">
+                          退避序列（共 {settings.retry_attempt_count} 次）：
+                        </span>
+                        {retryWaitSegments.map((seg, idx) => (
+                          <React.Fragment key={`chain-${seg}-${idx}`}>
+                            {idx > 0 && (
+                              <ArrowRight
+                                className="w-3 h-3 shrink-0"
+                                style={{ color: 'var(--text-muted)' }}
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="whitespace-nowrap">{seg}</span>
+                          </React.Fragment>
+                        ))}
+                      </div>
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(settings.retry_cap_options || []).map((opt) => {
-                      const active = settings.retry_max_wait_hours === opt.hours
-                      return (
-                        <button
-                          key={opt.hours}
-                          type="button"
-                          disabled={patchingField !== null}
-                          onClick={() =>
-                            void patchQuick(
-                              'retry_max_wait_hours',
-                              { retry_max_wait_hours: opt.hours },
-                              `重试上限已改为 ${opt.label}`,
-                            )
-                          }
-                          className="h-8 px-3 rounded-lg text-xs font-medium transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-50"
-                          style={{
-                            backgroundColor: active ? 'var(--accent-solid)' : 'var(--bg-subtle)',
-                            color: active ? 'var(--accent-solid-fg)' : 'var(--text-primary)',
-                            border: `1px solid ${active ? 'var(--accent-solid)' : 'var(--border-control)'}`,
-                          }}
-                        >
-                          {opt.label}
-                        </button>
-                      )
-                    })}
-                  </div>
-                  {retryWaitSegments.length > 0 && (
-                    <div
-                      className="rounded-lg px-3 py-2 text-xs font-mono tabular-nums flex flex-wrap items-center gap-x-1 gap-y-0.5"
-                      style={{
-                        backgroundColor: 'var(--bg-subtle)',
-                        border: '1px solid var(--border-subtle)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      <span className="whitespace-nowrap">
-                        退避序列（共 {settings.retry_attempt_count} 次）：
-                      </span>
-                      {retryWaitSegments.map((seg, idx) => (
-                        <React.Fragment key={`chain-${seg}-${idx}`}>
-                          {idx > 0 && (
-                            <span className="whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
-                              →
-                            </span>
-                          )}
-                          <span className="whitespace-nowrap">{seg}</span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </LockedControlGuard>
-            </div>
-          </section>
-
-          <section data-setting-id="notify-tg" className="scroll-mt-28 em-panel rounded-xl space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div className="space-y-1.5 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Web / API 下载完成同步通知 Telegram
-                  </h2>
-                  <span
-                    className="text-xs font-medium px-2 py-0.5 rounded-full"
-                    style={{
-                      backgroundColor: tgBadge.bg,
-                      color: tgBadge.fg,
-                      border: `1px solid ${tgBadge.border}`,
-                    }}
-                  >
-                    TG Bot：{tgBadge.text}
-                  </span>
-                  {patchingField === 'notify_tg_on_web_download' && (
-                    <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
-                      <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
-                      保存中…
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                  开启后，从 Web 面板或 REST API 投递的下载任务完成时会向 Telegram 推送汇总消息（需先在「核心凭证」启用并配置 TG Bot）。
-                </p>
-                {tgState !== 'running' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSectionChange('core')
-                      scrollToSettingAnchor('tg-bot')
-                    }}
-                    className="text-xs font-medium hover:underline inline-flex items-center gap-1"
-                    style={{ color: 'var(--accent-ink)' }}
-                  >
-                    前往核心凭证检查或启用 Telegram Bot →
-                  </button>
-                )}
+                </LockedControlGuard>
               </div>
+            </div>
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            settingId="notify-tg"
+            scrollMarginClassName="scroll-mt-28"
+            title="Web / API 下载完成同步通知 Telegram"
+            summary="开启后，从 Web 面板或 REST API 投递的下载任务完成时会向 Telegram 推送汇总消息"
+            icon={<Send className="w-4 h-4" />}
+            badge={
+              patchingField === 'notify_tg_on_web_download' ? (
+                <span className="inline-flex items-center gap-1 text-xs" style={{ color: 'var(--accent)' }}>
+                  <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
+                  保存中…
+                </span>
+              ) : (
+                <span
+                  className="text-xs font-medium px-2 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: tgBadge.bg,
+                    color: tgBadge.fg,
+                    border: `1px solid ${tgBadge.border}`,
+                  }}
+                >
+                  TG Bot：{tgBadge.text}
+                </span>
+              )
+            }
+            headerRight={
               <EmeraldSwitch
                 checked={Boolean(settings.notify_tg_on_web_download)}
                 disabled={patchingField !== null}
@@ -950,53 +1468,71 @@ export default function SettingsPage({
                 }
                 ariaLabel="切换 Telegram 同步通知"
               />
-            </div>
+            }
+            defaultOpen={true}
+          >
+            <div className="space-y-4">
+              {tgState !== 'running' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSectionChange('core')
+                    scrollToSettingAnchor('tg-bot')
+                  }}
+                  className="text-xs font-medium hover:underline inline-flex items-center gap-1"
+                  style={{ color: 'var(--accent-ink)' }}
+                >
+                  <span>前往核心凭证检查或启用 Telegram Bot</span>
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                </button>
+              )}
 
-            <div
-              data-setting-id="default-save-path"
-              className="scroll-mt-28 pt-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
-              style={{ borderTop: '1px solid var(--border-subtle)' }}
-            >
-              <div className="min-w-0 truncate" style={{ color: 'var(--text-secondary)' }}>
-                当前记忆默认目录：
-                <code className="font-mono font-medium ml-1" style={{ color: 'var(--accent-ink)' }}>
-                  {settings.default_save_path
-                    ? privacyMode
-                      ? maskPath(settings.default_save_path)
-                      : settings.default_save_path
-                    : '未设置'}
-                </code>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={resettingPath}
-                  onClick={() => void handleResetDefaultPath()}
-                  className="em-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
-                >
-                  {resettingPath ? (
-                    <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : (
-                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span>{resettingPath ? '重置中…' : '重置默认目录'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={reloadingCfg}
-                  onClick={() => void handleReloadConfig()}
-                  className="em-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
-                >
-                  <RefreshCw
-                    data-loading-spinner={reloadingCfg ? 'true' : undefined}
-                    className={`w-3.5 h-3.5 shrink-0 ${reloadingCfg ? 'animate-spin' : ''}`}
-                    style={{ color: 'var(--accent)' }}
-                  />
-                  <span>{reloadingCfg ? '重载中…' : '重载磁盘配置'}</span>
-                </button>
+              <div
+                data-setting-id="default-save-path"
+                className="scroll-mt-28 pt-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                style={{ borderTop: '1px solid var(--border-subtle)' }}
+              >
+                <div className="min-w-0 truncate" style={{ color: 'var(--text-secondary)' }}>
+                  当前记忆默认目录：
+                  <code className="font-mono font-medium ml-1" style={{ color: 'var(--accent-ink)' }}>
+                    {settings.default_save_path
+                      ? privacyMode
+                        ? maskPath(settings.default_save_path)
+                        : settings.default_save_path
+                      : '未设置'}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={resettingPath}
+                    onClick={() => void handleResetDefaultPath()}
+                    className="em-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+                  >
+                    {resettingPath ? (
+                      <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{resettingPath ? '重置中…' : '重置默认目录'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reloadingCfg}
+                    onClick={() => void handleReloadConfig()}
+                    className="em-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+                  >
+                    <RefreshCw
+                      data-loading-spinner={reloadingCfg ? 'true' : undefined}
+                      className={`w-3.5 h-3.5 shrink-0 ${reloadingCfg ? 'animate-spin' : ''}`}
+                      style={{ color: 'var(--accent)' }}
+                    />
+                    <span>{reloadingCfg ? '重载中…' : '重载磁盘配置'}</span>
+                  </button>
+                </div>
               </div>
             </div>
-          </section>
+          </CollapsiblePanel>
         </div>
       )}
 
@@ -1028,122 +1564,135 @@ export default function SettingsPage({
 
           {cfg && (
             <>
-              <section data-setting-id="tg-bot" className="scroll-mt-28 em-panel rounded-xl space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Send className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                    <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      Telegram 机器人
-                    </h2>
-                    <span
-                      className="text-xs font-medium px-2 py-0.5 rounded-full"
-                      style={{
-                        backgroundColor: tgBadge.bg,
-                        color: tgBadge.fg,
-                        border: `1px solid ${tgBadge.border}`,
-                      }}
-                    >
-                      {tgBadge.text}
-                    </span>
-                  </div>
-
-                  <ThemedCheckbox
-                    checked={Boolean(cfg.tg_enabled)}
-                    onChange={(next) => updateCfg((p) => ({ ...p, tg_enabled: next }))}
-                    label="启用 TG Bot（保存后生效）"
-                  />
-                </div>
-
-                {cfg.tg_status?.last_error && (
-                  <div
-                    role="alert"
-                    className="rounded-lg px-3.5 py-2.5 text-xs leading-relaxed"
+              <CollapsiblePanel
+                settingId="tg-bot"
+                scrollMarginClassName="scroll-mt-28"
+                title="Telegram 机器人"
+                summary="Bot Token、白名单用户 ID 与热重启控制"
+                icon={<Send className="w-4 h-4" />}
+                badge={
+                  <span
+                    className="text-xs font-medium px-2 py-0.5 rounded-full"
                     style={{
-                      backgroundColor: 'var(--danger-soft)',
-                      border: '1px solid var(--danger-border)',
-                      color: 'var(--danger)',
+                      backgroundColor: tgBadge.bg,
+                      color: tgBadge.fg,
+                      border: `1px solid ${tgBadge.border}`,
                     }}
                   >
-                    最近异常：{privacyMode ? maskText(cfg.tg_status.last_error) : cfg.tg_status.last_error}
+                    {tgBadge.text}
+                  </span>
+                }
+                defaultOpen={true}
+              >
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <ThemedCheckbox
+                      checked={Boolean(cfg.tg_enabled)}
+                      onChange={(next) => updateCfg((p) => ({ ...p, tg_enabled: next }))}
+                      label="启用 TG Bot（保存后生效）"
+                    />
                   </div>
-                )}
 
-                <LockedControlGuard
-                  locked={!cfg.tg_enabled}
-                  reason="Telegram 机器人当前已关闭（纯 Web 模式），Bot Token、白名单用户 ID 与热重启均已锁定。"
-                  actionLabel="启用 TG Bot"
-                  onAction={() => updateCfg((p) => ({ ...p, tg_enabled: true }))}
-                >
-                  <div className="space-y-3.5">
-                    <div className="space-y-1.5">
-                      <label htmlFor="em-cfg-bot-token" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                        Bot Token（向 Telegram 的 @BotFather 发送 /newbot 获取）
-                      </label>
-                      <input
-                        id="em-cfg-bot-token"
-                        type="text"
-                        value={privacyMode ? (cfg.bot_token ? '••••••••••••••••••••••••' : '') : (cfg.bot_token || '')}
-                        readOnly={privacyMode}
-                        onChange={(e) => {
-                          if (!privacyMode) updateCfg((p) => ({ ...p, bot_token: e.target.value }))
-                        }}
-                        placeholder="123456:ABC-DEF..."
-                        className="em-input h-9 px-3 text-base sm:text-xs font-mono"
-                      />
+                  {cfg.tg_status?.last_error && (
+                    <div
+                      role="alert"
+                      className="rounded-lg px-3.5 py-2.5 text-xs leading-relaxed"
+                      style={{
+                        backgroundColor: 'var(--danger-soft)',
+                        border: '1px solid var(--danger-border)',
+                        color: 'var(--danger)',
+                      }}
+                    >
+                      最近异常：
+                      {getPrivacySafeErrorMessage(
+                        cfg.tg_status.last_error,
+                        'Telegram 服务运行异常，请检查网络或配置',
+                        privacyMode,
+                      )}
                     </div>
+                  )}
 
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                        允许使用的 TG 用户 ID（按回车、逗号或粘贴自动拆分，向 @userinfobot 查看数字 ID）
-                      </label>
-                      <TagChipInput
-                        values={allowedUserIds}
-                        onChange={(next) => {
-                          setAllowedUserIds(next)
-                          setDirty(true)
-                        }}
-                        ariaLabel="允许的 TG 用户 ID"
-                        placeholder="输入纯数字 User ID 后回车"
-                        validate={(tok) => (/^-?\d+$/.test(tok) ? null : '须为数字 ID')}
-                        formatDisplay={(tok) => (privacyMode ? maskUid(tok) : tok)}
-                        readOnly={privacyMode}
-                      />
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                        {dirty
-                          ? '检测到未保存修改，点击右侧将先保存 config.yaml 再热重启 Bot。'
-                          : '修改 Token 或网络波动后可随时热重启 Bot，无需重启整个容器。'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleRestartTg()}
-                        disabled={restartingTg || savingCfg}
-                        className="em-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
-                      >
-                        <RefreshCw
-                          data-loading-spinner={restartingTg || savingCfg ? 'true' : undefined}
-                          className={`w-3.5 h-3.5 shrink-0 ${restartingTg || savingCfg ? 'animate-spin' : ''}`}
-                          style={{ color: 'var(--accent)' }}
+                  <LockedControlGuard
+                    locked={!cfg.tg_enabled}
+                    reason="Telegram 机器人当前已关闭（纯 Web 模式），Bot Token、白名单用户 ID 与热重启均已锁定。"
+                    actionLabel="启用 TG Bot"
+                    onAction={() => updateCfg((p) => ({ ...p, tg_enabled: true }))}
+                  >
+                    <div className="space-y-3.5">
+                      <div className="space-y-1.5">
+                        <label htmlFor="em-cfg-bot-token" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          Bot Token（向 Telegram 的 @BotFather 发送 /newbot 获取）
+                        </label>
+                        <input
+                          id="em-cfg-bot-token"
+                          type="text"
+                          value={privacyMode ? (cfg.bot_token ? '••••••••••••••••••••••••' : '') : (cfg.bot_token || '')}
+                          readOnly={privacyMode}
+                          onChange={(e) => {
+                            if (!privacyMode) updateCfg((p) => ({ ...p, bot_token: e.target.value }))
+                          }}
+                          placeholder="123456:ABC-DEF..."
+                          className="em-input h-9 px-3 text-base sm:text-xs font-mono"
                         />
-                        <span>
-                          {restartingTg
-                            ? '热重启中…'
-                            : dirty
-                            ? '保存并热重启'
-                            : '热重启 Bot'}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                </LockedControlGuard>
-              </section>
+                      </div>
 
-              <section data-setting-id="app-id-115" className="scroll-mt-28 em-panel rounded-xl space-y-3.5">
-                <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  115 开放平台与默认路径
-                </h2>
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          允许使用的 TG 用户 ID（按回车、逗号或粘贴自动拆分，向 @userinfobot 查看数字 ID）
+                        </label>
+                        <TagChipInput
+                          values={allowedUserIds}
+                          onChange={(next) => {
+                            setAllowedUserIds(next)
+                            setDirty(true)
+                          }}
+                          ariaLabel="允许的 TG 用户 ID"
+                          placeholder="输入纯数字 User ID 后回车"
+                          validate={(tok) => (/^-?\d+$/.test(tok) ? null : '须为数字 ID')}
+                          formatDisplay={(tok) => (privacyMode ? maskUid(tok) : tok)}
+                          readOnly={privacyMode}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                          {dirty
+                            ? '检测到未保存修改，点击右侧将先保存 config.yaml 再热重启 Bot。'
+                            : '修改 Token 或网络波动后可随时热重启 Bot，无需重启整个容器。'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRestartTg()}
+                          disabled={restartingTg || savingCfg}
+                          className="em-btn-secondary h-8 min-w-[116px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+                        >
+                          <RefreshCw
+                            data-loading-spinner={restartingTg || savingCfg ? 'true' : undefined}
+                            className={`w-3.5 h-3.5 shrink-0 ${restartingTg || savingCfg ? 'animate-spin' : ''}`}
+                            style={{ color: 'var(--accent)' }}
+                          />
+                          <span>
+                            {restartingTg
+                              ? '热重启中…'
+                              : dirty
+                              ? '保存并热重启'
+                              : '热重启 Bot'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </LockedControlGuard>
+                </div>
+              </CollapsiblePanel>
+
+              <CollapsiblePanel
+                settingId="app-id-115"
+                scrollMarginClassName="scroll-mt-28"
+                title="115 开放平台与默认路径"
+                summary="配置 open.115.com AppID 与默认下载根目录"
+                icon={<Key className="w-4 h-4" />}
+                defaultOpen={true}
+              >
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div className="space-y-1.5">
                     <label htmlFor="em-cfg-appid" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -1184,15 +1733,18 @@ export default function SettingsPage({
                     </p>
                   </div>
                 </div>
-              </section>
+              </CollapsiblePanel>
             </>
           )}
 
           {/* 115 Cloud Online Extract Optional Cookie & QR Channel */}
-          <CloudExtractCookieCard />
+          <CloudExtractCookieCard onConfigUpdated={handleSyncCloudExtractBaseline} />
 
           {/* MCP Service Integration & Policy Management Panel */}
-          <McpSettingsCard scrollMarginClassName="scroll-mt-28" />
+          <McpSettingsCard
+            scrollMarginClassName="scroll-mt-28"
+            onMcpUpdated={handleSyncMcpBaseline}
+          />
 
           {cfg && (
             <>
@@ -1253,146 +1805,149 @@ export default function SettingsPage({
               </CollapsiblePanel>
 
               {/* Category Folder Editor (Explicit column headers & >=12px helper text) */}
-              <section data-setting-id="category-folder" className="scroll-mt-28 em-panel rounded-xl space-y-3.5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
-                      <Folder className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                      分类下载目录配置
-                    </h2>
+              <CollapsiblePanel
+                settingId="category-folder"
+                scrollMarginClassName="scroll-mt-28"
+                title="分类下载目录配置"
+                summary={`已配置 ${categories.length} 个分类 · 同步用于快捷目录与 Telegram 按钮`}
+                icon={<Folder className="w-4 h-4" />}
+                defaultOpen={false}
+              >
+                <div className="space-y-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
                     <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                       此处定义的分类与子目录将同步显示在「总览快捷目录」「添加下载单选卡」及 Telegram 机器人按钮中。
                     </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={addCategory}
-                    className="em-btn-secondary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1 shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                    新增分类
-                  </button>
-                </div>
-
-                {categories.length === 0 ? (
-                  <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                    暂无分类目录，点击右上角「新增分类」添加常用影视/剧集/资料路径映射
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {/* Explicit Column Headers */}
-                    <div
-                      className="hidden sm:grid sm:grid-cols-[1fr_116px_112px] gap-2 px-1 text-xs font-medium"
-                      style={{ color: 'var(--text-secondary)' }}
+                    <button
+                      type="button"
+                      onClick={addCategory}
+                      className="em-btn-secondary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1 shrink-0"
                     >
-                      <span>分类显示名（前端与 TG 按钮文案）</span>
-                      <span>唯一标识</span>
-                      <span className="text-right">操作</span>
-                    </div>
-
-                    <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-                      {categories.map((cat, cIdx) => (
-                        <div
-                          key={cIdx}
-                          className="py-3.5 first:pt-1 last:pb-1 space-y-2.5"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          <div className="flex flex-wrap sm:grid sm:grid-cols-[1fr_116px_112px] items-center gap-2">
-                            <input
-                              type="text"
-                              aria-label={`分类 ${cIdx + 1} 显示名`}
-                              value={privacyMode ? maskAccount(cat.display_name) : (cat.display_name || '')}
-                              readOnly={privacyMode}
-                              onChange={(e) => {
-                                if (!privacyMode) updateCatField(cIdx, 'display_name', e.target.value)
-                              }}
-                              placeholder="例如：电影"
-                              className="em-input flex-1 min-w-[140px] h-8 px-2.5 text-base sm:text-xs font-medium"
-                            />
-                            <input
-                              type="text"
-                              aria-label={`分类 ${cIdx + 1} 标识`}
-                              value={privacyMode ? maskAccount(cat.name) : (cat.name || '')}
-                              readOnly={privacyMode}
-                              onChange={(e) => {
-                                if (!privacyMode) updateCatField(cIdx, 'name', e.target.value)
-                              }}
-                              placeholder="movies"
-                              className="em-input !w-28 sm:!w-full h-8 px-2.5 text-base sm:text-xs font-mono"
-                            />
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => addSubPath(cIdx)}
-                                className="em-btn-secondary h-8 px-2.5 rounded-lg text-xs whitespace-nowrap"
-                              >
-                                + 子目录
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => removeCategory(cIdx)}
-                                className="em-btn-danger h-8 w-8 rounded-lg inline-flex items-center justify-center shrink-0"
-                                title="删除分类"
-                                aria-label="删除分类"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-
-                          {(cat.path_map || []).length > 0 && (
-                            <div className="space-y-2 pl-4">
-                              <div
-                                className="hidden sm:grid sm:grid-cols-[144px_1fr_32px] gap-2 text-xs"
-                                style={{ color: 'var(--text-muted)' }}
-                              >
-                                <span>子目录名称</span>
-                                <span>115 网盘绝对路径</span>
-                                <span />
-                              </div>
-                              {(cat.path_map || []).map((pm, pIdx) => (
-                                <div key={pIdx} className="flex sm:grid sm:grid-cols-[144px_1fr_32px] items-center gap-2">
-                                  <input
-                                    type="text"
-                                    aria-label={`子目录 ${pIdx + 1} 名称`}
-                                    value={privacyMode ? maskAccount(pm.name) : (pm.name || '')}
-                                    readOnly={privacyMode}
-                                    onChange={(e) => {
-                                      if (!privacyMode) updateSubPath(cIdx, pIdx, 'name', e.target.value)
-                                    }}
-                                    placeholder="外语电影"
-                                    className="em-input !w-28 sm:!w-full h-8 px-2.5 text-base sm:text-xs"
-                                  />
-                                  <input
-                                    type="text"
-                                    aria-label={`子目录 ${pIdx + 1} 115 路径`}
-                                    value={privacyMode ? maskPath(pm.path) : (pm.path || '')}
-                                    readOnly={privacyMode}
-                                    onChange={(e) => {
-                                      if (!privacyMode) updateSubPath(cIdx, pIdx, 'path', e.target.value)
-                                    }}
-                                    placeholder="/影视/电影/外语电影"
-                                    className="em-input flex-1 h-8 px-2.5 text-base sm:text-xs font-mono"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => removeSubPath(cIdx, pIdx)}
-                                    className="em-btn-ghost h-8 w-8 rounded-lg inline-flex items-center justify-center shrink-0"
-                                    title="删除子目录"
-                                    aria-label="删除子目录"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
+                      <Plus className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                      新增分类
+                    </button>
                   </div>
-                )}
-              </section>
+
+                  {categories.length === 0 ? (
+                    <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      暂无分类目录，点击右上角「新增分类」添加常用影视/剧集/资料路径映射
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {/* Explicit Column Headers */}
+                      <div
+                        className="hidden sm:grid sm:grid-cols-[1fr_116px_112px] gap-2 px-1 text-xs font-medium"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <span>分类显示名（前端与 TG 按钮文案）</span>
+                        <span>唯一标识</span>
+                        <span className="text-right">操作</span>
+                      </div>
+
+                      <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                        {categories.map((cat, cIdx) => (
+                          <div
+                            key={cIdx}
+                            className="py-3.5 first:pt-1 last:pb-1 space-y-2.5"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            <div className="flex flex-wrap sm:grid sm:grid-cols-[1fr_116px_112px] items-center gap-2">
+                              <input
+                                type="text"
+                                aria-label={`分类 ${cIdx + 1} 显示名`}
+                                value={privacyMode ? maskAccount(cat.display_name) : (cat.display_name || '')}
+                                readOnly={privacyMode}
+                                onChange={(e) => {
+                                  if (!privacyMode) updateCatField(cIdx, 'display_name', e.target.value)
+                                }}
+                                placeholder="例如：电影"
+                                className="em-input flex-1 min-w-[140px] h-8 px-2.5 text-base sm:text-xs font-medium"
+                              />
+                              <input
+                                type="text"
+                                aria-label={`分类 ${cIdx + 1} 标识`}
+                                value={privacyMode ? maskAccount(cat.name) : (cat.name || '')}
+                                readOnly={privacyMode}
+                                onChange={(e) => {
+                                  if (!privacyMode) updateCatField(cIdx, 'name', e.target.value)
+                                }}
+                                placeholder="movies"
+                                className="em-input !w-28 sm:!w-full h-8 px-2.5 text-base sm:text-xs font-mono"
+                              />
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => addSubPath(cIdx)}
+                                  className="em-btn-secondary h-8 px-2.5 rounded-lg text-xs whitespace-nowrap"
+                                >
+                                  + 子目录
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeCategory(cIdx)}
+                                  className="em-btn-danger h-8 w-8 rounded-lg inline-flex items-center justify-center shrink-0"
+                                  title="删除分类"
+                                  aria-label="删除分类"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {(cat.path_map || []).length > 0 && (
+                              <div className="space-y-2 pl-4">
+                                <div
+                                  className="hidden sm:grid sm:grid-cols-[144px_1fr_32px] gap-2 text-xs"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  <span>子目录名称</span>
+                                  <span>115 网盘绝对路径</span>
+                                  <span />
+                                </div>
+                                {(cat.path_map || []).map((pm, pIdx) => (
+                                  <div key={pIdx} className="flex sm:grid sm:grid-cols-[144px_1fr_32px] items-center gap-2">
+                                    <input
+                                      type="text"
+                                      aria-label={`子目录 ${pIdx + 1} 名称`}
+                                      value={privacyMode ? maskAccount(pm.name) : (pm.name || '')}
+                                      readOnly={privacyMode}
+                                      onChange={(e) => {
+                                        if (!privacyMode) updateSubPath(cIdx, pIdx, 'name', e.target.value)
+                                      }}
+                                      placeholder="外语电影"
+                                      className="em-input !w-28 sm:!w-full h-8 px-2.5 text-base sm:text-xs"
+                                    />
+                                    <input
+                                      type="text"
+                                      aria-label={`子目录 ${pIdx + 1} 115 路径`}
+                                      value={privacyMode ? maskPath(pm.path) : (pm.path || '')}
+                                      readOnly={privacyMode}
+                                      onChange={(e) => {
+                                        if (!privacyMode) updateSubPath(cIdx, pIdx, 'path', e.target.value)
+                                      }}
+                                      placeholder="/影视/电影/外语电影"
+                                      className="em-input flex-1 h-8 px-2.5 text-base sm:text-xs font-mono"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => removeSubPath(cIdx, pIdx)}
+                                      className="em-btn-ghost h-8 w-8 rounded-lg inline-flex items-center justify-center shrink-0"
+                                      title="删除子目录"
+                                      aria-label="删除子目录"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </CollapsiblePanel>
             </>
           )}
         </div>
@@ -1424,11 +1979,14 @@ export default function SettingsPage({
             </div>
           )}
 
-          <section data-setting-id="clean-policy" className="scroll-mt-28 em-panel rounded-xl space-y-4">
-            <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-              垃圾文件清理与日志级别
-            </h2>
-
+          <CollapsiblePanel
+            settingId="clean-policy"
+            scrollMarginClassName="scroll-mt-28"
+            title="垃圾文件清理与日志级别"
+            summary={`清理：${cfg.clean_policy?.switch === 'off' ? '已关闭' : `开启（< ${cfg.clean_policy?.less_than || '400M'}）`} · 日志级别：${cfg.log_level || 'info'}`}
+            icon={<Trash2 className="w-4 h-4" />}
+            defaultOpen={true}
+          >
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
@@ -1545,7 +2103,7 @@ export default function SettingsPage({
                 />
               </div>
             </div>
-          </section>
+          </CollapsiblePanel>
 
           <CollapsiblePanel
             settingId="debounce-params"
@@ -1609,112 +2167,119 @@ export default function SettingsPage({
           </CollapsiblePanel>
 
           {/* STRM Softlink Section (Genuinely Locked when create_strm is OFF) */}
-          <section data-setting-id="strm-emby" className="scroll-mt-28 em-panel rounded-xl space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="space-y-0.5">
-                <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  STRM 软链生成
-                </h2>
+          <CollapsiblePanel
+            settingId="strm-emby"
+            scrollMarginClassName="scroll-mt-28"
+            title="STRM 软链生成"
+            summary={`状态：${cfg.create_strm ? '已开启' : '未开启'} · 配合 CloudDrive2 挂载输出 .strm 媒体索引`}
+            icon={<SlidersHorizontal className="w-4 h-4" />}
+            defaultOpen={false}
+          >
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                   配合 CloudDrive2 等网盘挂载工具，在离线下载完成后自动于本地输出 .strm 媒体索引文件。
                 </p>
+                <ThemedCheckbox
+                  checked={Boolean(cfg.create_strm)}
+                  onChange={(next) => updateCfg((p) => ({ ...p, create_strm: next }))}
+                  label="下载完成后生成 .strm"
+                />
               </div>
-              <ThemedCheckbox
-                checked={Boolean(cfg.create_strm)}
-                onChange={(next) => updateCfg((p) => ({ ...p, create_strm: next }))}
-                label="下载完成后生成 .strm"
-              />
-            </div>
 
-            <LockedControlGuard
-              locked={!cfg.create_strm}
-              reason="未开启生成 .strm 软链，CD2 挂载根目录与 STRM 输出目录暂不生效；勾选上方开关后可配置。"
-              actionLabel="开启 .strm 生成"
-              onAction={() => updateCfg((p) => ({ ...p, create_strm: true }))}
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div className="space-y-1.5">
-                  <label htmlFor="em-cfg-mount-root" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    CD2 挂载根目录 (mount_root)
-                  </label>
-                  <input
-                    id="em-cfg-mount-root"
-                    type="text"
-                    value={privacyMode ? maskPath(cfg.mount_root) : (cfg.mount_root || '')}
-                    readOnly={privacyMode}
-                    onChange={(e) => {
-                      if (!privacyMode) updateCfg((p) => ({ ...p, mount_root: e.target.value }))
-                    }}
-                    placeholder="/mnt/cd2/115"
-                    className="em-input h-9 px-3 text-base sm:text-xs font-mono"
-                  />
+              <LockedControlGuard
+                locked={!cfg.create_strm}
+                reason="未开启生成 .strm 软链，CD2 挂载根目录与 STRM 输出目录暂不生效；勾选上方开关后可配置。"
+                actionLabel="开启 .strm 生成"
+                onAction={() => updateCfg((p) => ({ ...p, create_strm: true }))}
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="space-y-1.5">
+                    <label htmlFor="em-cfg-mount-root" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                      CD2 挂载根目录 (mount_root)
+                    </label>
+                    <input
+                      id="em-cfg-mount-root"
+                      type="text"
+                      value={privacyMode ? maskPath(cfg.mount_root) : (cfg.mount_root || '')}
+                      readOnly={privacyMode}
+                      onChange={(e) => {
+                        if (!privacyMode) updateCfg((p) => ({ ...p, mount_root: e.target.value }))
+                      }}
+                      placeholder="/mnt/cd2/115"
+                      className="em-input h-9 px-3 text-base sm:text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="em-cfg-strm-root" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                      STRM 输出根目录 (strm_root)
+                    </label>
+                    <input
+                      id="em-cfg-strm-root"
+                      type="text"
+                      value={privacyMode ? maskPath(cfg.strm_root) : (cfg.strm_root || '')}
+                      readOnly={privacyMode}
+                      onChange={(e) => {
+                        if (!privacyMode) updateCfg((p) => ({ ...p, strm_root: e.target.value }))
+                      }}
+                      placeholder="/media/strm"
+                      className="em-input h-9 px-3 text-base sm:text-xs font-mono"
+                    />
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="em-cfg-strm-root" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    STRM 输出根目录 (strm_root)
-                  </label>
-                  <input
-                    id="em-cfg-strm-root"
-                    type="text"
-                    value={privacyMode ? maskPath(cfg.strm_root) : (cfg.strm_root || '')}
-                    readOnly={privacyMode}
-                    onChange={(e) => {
-                      if (!privacyMode) updateCfg((p) => ({ ...p, strm_root: e.target.value }))
-                    }}
-                    placeholder="/media/strm"
-                    className="em-input h-9 px-3 text-base sm:text-xs font-mono"
-                  />
-                </div>
-              </div>
-            </LockedControlGuard>
-          </section>
+              </LockedControlGuard>
+            </div>
+          </CollapsiblePanel>
 
           {/* Independent Emby Refresh Notification Section (Decoupled from create_strm) */}
-          <section data-setting-id="emby-notify" className="scroll-mt-28 em-panel rounded-xl space-y-3.5">
-            <div className="space-y-0.5">
-              <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
-                <Tv className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                Emby 媒体库刷新通知
-              </h2>
+          <CollapsiblePanel
+            settingId="emby-notify"
+            scrollMarginClassName="scroll-mt-28"
+            title="Emby 媒体库刷新通知"
+            summary={cfg.emby_server ? '已配置 Emby 局部扫库推送（独立于 STRM）' : '未配置 · 独立于 STRM 开关，填写地址与 API Key 即可生效'}
+            icon={<Tv className="w-4 h-4" />}
+            defaultOpen={false}
+          >
+            <div className="space-y-3.5">
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                 独立于 STRM 开关：只要填写下方服务器地址与 API Key，离线任务入库后即自动通知 Emby 扫描新媒体（留空则不推送）。
               </p>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div className="space-y-1.5">
-                <label htmlFor="em-cfg-emby-server" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Emby 服务器地址
-                </label>
-                <input
-                  id="em-cfg-emby-server"
-                  type="text"
-                  value={privacyMode ? maskPath(cfg.emby_server) : (cfg.emby_server || '')}
-                  readOnly={privacyMode}
-                  onChange={(e) => {
-                    if (!privacyMode) updateCfg((p) => ({ ...p, emby_server: e.target.value }))
-                  }}
-                  placeholder="http://emby:8096"
-                  className="em-input h-9 px-3 text-base sm:text-xs font-mono"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="em-cfg-emby-server" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Emby 服务器地址
+                  </label>
+                  <input
+                    id="em-cfg-emby-server"
+                    type="text"
+                    value={privacyMode ? maskPath(cfg.emby_server) : (cfg.emby_server || '')}
+                    readOnly={privacyMode}
+                    onChange={(e) => {
+                      if (!privacyMode) updateCfg((p) => ({ ...p, emby_server: e.target.value }))
+                    }}
+                    placeholder="http://emby:8096"
+                    className="em-input h-9 px-3 text-base sm:text-xs font-mono"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="em-cfg-emby-key" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    Emby API Key
+                  </label>
+                  <input
+                    id="em-cfg-emby-key"
+                    type="text"
+                    value={privacyMode ? (cfg.emby_api_key ? '••••••••••••••••' : '') : (cfg.emby_api_key || '')}
+                    readOnly={privacyMode}
+                    onChange={(e) => {
+                      if (!privacyMode) updateCfg((p) => ({ ...p, emby_api_key: e.target.value }))
+                    }}
+                    placeholder="在 Emby 后台 API 密钥中生成"
+                    className="em-input h-9 px-3 text-base sm:text-xs font-mono"
+                  />
+                </div>
               </div>
-              <div className="space-y-1.5">
-                <label htmlFor="em-cfg-emby-key" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Emby API Key
-                </label>
-                <input
-                  id="em-cfg-emby-key"
-                  type="text"
-                  value={privacyMode ? (cfg.emby_api_key ? '••••••••••••••••' : '') : (cfg.emby_api_key || '')}
-                  readOnly={privacyMode}
-                  onChange={(e) => {
-                    if (!privacyMode) updateCfg((p) => ({ ...p, emby_api_key: e.target.value }))
-                  }}
-                  placeholder="在 Emby 后台 API 密钥中生成"
-                  className="em-input h-9 px-3 text-base sm:text-xs font-mono"
-                />
-              </div>
             </div>
-          </section>
+          </CollapsiblePanel>
         </div>
       )}
 
@@ -1731,7 +2296,11 @@ export default function SettingsPage({
                 color: 'var(--danger)',
               }}
             >
-              <span>配置元信息读取失败：{privacyMode ? maskText(loadError) : loadError}（实时日志终端仍可独立连接）</span>
+              <span>
+                配置元信息读取失败：
+                {getPrivacySafeErrorMessage(loadError, '读取系统配置失败，请重试', privacyMode)}
+                （实时日志终端仍可独立连接）
+              </span>
               <button
                 type="button"
                 onClick={() => void loadAll(false)}
@@ -1742,12 +2311,13 @@ export default function SettingsPage({
               </button>
             </div>
           )}
-          <section data-setting-id="config-backup" className="scroll-mt-28 em-panel rounded-xl space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
-                <HardDrive className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                config.yaml 备份导出与导入迁移
-              </h2>
+          <CollapsiblePanel
+            settingId="config-backup"
+            scrollMarginClassName="scroll-mt-28"
+            title="config.yaml 备份导出与导入迁移"
+            summary="导出完整配置凭据与 Schema 版本，或导入备份文件热生效"
+            icon={<HardDrive className="w-4 h-4" />}
+            badge={
               <span
                 className="text-xs font-mono px-2 py-0.5 rounded"
                 style={{
@@ -1758,65 +2328,70 @@ export default function SettingsPage({
               >
                 config v{cfg?.config_version ?? 2} · db v{cfg?.db_schema_version ?? 2}
               </span>
-            </div>
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              所有持久配置存于 <code style={{ color: 'var(--text-primary)' }}>{privacyMode ? maskPath(cfg?.data_dir || 'config/') : (cfg?.data_dir || 'config/')}</code>，运行日志位于{' '}
-              <code style={{ color: 'var(--text-primary)' }}>{privacyMode ? maskPath(cfg?.log_file || 'tmp/115bot.log') : (cfg?.log_file || 'tmp/115bot.log')}</code>。
-              导出文件含完整凭据与 Schema 版本号，适合跨版本备份与换机迁移。
-            </p>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {privacyMode ? (
+            }
+            defaultOpen={true}
+          >
+            <div className="space-y-3">
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                所有持久配置存于 <code style={{ color: 'var(--text-primary)' }}>{privacyMode ? maskPath(cfg?.data_dir || 'config/') : (cfg?.data_dir || 'config/')}</code>，运行日志位于{' '}
+                <code style={{ color: 'var(--text-primary)' }}>{privacyMode ? maskPath(cfg?.log_file || 'tmp/115bot.log') : (cfg?.log_file || 'tmp/115bot.log')}</code>。
+                导出文件含完整凭据与 Schema 版本号，适合跨版本备份与换机迁移。
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {privacyMode ? (
+                  <button
+                    type="button"
+                    onClick={() => setPrivacyMode(false)}
+                    className="em-btn-secondary h-8 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5"
+                  >
+                    <Lock className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--warning)' }} />
+                    <span>隐私模式已锁定导出（点击关闭脱敏）</span>
+                  </button>
+                ) : (
+                  <a
+                    href="/api/v1/config/export"
+                    className="em-btn-primary h-8 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    导出 config.yaml
+                  </a>
+                )}
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".yaml,.yml"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) setPendingImportFile(f)
+                    e.target.value = ''
+                  }}
+                />
                 <button
                   type="button"
-                  onClick={() => setPrivacyMode(false)}
-                  className="em-btn-secondary h-8 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5"
+                  disabled={importing}
+                  onClick={() => importInputRef.current?.click()}
+                  className="em-btn-secondary h-8 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-55"
                 >
-                  <Lock className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--warning)' }} />
-                  <span>隐私模式已锁定导出（点击关闭脱敏）</span>
+                  {importing ? (
+                    <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{importing ? '导入中…' : '导入 config.yaml 并热生效'}</span>
                 </button>
-              ) : (
-                <a
-                  href="/api/v1/config/export"
-                  className="em-btn-primary h-8 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  导出 config.yaml
-                </a>
-              )}
-              <input
-                ref={importInputRef}
-                type="file"
-                accept=".yaml,.yml"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0]
-                  if (f) setPendingImportFile(f)
-                  e.target.value = ''
-                }}
-              />
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => importInputRef.current?.click()}
-                className="em-btn-secondary h-8 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-55"
-              >
-                {importing ? (
-                  <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
-                ) : (
-                  <Upload className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>{importing ? '导入中…' : '导入 config.yaml 并热生效'}</span>
-              </button>
+              </div>
             </div>
-          </section>
+          </CollapsiblePanel>
 
-          <section data-setting-id="api-key" className="scroll-mt-28 em-panel rounded-xl space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
-                <Key className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-                REST API 密钥
-              </h2>
-              {docsEnabled && (
+          <CollapsiblePanel
+            settingId="api-key"
+            scrollMarginClassName="scroll-mt-28"
+            title="REST API 密钥"
+            summary="用于外部脚本与自动化工具调用 POST /api/v1/downloads/submit 等接口"
+            icon={<Key className="w-4 h-4" />}
+            headerRight={
+              docsEnabled ? (
                 <a
                   href="/docs"
                   target="_blank"
@@ -1827,80 +2402,83 @@ export default function SettingsPage({
                   Swagger /docs
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
+              ) : undefined
+            }
+            defaultOpen={false}
+          >
+            <div className="space-y-3">
+              {privacyMode && (
+                <div
+                  className="rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{
+                    backgroundColor: 'var(--warning-soft)',
+                    border: '1px solid var(--warning-border)',
+                    color: 'var(--warning)',
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    <span>隐私脱敏模式已开启：API Key 已强制掩码并锁定明文查看与复制。</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPrivacyMode(false)}
+                    className="font-semibold underline underline-offset-2 shrink-0"
+                  >
+                    关闭隐私模式
+                  </button>
+                </div>
               )}
-            </div>
 
-            {privacyMode && (
-              <div
-                className="rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-                style={{
-                  backgroundColor: 'var(--warning-soft)',
-                  border: '1px solid var(--warning-border)',
-                  color: 'var(--warning)',
-                }}
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Lock className="w-3.5 h-3.5 shrink-0" />
-                  <span>隐私脱敏模式已开启：API Key 已强制掩码并锁定明文查看与复制。</span>
-                </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="flex-1 min-w-[200px] h-9 px-3 rounded-lg font-mono text-xs flex items-center truncate"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-control)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {!privacyMode && showKey ? settings?.api_key : '••••••••••••••••••••••••••••••••'}
+                </div>
                 <button
                   type="button"
-                  onClick={() => setPrivacyMode(false)}
-                  className="font-semibold underline underline-offset-2 shrink-0"
+                  disabled={privacyMode}
+                  onClick={() => setShowKey((v) => !v)}
+                  className="em-btn-secondary h-9 w-9 rounded-lg inline-flex items-center justify-center disabled:opacity-45"
+                  title={privacyMode ? '隐私模式已锁定查看' : showKey ? '隐藏密钥' : '显示密钥'}
+                  aria-label={privacyMode ? '隐私模式下禁止查看 API 密钥' : showKey ? '隐藏 API 密钥' : '显示 API 密钥'}
                 >
-                  关闭隐私模式
+                  {!privacyMode && showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  disabled={privacyMode || !settings?.api_key}
+                  onClick={() => void copyApiKey()}
+                  className="em-btn-secondary h-9 min-w-[88px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                >
+                  {copiedApiKey ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--success)' }} />
+                      <span>已复制</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                      <span>复制</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmRotateKey(true)}
+                  className="em-btn-danger h-9 px-3 rounded-lg text-xs"
+                >
+                  重新生成
                 </button>
               </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div
-                className="flex-1 min-w-[200px] h-9 px-3 rounded-lg font-mono text-xs flex items-center truncate"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-control)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                {!privacyMode && showKey ? settings?.api_key : '••••••••••••••••••••••••••••••••'}
-              </div>
-              <button
-                type="button"
-                disabled={privacyMode}
-                onClick={() => setShowKey((v) => !v)}
-                className="em-btn-secondary h-9 w-9 rounded-lg inline-flex items-center justify-center disabled:opacity-45"
-                title={privacyMode ? '隐私模式已锁定查看' : showKey ? '隐藏密钥' : '显示密钥'}
-                aria-label={privacyMode ? '隐私模式下禁止查看 API 密钥' : showKey ? '隐藏 API 密钥' : '显示 API 密钥'}
-              >
-                {!privacyMode && showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-              <button
-                type="button"
-                disabled={privacyMode || !settings?.api_key}
-                onClick={() => void copyApiKey()}
-                className="em-btn-secondary h-9 min-w-[88px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
-              >
-                {copiedApiKey ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--success)' }} />
-                    <span>已复制</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                    <span>复制</span>
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmRotateKey(true)}
-                className="em-btn-danger h-9 px-3 rounded-lg text-xs"
-              >
-                重新生成
-              </button>
             </div>
-          </section>
+          </CollapsiblePanel>
 
           <CollapsiblePanel
             title="REST API 调用示例（curl）"
@@ -1923,105 +2501,152 @@ export default function SettingsPage({
             </pre>
           </CollapsiblePanel>
 
-          <form
-            data-setting-id="change-password"
-            onSubmit={handleChangePwd}
-            className="scroll-mt-28 em-panel rounded-xl space-y-3.5"
+          <CollapsiblePanel
+            settingId="change-password"
+            scrollMarginClassName="scroll-mt-28"
+            title="修改 Web 登录账号与密码"
+            summary="保存后立即加密写入 config.yaml，下次登录生效"
+            icon={<Shield className="w-4 h-4" />}
+            defaultOpen={false}
           >
-            <h2 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
-              <Shield className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              修改 Web 登录账号与密码
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="space-y-1.5">
-                <label htmlFor="em-pwd-username" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  管理员用户名
-                </label>
-                <input
-                  id="em-pwd-username"
-                  type="text"
-                  autoComplete="username"
-                  value={privacyMode ? maskAccount(newUser) : newUser}
-                  readOnly={privacyMode}
-                  onChange={(e) => {
-                    if (!privacyMode) {
-                      setNewUser(e.target.value)
+            <form onSubmit={handleChangePwd} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="em-pwd-username" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    管理员用户名
+                  </label>
+                  <input
+                    id="em-pwd-username"
+                    type="text"
+                    autoComplete="username"
+                    value={privacyMode ? maskAccount(newUser) : newUser}
+                    readOnly={privacyMode}
+                    onChange={(e) => {
+                      if (!privacyMode) {
+                        setNewUser(e.target.value)
+                        if (pwdError) setPwdError(null)
+                      }
+                    }}
+                    placeholder="admin"
+                    className="em-input h-9 px-3 text-base sm:text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="em-pwd-current" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    当前登录密码
+                  </label>
+                  <input
+                    id="em-pwd-current"
+                    type="password"
+                    autoComplete="current-password"
+                    value={curPwd}
+                    onChange={(e) => {
+                      setCurPwd(e.target.value)
                       if (pwdError) setPwdError(null)
-                    }
+                    }}
+                    placeholder="输入当前密码"
+                    className="em-input h-9 px-3 text-base sm:text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="em-pwd-next" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    新密码（至少 6 位）
+                  </label>
+                  <input
+                    id="em-pwd-next"
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPwd}
+                    onChange={(e) => {
+                      setNewPwd(e.target.value)
+                      if (pwdError) setPwdError(null)
+                    }}
+                    placeholder="至少 6 位新密码"
+                    className="em-input h-9 px-3 text-base sm:text-xs"
+                  />
+                </div>
+              </div>
+              {pwdError && (
+                <div
+                  role="alert"
+                  className="rounded-lg px-3 py-2 text-xs font-medium"
+                  style={{
+                    backgroundColor: 'var(--danger-soft)',
+                    border: '1px solid var(--danger-border)',
+                    color: 'var(--danger)',
                   }}
-                  placeholder="admin"
-                  className="em-input h-9 px-3 text-base sm:text-xs"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="em-pwd-current" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  当前登录密码
-                </label>
-                <input
-                  id="em-pwd-current"
-                  type="password"
-                  autoComplete="current-password"
-                  value={curPwd}
-                  onChange={(e) => {
-                    setCurPwd(e.target.value)
-                    if (pwdError) setPwdError(null)
-                  }}
-                  placeholder="输入当前密码"
-                  className="em-input h-9 px-3 text-base sm:text-xs"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="em-pwd-next" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  新密码（至少 6 位）
-                </label>
-                <input
-                  id="em-pwd-next"
-                  type="password"
-                  autoComplete="new-password"
-                  value={newPwd}
-                  onChange={(e) => {
-                    setNewPwd(e.target.value)
-                    if (pwdError) setPwdError(null)
-                  }}
-                  placeholder="至少 6 位新密码"
-                  className="em-input h-9 px-3 text-base sm:text-xs"
-                />
-              </div>
-            </div>
-            {pwdError && (
-              <div
-                role="alert"
-                className="rounded-lg px-3 py-2 text-xs font-medium"
-                style={{
-                  backgroundColor: 'var(--danger-soft)',
-                  border: '1px solid var(--danger-border)',
-                  color: 'var(--danger)',
-                }}
-              >
-                {pwdError}
-              </div>
-            )}
-            <button
-              type="submit"
-              disabled={changingPwd || privacyMode}
-              className="em-btn-secondary h-9 min-w-[116px] px-4 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
-            >
-              {changingPwd && (
-                <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
+                >
+                  {getPrivacySafeErrorMessage(pwdError, '修改密码失败，请检查当前密码是否正确', privacyMode)}
+                </div>
               )}
-              <span>{changingPwd ? '更新中…' : '更新登录凭据'}</span>
-            </button>
-          </form>
+              <button
+                type="submit"
+                disabled={changingPwd || privacyMode}
+                className="em-btn-secondary h-9 min-w-[116px] px-4 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+              >
+                {changingPwd && (
+                  <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
+                )}
+                <span>{changingPwd ? '更新中…' : '更新登录凭据'}</span>
+              </button>
+            </form>
+          </CollapsiblePanel>
 
           {/* Live Colorized Monospace SSE Log Terminal (Connected only on backup section) */}
-          <section
-            data-setting-id="live-logs"
-            className="scroll-mt-28 rounded-xl p-4 space-y-3"
-            style={{
-              backgroundColor: '#0B1310',
-              border: '1px solid rgba(209, 250, 229, 0.18)',
-            }}
+          <CollapsiblePanel
+            settingId="live-logs"
+            scrollMarginClassName="scroll-mt-28"
+            title="实时运行日志终端（tmp/115bot.log）"
+            summary={`SSE 实时日志流 · 当前已缓冲 ${logLines.length} 条`}
+            icon={<Terminal className="w-4 h-4" />}
+            badge={
+              logSseStatus === 'connected' ? (
+                <span
+                  className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--success-soft)',
+                    color: 'var(--success)',
+                    border: '1px solid var(--success-border)',
+                  }}
+                >
+                  <Radio className="w-3 h-3" />
+                  已连接
+                </span>
+              ) : logSseStatus === 'disconnected' ? (
+                <span
+                  className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--danger-soft)',
+                    color: 'var(--danger)',
+                    border: '1px solid var(--danger-border)',
+                  }}
+                >
+                  <WifiOff className="w-3 h-3" />
+                  已断开
+                </span>
+              ) : (
+                <span
+                  className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--info-soft)',
+                    color: 'var(--info)',
+                    border: '1px solid var(--info-border)',
+                  }}
+                >
+                  <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin" />
+                  连接中…
+                </span>
+              )
+            }
+            defaultOpen={false}
           >
+            <div
+              className="rounded-xl p-4 space-y-3"
+              style={{
+                backgroundColor: '#0B1310',
+                border: '1px solid rgba(209, 250, 229, 0.18)',
+              }}
+            >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-semibold flex flex-wrap items-center gap-2" style={{ color: '#ECFDF5' }}>
                 <Terminal className="w-4 h-4 shrink-0" style={{ color: '#34D399' }} />
@@ -2399,13 +3024,15 @@ export default function SettingsPage({
                 ))
               )}
             </div>
-          </section>
+            </div>
+          </CollapsiblePanel>
         </div>
       )}
 
       {/* Opaque Elevated Sticky Bottom Save Bar (Floats ONLY when dirty — zero wasted height or peek-through when clean) */}
-      {showStickySave && cfg && dirty && (
+      {stickySaveVisible && (
         <div
+          ref={saveBarRef}
           className="em-sticky-dock sticky z-30 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
           style={{
             bottom: 'var(--em-sticky-bottom)',

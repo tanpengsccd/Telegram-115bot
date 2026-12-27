@@ -4,8 +4,9 @@
 import asyncio
 from collections import OrderedDict
 import html
+import threading
 import time
-from typing import Tuple
+from typing import Optional, Tuple
 import uuid
 
 from telegram import InlineKeyboardMarkup, Update
@@ -34,6 +35,7 @@ from app.utils.tg_ui import (
 
 DEFAULT_FILE_CONFIRM_AUTO_TIMEOUT_SEC = 30.0
 _MAX_COMPLETED_CONFIRM_IDS = 200
+_CONFIRM_STATE_LOCK = threading.Lock()
 
 
 def get_file_confirm_auto_timeout_sec() -> float:
@@ -107,19 +109,64 @@ def _register_pending_submission(
 ) -> str:
     """Register an isolated pending download payload keyed by a short unique ID."""
     confirm_id = uuid.uuid4().hex[:8]
-    pending_map = _get_pending_file_confirmations()
-    pending_map[confirm_id] = {
-        "user_id": user_id,
-        "chat_id": chat_id,
-        "links": list(links),
-        "custom_folder_name": custom_folder_name,
-        "reaction_targets": list(reaction_targets or []),
-        "file_name": file_name,
-        "doc_kind": doc_kind,
-        "preview_name": preview_name,
-        "created_at": time.time(),
-    }
+    with _CONFIRM_STATE_LOCK:
+        pending_map = _get_pending_file_confirmations()
+        pending_map[confirm_id] = {
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "links": list(links),
+            "custom_folder_name": custom_folder_name,
+            "reaction_targets": list(reaction_targets or []),
+            "file_name": file_name,
+            "doc_kind": doc_kind,
+            "preview_name": preview_name,
+            "state": "pending",
+            "created_at": time.time(),
+        }
     return confirm_id
+
+
+def _claim_pending_confirmation(
+    confirm_id: str,
+    *,
+    expected_user_id: Optional[int] = None,
+    mode: str = "manual",
+) -> Tuple[Optional[dict], str]:
+    """
+    Atomically claim a `pending` confirmation record under `_CONFIRM_STATE_LOCK`
+    (`pending -> submitting`) BEFORE any `await` occurs, eliminating manual vs. timeout races.
+    Returns `(claimed_entry, reason)` where `reason == "claimed"` on success.
+    """
+    with _CONFIRM_STATE_LOCK:
+        pending_map = _get_pending_file_confirmations()
+        entry = pending_map.get(confirm_id)
+        if not entry:
+            return None, "missing"
+        if expected_user_id is not None and entry.get("user_id") != expected_user_id:
+            return None, "forbidden"
+        if entry.get("state", "pending") != "pending":
+            return None, "already_claimed"
+        if mode == "auto" and entry.get("auto_timer_cancelled"):
+            return None, "timer_cancelled"
+
+        entry["state"] = "submitting"
+        pending_map.pop(confirm_id, None)
+        if mode != "auto":
+            _cancel_confirm_timer(entry)
+        else:
+            entry.pop("auto_timer_task", None)
+        _mark_confirm_completed(confirm_id, mode)
+        return entry, "claimed"
+
+
+def _restore_claimed_confirmation(confirm_id: str, entry: dict) -> None:
+    """Restore a claimed confirmation back to `pending` if task submission fails before enqueuing."""
+    if not confirm_id or not isinstance(entry, dict):
+        return
+    with _CONFIRM_STATE_LOCK:
+        entry["state"] = "pending"
+        _get_pending_file_confirmations()[confirm_id] = entry
+        _get_completed_confirm_ids().pop(confirm_id, None)
 
 
 def _build_file_confirm_keyboard(
@@ -293,6 +340,7 @@ async def finalize_download_submission(
     auto_note="",
     links=None,
     reaction_targets=None,
+    commit_state: Optional[dict] = None,
 ):
     used_legacy_user_data = links is None
     if used_legacy_user_data:
@@ -315,32 +363,11 @@ async def finalize_download_submission(
     total_count = len(links)
     remember_user_last_save_path(user_id, selected_path)
 
-    folder_display = f"{selected_path}/{custom_folder_name}" if (custom_folder_name and total_count > 1) else selected_path
-    message_lines = [
-        f"✅ 已为您添加 {total_count} 个下载任务到队列！",
-        f"📁 保存路径: {folder_display}",
-        "请稍后~",
-    ]
-    if auto_note:
-        message_lines.append(auto_note)
-    text = "\n".join(message_lines)
-
-    if query:
-        if getattr(getattr(query, "message", None), "text", None):
-            await query.edit_message_text(text)
-        else:
-            try:
-                await query.edit_message_caption(caption=text, reply_markup=None)
-            except Exception:
-                target_cid = chat_id or (query.message.chat_id if getattr(query, "message", None) else user_id)
-                await context.bot.send_message(chat_id=target_cid, text=text)
-    elif chat_id is not None:
-        await context.bot.send_message(chat_id=chat_id, text=text)
-
     reaction_targets = list(
         context.user_data.get("reaction_targets") or [] if reaction_targets is None else reaction_targets
     )
 
+    # SOLE COMMIT POINT: submit to download executor BEFORE sending success UI!
     executor = _dh_attr("download_executor", download_executor)
     batch_fn = _dh_attr("download_tasks_batch", download_tasks_batch)
     executor.submit(
@@ -351,6 +378,36 @@ async def finalize_download_submission(
         custom_folder_name,
         reaction_targets,
     )
+    if isinstance(commit_state, dict):
+        commit_state["submitted"] = True
+
+    # Post-commit UI/audit/panel refresh: NEVER raise to trigger rollback or duplicate submission!
+    folder_display = f"{selected_path}/{custom_folder_name}" if (custom_folder_name and total_count > 1) else selected_path
+    message_lines = [
+        f"✅ 已为您添加 {total_count} 个下载任务到队列！",
+        f"📁 保存路径: {folder_display}",
+        "请稍后~",
+    ]
+    if auto_note:
+        message_lines.append(auto_note)
+    text = "\n".join(message_lines)
+
+    try:
+        if query:
+            if getattr(getattr(query, "message", None), "text", None):
+                await query.edit_message_text(text)
+            else:
+                try:
+                    await query.edit_message_caption(caption=text, reply_markup=None)
+                except Exception:
+                    target_cid = chat_id or (query.message.chat_id if getattr(query, "message", None) else user_id)
+                    await context.bot.send_message(chat_id=target_cid, text=text)
+        elif chat_id is not None:
+            await context.bot.send_message(chat_id=chat_id, text=text)
+    except Exception as ui_err:
+        if init.logger:
+            init.logger.warn(f"下载任务已提交，但更新确认消息 UI 失败（绝不回滚重提）: {ui_err}")
+
     try:
         from app.utils.operation_log import record_operation
         record_operation("TG", "提交离线下载", f"添加 {total_count} 条链接 → {folder_display}")
@@ -365,8 +422,12 @@ async def finalize_download_submission(
     if target_chat_id is None and query and getattr(query, "message", None):
         target_chat_id = query.message.chat_id
     if target_chat_id:
-        from app.handlers.menu_handler import refresh_bottom_panel_if_exists
-        await refresh_bottom_panel_if_exists(context.bot, target_chat_id)
+        try:
+            from app.handlers.menu_handler import refresh_bottom_panel_if_exists
+            await refresh_bottom_panel_if_exists(context.bot, target_chat_id)
+        except Exception as panel_err:
+            if init.logger:
+                init.logger.warn(f"下载任务已提交，但刷新底部控制面板失败（绝不回滚重提）: {panel_err}")
 
 
 def _schedule_confirm_auto_download(
@@ -379,17 +440,17 @@ def _schedule_confirm_auto_download(
     """After `timeout_sec` with no user action, auto-submit pending multi-link task to the default folder."""
     if timeout_sec <= 0:
         return None
-    pending_map = _get_pending_file_confirmations()
-    entry = pending_map.get(confirm_id)
-    if not entry:
-        return None
+    with _CONFIRM_STATE_LOCK:
+        pending_map = _get_pending_file_confirmations()
+        entry = pending_map.get(confirm_id)
+        if not entry or entry.get("state", "pending") != "pending":
+            return None
 
     async def _auto_go():
         try:
             await asyncio.sleep(timeout_sec)
-            current_map = _get_pending_file_confirmations()
-            popped = current_map.pop(confirm_id, None)
-            if not popped or popped.get("auto_timer_cancelled"):
+            popped, claim_reason = _claim_pending_confirmation(confirm_id, mode="auto")
+            if not popped or claim_reason != "claimed":
                 return
             user_id = popped["user_id"]
             chat_id = popped["chat_id"]
@@ -398,19 +459,35 @@ def _schedule_confirm_auto_download(
             reaction_targets = popped.get("reaction_targets") or []
             target_path = get_default_save_path(user_id)
             if not target_path:
-                current_map[confirm_id] = popped
+                _restore_claimed_confirmation(confirm_id, popped)
                 return
 
-            _mark_confirm_completed(confirm_id, "auto")
             sec_label = max(1, int(round(timeout_sec)))
             folder_display = f"{target_path}/{custom_folder_name}" if (custom_folder_name and len(links) > 1) else target_path
+            remember_user_last_save_path(user_id, target_path)
+
+            executor = _dh_attr("download_executor", download_executor)
+            batch_fn = _dh_attr("download_tasks_batch", download_tasks_batch)
+            try:
+                executor.submit(
+                    batch_fn,
+                    links,
+                    target_path,
+                    user_id,
+                    custom_folder_name,
+                    reaction_targets,
+                )
+            except Exception:
+                _restore_claimed_confirmation(confirm_id, popped)
+                raise
+            popped["state"] = "submitted"
+
             notice = (
                 f"⏱ {sec_label} 秒内未选择目录，已自动确认下载至默认文件夹！\n"
                 f"✅ 已为您添加 {len(links)} 个下载任务到队列！\n"
                 f"📁 保存路径: {folder_display}\n"
                 "请稍后~"
             )
-            remember_user_last_save_path(user_id, target_path)
             if preview_message_id:
                 try:
                     await bot.edit_message_caption(
@@ -424,16 +501,6 @@ def _schedule_confirm_auto_download(
             else:
                 await bot.send_message(chat_id=chat_id, text=notice)
 
-            executor = _dh_attr("download_executor", download_executor)
-            batch_fn = _dh_attr("download_tasks_batch", download_tasks_batch)
-            executor.submit(
-                batch_fn,
-                links,
-                target_path,
-                user_id,
-                custom_folder_name,
-                reaction_targets,
-            )
             try:
                 from app.utils.operation_log import record_operation
                 record_operation("TG", "超时自动下载", f"30秒自动确认 {len(links)} 条链接 → {folder_display}")
@@ -448,12 +515,29 @@ def _schedule_confirm_auto_download(
                 init.logger.error(f"自动超时确认下载失败 ({confirm_id}): {e}", exc_info=True)
 
     try:
-        task = asyncio.create_task(_auto_go())
-        entry["auto_timer_task"] = task
-        entry["auto_timer_cancelled"] = False
-        return task
+        with _CONFIRM_STATE_LOCK:
+            current_entry = _get_pending_file_confirmations().get(confirm_id)
+            if not current_entry or current_entry.get("state", "pending") != "pending":
+                return None
+            task = asyncio.create_task(_auto_go())
+            current_entry["auto_timer_task"] = task
+            current_entry["auto_timer_cancelled"] = False
+            current_entry["auto_timeout_sec"] = float(timeout_sec)
+            current_entry["preview_message_id"] = preview_message_id
+            return task
     except RuntimeError:
         return None
+
+
+def _build_already_handled_alert(confirm_id: str) -> str:
+    done_reason = _get_completed_confirm_ids().get(confirm_id)
+    if done_reason == "auto":
+        return "ℹ️ 该任务已超时自动提交至默认文件夹，无需重复操作。"
+    if done_reason == "manual":
+        return "ℹ️ 该任务已手动提交下载，无需重复操作。"
+    if done_reason == "cancelled":
+        return "ℹ️ 该任务已取消。"
+    return "⚠️ 该确认请求已处理或已过期，请重新发送文件。"
 
 
 async def handle_file_confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -461,6 +545,7 @@ async def handle_file_confirm_callback(update: Update, context: ContextTypes.DEF
     处理带独立 confirm_id 的全链路回调（支持同时发送多个文件互不干扰）：
     - fconfirm:go:<cid> / fconfirm:cat:<cid> / fconfirm:stop_timer:<cid> / fconfirm:cancel:<cid>
     - fcat:<cid>:<cat_idx> / fcat_back:<cid> / fsub:<cid>:<cat_idx>:<sub_idx> / fcancel:<cid>
+    所有终态抢占与定时器取消均在任何 `await`（包括 `await query.answer()`）之前于锁内原子完成！
     """
     query = update.callback_query
     if not query:
@@ -475,7 +560,6 @@ async def handle_file_confirm_callback(update: Update, context: ContextTypes.DEF
     raw_data = query.data or ""
     parts = raw_data.split(":")
     prefix = parts[0] if parts else ""
-    pending_map = _get_pending_file_confirmations()
 
     if prefix == "fconfirm":
         op = parts[1] if len(parts) > 1 else ""
@@ -496,42 +580,198 @@ async def handle_file_confirm_callback(update: Update, context: ContextTypes.DEF
         await query.answer()
         return
 
-    entry = pending_map.get(confirm_id)
-    if not entry:
-        done_reason = _get_completed_confirm_ids().get(confirm_id)
-        if done_reason == "auto":
-            alert_text = "ℹ️ 该任务已超时自动提交至默认文件夹，无需重复操作。"
-        elif done_reason == "manual":
-            alert_text = "ℹ️ 该任务已手动提交下载，无需重复操作。"
-        elif done_reason == "cancelled":
-            alert_text = "ℹ️ 该任务已取消。"
+    categories = (init.bot_config or {}).get("category_folder", [])
+
+    # Atomic state check & transition BEFORE any `await` (including `await query.answer()`)!
+    claimed_entry: Optional[dict] = None
+    target_submit_path: Optional[str] = None
+    submit_auto_note: str = ""
+    effective_op = op
+    selected_cat = None
+    cancelled_active_timer = False
+    saved_timeout_sec = 0.0
+    saved_preview_msg_id = 0
+
+    with _CONFIRM_STATE_LOCK:
+        pending_map = _get_pending_file_confirmations()
+        entry = pending_map.get(confirm_id)
+        if not entry or entry.get("state", "pending") != "pending":
+            alert_text = _build_already_handled_alert(confirm_id)
+            early_alert = alert_text
+        elif entry.get("user_id") != user_id:
+            early_alert = "⚠️ 该确认任务属于其他用户，您无权操作。"
+        elif op == "cat" and entry.get("cat_prompted"):
+            early_alert = "ℹ️ 分类选择菜单已发送，请在下方消息中选择保存目录。"
         else:
-            alert_text = "⚠️ 该确认请求已处理或已过期，请重新发送文件。"
-        await query.answer(alert_text, show_alert=True)
+            early_alert = ""
+            # Always stop auto-download timer atomically before yielding to the event loop
+            saved_timeout_sec = float(entry.get("auto_timeout_sec") or 0.0)
+            saved_preview_msg_id = int(entry.get("preview_message_id") or 0)
+            cancelled_active_timer = _cancel_confirm_timer(entry)
+
+            if op == "cancel":
+                entry["state"] = "cancelled"
+                pending_map.pop(confirm_id, None)
+                _mark_confirm_completed(confirm_id, "cancelled")
+                claimed_entry = entry
+            elif op == "go":
+                target_default_path = get_default_save_path(user_id)
+                if target_default_path:
+                    entry["state"] = "submitting"
+                    pending_map.pop(confirm_id, None)
+                    _mark_confirm_completed(confirm_id, "manual")
+                    claimed_entry = entry
+                    target_submit_path = target_default_path
+                    submit_auto_note = "🤖 已确认下载至默认文件夹（/reset_save_path 可重置）。"
+                elif entry.get("cat_prompted"):
+                    early_alert = "ℹ️ 分类选择菜单已发送，请在下方消息中选择保存目录。"
+                else:
+                    effective_op = "cat"
+                    entry["cat_prompted"] = True
+                    claimed_entry = entry
+            elif op == "cat":
+                entry["cat_prompted"] = True
+                claimed_entry = entry
+            elif op == "select_main":
+                cat_idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+                if 0 <= cat_idx < len(categories):
+                    selected_cat = categories[cat_idx]
+                    sub_categories = selected_cat.get("path_map") or []
+                    if len(sub_categories) == 1:
+                        entry["state"] = "submitting"
+                        pending_map.pop(confirm_id, None)
+                        _mark_confirm_completed(confirm_id, "manual")
+                        target_submit_path = sub_categories[0]["path"]
+                        submit_auto_note = f"📁 {sub_categories[0]['name']} 只有一个保存目录，已自动选择。"
+                claimed_entry = entry
+            elif op == "select_sub":
+                cat_idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+                sub_idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
+                if 0 <= cat_idx < len(categories):
+                    sub_categories = categories[cat_idx].get("path_map") or []
+                    if 0 <= sub_idx < len(sub_categories):
+                        entry["state"] = "submitting"
+                        pending_map.pop(confirm_id, None)
+                        _mark_confirm_completed(confirm_id, "manual")
+                        target_submit_path = sub_categories[sub_idx]["path"]
+                claimed_entry = entry
+            else:
+                claimed_entry = entry
+
+    if early_alert:
+        await query.answer(early_alert, show_alert=True)
         return
 
-    if entry.get("user_id") != user_id:
-        await query.answer("⚠️ 该确认任务属于其他用户，您无权操作。", show_alert=True)
+    assert claimed_entry is not None
+
+    links = claimed_entry["links"]
+    custom_folder_name = claimed_entry["custom_folder_name"]
+    reaction_targets = claimed_entry.get("reaction_targets") or []
+    chat_id = claimed_entry.get("chat_id") or fallback_chat
+    file_name = claimed_entry.get("file_name") or custom_folder_name or "下载任务"
+    link_count = len(links)
+
+    # For submission paths, wrap pre-commit steps (including `await query.answer()`) in `try ... finally`
+    # so ANY failure OR `BaseException` (such as `asyncio.CancelledError`) BEFORE `executor.submit()`
+    # restores the claimed pending entry; once `executor.submit()` succeeds (`commit_state["submitted"] = True`),
+    # post-submit UI/panel failures NEVER restore/resubmit!
+    if target_submit_path is not None:
+        commit_state = {"submitted": False}
+        try:
+            await query.answer()
+            await finalize_download_submission(
+                context,
+                user_id,
+                target_submit_path,
+                custom_folder_name,
+                query=query,
+                chat_id=chat_id,
+                auto_note=submit_auto_note,
+                links=links,
+                reaction_targets=reaction_targets,
+                commit_state=commit_state,
+            )
+            claimed_entry["state"] = "submitted"
+        except Exception:
+            if not commit_state["submitted"]:
+                raise
+            claimed_entry["state"] = "submitted"
+            if init.logger:
+                init.logger.warn(f"确认回调任务 ({confirm_id}) 已提交，忽略后续异常以避免重复提交")
+        finally:
+            if not commit_state["submitted"]:
+                _restore_claimed_confirmation(confirm_id, claimed_entry)
+            else:
+                claimed_entry["state"] = "submitted"
         return
 
-    if op == "cat" and entry.get("cat_prompted"):
-        await query.answer("ℹ️ 分类选择菜单已发送，请在下方消息中选择保存目录。", show_alert=True)
+    if effective_op == "cancel":
+        cancel_committed = False
+        try:
+            await query.answer()
+            cancel_committed = True
+        finally:
+            if not cancel_committed:
+                _restore_claimed_confirmation(confirm_id, claimed_entry)
+        await _edit_callback_notice(
+            query,
+            context,
+            chat_id,
+            f"🚪 已取消「{file_name}」的下载任务（{link_count} 个链接未提交）。",
+            reply_markup=None,
+        )
+        for t_chat, t_msg in reaction_targets:
+            await set_message_reaction_safe(context.bot, t_chat, t_msg, REACTION_DONE)
+        from app.handlers.menu_handler import refresh_bottom_panel_if_exists
+        await refresh_bottom_panel_if_exists(context.bot, chat_id)
+        return
+
+    if effective_op == "cat":
+        cat_menu_sent = False
+        try:
+            await query.answer()
+            # 先成功发送新分类选择菜单，再清除原确认消息的键盘（R4 P1-23）：
+            # 若发送失败或 CancelledError，原确认键盘完整保留且恢复 cat_prompted=False 与超时任务！
+            reply_markup = _build_category_selection_markup(confirm_id)
+            target_hint = f"选择的文件夹/[{custom_folder_name}]" if (custom_folder_name and link_count > 1) else "选择的文件夹"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"📄 任务「{file_name}」（{link_count} 个链接）\n📁 即将下载至：{target_hint}\n\n❓请选择要保存到哪个分类：",
+                reply_markup=reply_markup,
+            )
+            cat_menu_sent = True
+            try:
+                await query.edit_message_caption(
+                    caption=_clip_caption_safe(
+                        f"✅ 已确认「{file_name}」（{link_count} 个链接），请在下方选择保存分类：",
+                        limit=TG_CAPTION_LIMIT,
+                    ),
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+        finally:
+            if not cat_menu_sent:
+                with _CONFIRM_STATE_LOCK:
+                    claimed_entry["cat_prompted"] = False
+                if cancelled_active_timer and saved_timeout_sec > 0:
+                    _schedule_confirm_auto_download(
+                        context.bot,
+                        context,
+                        confirm_id,
+                        saved_preview_msg_id,
+                        timeout_sec=saved_timeout_sec,
+                    )
+        from app.handlers.menu_handler import refresh_bottom_panel_if_exists
+        await refresh_bottom_panel_if_exists(context.bot, chat_id)
         return
 
     await query.answer()
-    _cancel_confirm_timer(entry)
 
-    links = entry["links"]
-    custom_folder_name = entry["custom_folder_name"]
-    reaction_targets = entry.get("reaction_targets") or []
-    chat_id = entry.get("chat_id") or fallback_chat
-    file_name = entry.get("file_name") or custom_folder_name or "下载任务"
-    link_count = len(links)
-
-    if op == "stop_timer":
+    if effective_op == "stop_timer":
         default_path = get_default_save_path(user_id) or ""
-        caption_pm = entry.get("caption_parse_mode")
-        base_body = entry.get("base_caption") or f"📄 文件「{file_name}」（{link_count} 个链接）"
+        caption_pm = claimed_entry.get("caption_parse_mode")
+        base_body = claimed_entry.get("base_caption") or f"📄 文件「{file_name}」（{link_count} 个链接）"
         new_caption = _clip_caption_safe(
             f"{base_body}\n\n⏸ 已取消自动倒计时，请查阅清单后手动选择操作：",
             parse_mode=caption_pm,
@@ -548,68 +788,7 @@ async def handle_file_confirm_callback(update: Update, context: ContextTypes.DEF
         )
         return
 
-    if op == "cancel":
-        pending_map.pop(confirm_id, None)
-        _mark_confirm_completed(confirm_id, "cancelled")
-        await _edit_callback_notice(
-            query,
-            context,
-            chat_id,
-            f"🚪 已取消「{file_name}」的下载任务（{link_count} 个链接未提交）。",
-            reply_markup=None,
-        )
-        for t_chat, t_msg in reaction_targets:
-            await set_message_reaction_safe(context.bot, t_chat, t_msg, REACTION_DONE)
-        from app.handlers.menu_handler import refresh_bottom_panel_if_exists
-        await refresh_bottom_panel_if_exists(context.bot, chat_id)
-        return
-
-    if op == "go":
-        target_default_path = get_default_save_path(user_id)
-        if target_default_path:
-            pending_map.pop(confirm_id, None)
-            _mark_confirm_completed(confirm_id, "manual")
-            await finalize_download_submission(
-                context,
-                user_id,
-                target_default_path,
-                custom_folder_name,
-                query=query,
-                chat_id=chat_id,
-                auto_note="🤖 已确认下载至默认文件夹（/reset_save_path 可重置）。",
-                links=links,
-                reaction_targets=reaction_targets,
-            )
-            return
-        if entry.get("cat_prompted"):
-            return
-        op = "cat"
-
-    if op == "cat":
-        entry["cat_prompted"] = True
-        try:
-            await query.edit_message_caption(
-                caption=_clip_caption_safe(
-                    f"✅ 已确认「{file_name}」（{link_count} 个链接），请在下方选择保存分类：",
-                    limit=TG_CAPTION_LIMIT,
-                ),
-                reply_markup=None,
-            )
-        except Exception:
-            pass
-
-        reply_markup = _build_category_selection_markup(confirm_id)
-        target_hint = f"选择的文件夹/[{custom_folder_name}]" if (custom_folder_name and link_count > 1) else "选择的文件夹"
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"📄 任务「{file_name}」（{link_count} 个链接）\n📁 即将下载至：{target_hint}\n\n❓请选择要保存到哪个分类：",
-            reply_markup=reply_markup,
-        )
-        from app.handlers.menu_handler import refresh_bottom_panel_if_exists
-        await refresh_bottom_panel_if_exists(context.bot, chat_id)
-        return
-
-    if op == "cat_back":
+    if effective_op == "cat_back":
         reply_markup = _build_category_selection_markup(confirm_id)
         target_hint = f"选择的文件夹/[{custom_folder_name}]" if (custom_folder_name and link_count > 1) else "选择的文件夹"
         await _edit_callback_notice(
@@ -621,69 +800,25 @@ async def handle_file_confirm_callback(update: Update, context: ContextTypes.DEF
         )
         return
 
-    categories = (init.bot_config or {}).get("category_folder", [])
-    if op == "select_main":
+    if effective_op == "select_main":
         cat_idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
-        if not (0 <= cat_idx < len(categories)):
+        if selected_cat is None or not (0 <= cat_idx < len(categories)):
             await _edit_callback_notice(
                 query, context, chat_id, "⚠️ 分类配置已变更，请重新选择。", reply_markup=_build_category_selection_markup(confirm_id)
             )
             return
-        cat = categories[cat_idx]
-        sub_categories = cat.get("path_map") or []
-        if len(sub_categories) == 1:
-            pending_map.pop(confirm_id, None)
-            _mark_confirm_completed(confirm_id, "manual")
-            selected_path = sub_categories[0]["path"]
-            auto_note = f"📁 {sub_categories[0]['name']} 只有一个保存目录，已自动选择。"
-            await finalize_download_submission(
-                context,
-                user_id,
-                selected_path,
-                custom_folder_name,
-                query=query,
-                chat_id=chat_id,
-                auto_note=auto_note,
-                links=links,
-                reaction_targets=reaction_targets,
-            )
-            return
-
+        sub_categories = selected_cat.get("path_map") or []
         reply_markup = _build_sub_category_selection_markup(confirm_id, cat_idx, sub_categories)
         await _edit_callback_notice(
             query,
             context,
             chat_id,
-            f"📄 任务「{file_name}」（{link_count} 个链接）\n❓请选择「{cat.get('display_name', '')}」下的保存目录：",
+            f"📄 任务「{file_name}」（{link_count} 个链接）\n❓请选择「{selected_cat.get('display_name', '')}」下的保存目录：",
             reply_markup=reply_markup,
         )
         return
 
-    if op == "select_sub":
-        cat_idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
-        sub_idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
-        if not (0 <= cat_idx < len(categories)):
-            await _edit_callback_notice(
-                query, context, chat_id, "⚠️ 分类配置已变更，请重新选择。", reply_markup=_build_category_selection_markup(confirm_id)
-            )
-            return
-        sub_categories = categories[cat_idx].get("path_map") or []
-        if not (0 <= sub_idx < len(sub_categories)):
-            await _edit_callback_notice(
-                query, context, chat_id, "⚠️ 子目录配置已变更，请重新选择。", reply_markup=_build_category_selection_markup(confirm_id)
-            )
-            return
-
-        pending_map.pop(confirm_id, None)
-        _mark_confirm_completed(confirm_id, "manual")
-        selected_path = sub_categories[sub_idx]["path"]
-        await finalize_download_submission(
-            context,
-            user_id,
-            selected_path,
-            custom_folder_name,
-            query=query,
-            chat_id=chat_id,
-            links=links,
-            reaction_targets=reaction_targets,
+    if effective_op == "select_sub":
+        await _edit_callback_notice(
+            query, context, chat_id, "⚠️ 分类或子目录配置已变更，请重新选择。", reply_markup=_build_category_selection_markup(confirm_id)
         )

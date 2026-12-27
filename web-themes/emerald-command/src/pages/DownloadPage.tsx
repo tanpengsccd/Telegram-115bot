@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Upload,
   Link2,
@@ -27,8 +27,14 @@ import { toast } from 'sonner'
 import { motion } from 'motion/react'
 import {
   api,
+  getAuthSessionGen,
   getCachedStatus,
+  getClientCacheEpoch,
+  getCurrentAccountScope,
+  isKnownAccountScope,
+  resolveAccountScope,
   setCachedStatus,
+  subscribeClientCacheEpoch,
   type ArchiveParseReport,
   type CategoryFolder,
   type ParsedLink,
@@ -39,11 +45,16 @@ import {
   type SettingsSection,
 } from '@shared/hooks/useUrlRouter'
 import {
+  getPrivacySafeErrorMessage,
+  getPrivacySafeMessage,
   maskAccount,
   maskLink,
   maskPath,
   maskResourceName,
   maskText,
+  readStoredPrivacyMode,
+  toastPrivacyError,
+  toastPrivacyMessage,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { CollapsiblePanel } from '@shared/components/CollapsiblePanel'
@@ -101,24 +112,82 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
   const [archiveParseError, setArchiveParseError] = useState<string | null>(null)
   const [archiveReport, setArchiveReport] = useState<ArchiveParseReport | null>(null)
 
-  const [savePath, setSavePath] = useState(
-    cachedStatus?.remembered_save_path || cachedStatus?.default_save_path || '',
-  )
-  const [categories, setCategories] = useState<CategoryFolder[]>(cachedStatus?.categories || [])
+  // P1-03C: Never trust stale cached account identity/paths on mount; require this mount's live api.status()
+  // to verify current UID and populate default_save_path before enabling submission!
+  const [savePath, setSavePath] = useState('')
+  const [categories, setCategories] = useState<CategoryFolder[]>([])
   const [notifyTg, setNotifyTg] = useState(Boolean(cachedStatus?.notify_tg_on_web_download ?? true))
   const [rememberPath, setRememberPath] = useState(true)
   const [statusLoaded, setStatusLoaded] = useState(Boolean(cachedStatus))
+  const [statusConfirmed, setStatusConfirmed] = useState(false)
   const [authorized, setAuthorized] = useState(Boolean(cachedStatus?.authorized ?? true))
+  const [identityVerified, setIdentityVerified] = useState<boolean>(false)
   const [canQrAuth, setCanQrAuth] = useState(cachedStatus?.can_qr_auth !== false)
 
-  // Split file-parsing and text-parsing loading locks
+  // Split file-parsing and text-parsing loading locks + explicit input source (P1-05)
+  const [inputSource, setInputSource] = useState<'text' | 'file'>('text')
+  const [fileParseReady, setFileParseReady] = useState(false)
   const [parsingFile, setParsingFile] = useState(false)
   const [parsingText, setParsingText] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [dragOver, setDragOver] = useState(false)
+  const mountedRef = useRef(true)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const archivePanelRef = useRef<HTMLDivElement | null>(null)
   const userEditedPathRef = useRef(false)
+  const savePathSourceRef = useRef<'default' | 'manual' | 'parsed'>('default')
+  const defaultSavePathRef = useRef('')
+  const lastVerifiedScopeRef = useRef<string>('')
+  const statusSeqRef = useRef(0)
+  const draftVersionRef = useRef(0)
+  const parseReqSeqRef = useRef(0)
+
+  const invalidateParsedPreview = useCallback((keepArchiveSelection = false) => {
+    parseReqSeqRef.current += 1
+    setFileParseReady(false)
+    setParsingFile(false)
+    setParsingText(false)
+    setParsedLinks([])
+    setSelectedIndexes(new Set())
+    setSourceLabel('')
+    setFolderName('')
+    setQuotaWarning(null)
+    setArchiveReport(null)
+    setArchiveParseError(null)
+    // P1-05: Clear auto-derived savePath from previous file parse so File B never inherits File A's directory
+    if (!userEditedPathRef.current && savePathSourceRef.current === 'parsed') {
+      savePathSourceRef.current = 'default'
+      setSavePath(defaultSavePathRef.current)
+    }
+    if (!keepArchiveSelection) {
+      setSelectedArchiveFile(null)
+      setArchivePassword('')
+      setShowArchivePassword(false)
+    }
+  }, [])
+
+  const resetForAccountTransition = useCallback(
+    (nextDefaultPath = '') => {
+      userEditedPathRef.current = false
+      savePathSourceRef.current = 'default'
+      defaultSavePathRef.current = nextDefaultPath
+      draftVersionRef.current += 1
+      setSavePath(nextDefaultPath)
+      setRawText('')
+      invalidateParsedPreview(false)
+      setInputSource('text')
+    },
+    [invalidateParsedPreview],
+  )
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      statusSeqRef.current += 1
+      parseReqSeqRef.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     if (privacyMode) {
@@ -132,27 +201,86 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
     el.inert = !selectedArchiveFile
   }, [selectedArchiveFile])
 
-  useEffect(() => {
-    let active = true
-    api
-      .status()
-      .then((st) => {
-        if (!active) return
-        setCachedStatus(st)
+  const loadAccountStatus = useCallback(
+    async (force = false, retryDepth = 0) => {
+      const seq = ++statusSeqRef.current
+      const startEpoch = getClientCacheEpoch()
+      try {
+        const st = await api.status(force)
+        if (!mountedRef.current || seq !== statusSeqRef.current) return
+        if (startEpoch !== getClientCacheEpoch()) {
+          // P1-03C: Epoch changed mid-flight (e.g. account switch or identity loss from another page):
+          // NEVER silently keep stale A form; wipe immediately and re-fetch latest status once!
+          const curScope = getCurrentAccountScope()
+          const curVerified = isKnownAccountScope(curScope)
+          setIdentityVerified(curVerified)
+          lastVerifiedScopeRef.current = curVerified ? curScope : ''
+          resetForAccountTransition('')
+          if (retryDepth < 2) {
+            void loadAccountStatus(false, retryDepth + 1)
+          }
+          return
+        }
+        const incomingScope = resolveAccountScope(st)
+        const hasVerifiedScope = isKnownAccountScope(incomingScope)
+        const prevVerified = lastVerifiedScopeRef.current
+        // Update ref before setCachedStatus so our own epoch broadcast does not trigger a duplicate status fetch
+        lastVerifiedScopeRef.current = hasVerifiedScope ? incomingScope : ''
+        setCachedStatus(st, startEpoch)
         setStatusLoaded(true)
         setAuthorized(Boolean(st.authorized))
         setCanQrAuth(st.can_qr_auth !== false)
-        setCategories(st.categories || [])
         setNotifyTg(Boolean(st.notify_tg_on_web_download))
-        if (!userEditedPathRef.current) {
-          setSavePath((prev) => prev || st.remembered_save_path || st.default_save_path || '')
+
+        // P1-03C: Wipe form on identity loss, A -> B switch, OR unknown -> first confirmed B!
+        const accountChangedOrLost = !hasVerifiedScope || prevVerified !== incomingScope
+        const nextDefaultPath = hasVerifiedScope
+          ? st.remembered_save_path || st.default_save_path || ''
+          : ''
+
+        setIdentityVerified(hasVerifiedScope)
+        setStatusConfirmed(true)
+        setCategories(hasVerifiedScope ? st.categories || [] : [])
+        if (accountChangedOrLost) {
+          resetForAccountTransition(nextDefaultPath)
+        } else {
+          defaultSavePathRef.current = nextDefaultPath
+          if (!userEditedPathRef.current && savePathSourceRef.current === 'default') {
+            setSavePath(nextDefaultPath)
+          }
         }
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [])
+      } catch {
+        if (mountedRef.current && seq === statusSeqRef.current) {
+          setIdentityVerified(false)
+          setStatusConfirmed(true)
+        }
+      }
+    },
+    [resetForAccountTransition],
+  )
+
+  useEffect(() => {
+    void loadAccountStatus(false)
+  }, [loadAccountStatus])
+
+  // P1-03C: Subscribe to global cacheEpoch/accountScope changes so cross-page transitions wipe stale A form immediately
+  useEffect(() => {
+    return subscribeClientCacheEpoch(({ accountScope }) => {
+      if (!mountedRef.current) return
+      const nextVerified = isKnownAccountScope(accountScope)
+      const prevVerified = lastVerifiedScopeRef.current
+      if (!nextVerified || accountScope !== prevVerified) {
+        setIdentityVerified(false)
+        setStatusConfirmed(true)
+        lastVerifiedScopeRef.current = ''
+        resetForAccountTransition('')
+        setCategories([])
+        if (nextVerified) {
+          void loadAccountStatus(false)
+        }
+      }
+    })
+  }, [loadAccountStatus, resetForAccountTransition])
 
   const applyParsedResult = (
     links: ParsedLink[],
@@ -170,6 +298,21 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
   }
 
   const clearParsed = () => {
+    invalidateParsedPreview(false)
+    setInputSource('text')
+  }
+
+  const runFileParse = async (file: File, password?: string) => {
+    if (parsingFile) return
+    const seq = ++parseReqSeqRef.current
+    const startAuthGen = getAuthSessionGen()
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
+    const isArchive = isArchiveFilename(file.name)
+    setInputSource('file')
+    setFileParseReady(false)
+    setParsingFile(true)
+    setParsingText(false)
     setParsedLinks([])
     setSelectedIndexes(new Set())
     setSourceLabel('')
@@ -177,45 +320,51 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
     setQuotaWarning(null)
     setArchiveReport(null)
     setArchiveParseError(null)
-    setSelectedArchiveFile(null)
-    setArchivePassword('')
-    setShowArchivePassword(false)
-  }
-
-  const runFileParse = async (file: File, password?: string) => {
-    if (parsingFile) return
-    const isArchive = isArchiveFilename(file.name)
-    setParsingFile(true)
-    setArchiveParseError(null)
     try {
       const res = await api.parseFile(
         file,
         isArchive && password ? { archivePassword: password } : undefined,
       )
+      if (
+        !mountedRef.current ||
+        seq !== parseReqSeqRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
       const report = res.archive_report ?? null
       if (!res.links || res.links.length === 0) {
+        setFileParseReady(false)
         setParsedLinks([])
         setSelectedIndexes(new Set())
         setSourceLabel('')
         setFolderName('')
         setQuotaWarning(res.quota_warning || null)
         setArchiveReport(report)
-        const emptyMsg = isArchive
+        const safeEmptyFallback = isArchive
           ? '压缩包中未检测到有效下载链接（请核对提示信息或输入解压密码后重试）'
+          : '所选文件中未检测到有效下载链接'
+        const rawEmptyMsg = isArchive
+          ? safeEmptyFallback
           : `${res.doc_kind || '文件'} 中未检测到有效下载链接`
         if (isArchive) {
-          setArchiveParseError(emptyMsg)
+          setArchiveParseError(safeEmptyFallback)
         }
-        toast.error(emptyMsg)
+        toastPrivacyMessage('error', safeEmptyFallback, rawEmptyMsg)
         return
       }
       if (!userEditedPathRef.current && res.resolved_save_path) {
-        setSavePath((prev) => prev || res.resolved_save_path || '')
+        // P1-05: Always apply new file's derived path instead of keeping previous file's auto-derived path
+        savePathSourceRef.current = 'parsed'
+        setSavePath(res.resolved_save_path)
       }
       const nextFolder =
         res.resolved_folder_name !== undefined
           ? res.resolved_folder_name
           : res.suggested_folder_name || ''
+      setFileParseReady(true)
       applyParsedResult(
         res.links,
         nextFolder,
@@ -225,66 +374,89 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
       )
       toast.success(`已识别 ${res.link_count} 个链接，确认勾选后即可投递`)
     } catch (err: any) {
+      if (
+        !mountedRef.current ||
+        seq !== parseReqSeqRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
+      setFileParseReady(false)
       const errMsg = err?.message || '文件解析失败'
       if (isArchive) {
         setArchiveParseError(errMsg)
       }
-      toast.error(errMsg)
+      toastPrivacyError(err, '文件解析失败')
     } finally {
-      setParsingFile(false)
+      if (
+        mountedRef.current &&
+        seq === parseReqSeqRef.current &&
+        startAuthGen === getAuthSessionGen() &&
+        startEpoch === getClientCacheEpoch() &&
+        startScope === getCurrentAccountScope()
+      ) {
+        setParsingFile(false)
+      }
     }
   }
 
   const handleFileSelected = async (file: File) => {
-    if (parsingFile) return
+    if (parsingFile || submitting) return
+    // P1-05: Invalidate old preview & clear old rawText BEFORE size check so oversized files never leave stale links active
+    draftVersionRef.current += 1
+    invalidateParsedPreview(false)
+    setRawText('')
+    setInputSource('file')
     if (file.size > MAX_UPLOAD_BYTES) {
       toast.error('文件大小超过 10MB 上限（压缩包仅支持 ≤10MB 白名单提取内部文本链接）')
       return
     }
     const isArchive = isArchiveFilename(file.name)
-    // Cascade state reset before parsing new file to prevent stale cross-file leakage
-    setParsedLinks([])
-    setSelectedIndexes(new Set())
-    setSourceLabel('')
-    setFolderName('')
-    setQuotaWarning(null)
-    setArchiveReport(null)
-    setArchiveParseError(null)
-    setArchivePassword('')
-    setShowArchivePassword(false)
     setSelectedArchiveFile(isArchive ? file : null)
 
     await runFileParse(file)
   }
 
   const handleReparseArchive = async () => {
-    if (!selectedArchiveFile || parsingFile || privacyMode) return
+    if (!selectedArchiveFile || parsingFile || submitting || privacyMode) return
     await runFileParse(selectedArchiveFile, archivePassword)
   }
 
   const handleClearArchiveSelection = () => {
-    if (parsingFile) return
-    setSelectedArchiveFile(null)
-    setArchivePassword('')
-    setShowArchivePassword(false)
-    setArchiveParseError(null)
-    setArchiveReport(null)
+    if (parsingFile || submitting) return
+    draftVersionRef.current += 1
+    invalidateParsedPreview(false)
+    setInputSource('text')
   }
 
   const handleParseText = async () => {
-    if (parsingText) return
-    if (!rawText.trim()) {
+    if (parsingText || submitting) return
+    const textToParse = rawText
+    if (!textToParse.trim()) {
       toast.error('请先粘贴包含链接的文本')
       return
     }
+    draftVersionRef.current += 1
+    setInputSource('text')
+    invalidateParsedPreview(false)
+    const seq = ++parseReqSeqRef.current
+    const startAuthGen = getAuthSessionGen()
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
     setParsingText(true)
-    setSelectedArchiveFile(null)
-    setArchivePassword('')
-    setShowArchivePassword(false)
-    setArchiveParseError(null)
-    setArchiveReport(null)
     try {
-      const res = await api.parseText(rawText)
+      const res = await api.parseText(textToParse)
+      if (
+        !mountedRef.current ||
+        seq !== parseReqSeqRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
       if (!res.links || res.links.length === 0) {
         toast.error('未从文本中识别到 magnet / ed2k / thunder / torrent 链接')
         return
@@ -296,15 +468,36 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
         res.quota_warning,
         null,
       )
+      // P1-05: Clear one-time paste input area immediately after populating structured preview links
+      setRawText('')
       toast.success(`已识别 ${res.link_count} 个链接`)
     } catch (err: any) {
-      toast.error(err?.message || '文本解析失败')
+      if (
+        !mountedRef.current ||
+        seq !== parseReqSeqRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
+      toastPrivacyError(err, '文本解析失败')
     } finally {
-      setParsingText(false)
+      if (
+        mountedRef.current &&
+        seq === parseReqSeqRef.current &&
+        startAuthGen === getAuthSessionGen() &&
+        startEpoch === getClientCacheEpoch() &&
+        startScope === getCurrentAccountScope()
+      ) {
+        setParsingText(false)
+      }
     }
   }
 
   const toggleIndex = (idx: number) => {
+    if (submitting) return
+    draftVersionRef.current += 1
     setSelectedIndexes((prev) => {
       const next = new Set(prev)
       if (next.has(idx)) next.delete(idx)
@@ -314,6 +507,8 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
   }
 
   const toggleAll = () => {
+    if (submitting) return
+    draftVersionRef.current += 1
     if (selectedIndexes.size === parsedLinks.length) {
       setSelectedIndexes(new Set())
     } else {
@@ -321,12 +516,84 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
     }
   }
 
+  const submitBlockedByFileMode =
+    inputSource === 'file' &&
+    (!fileParseReady || parsedLinks.length === 0 || selectedIndexes.size === 0)
+
   const handleSubmit = async () => {
-    if (submitting) return
+    if (submitting || parsingFile || parsingText) return
     if (statusLoaded && !authorized) {
       toast.error('115 开放平台尚未授权，请先完成扫码绑定')
       return
     }
+    // P1-03C: Block submission whenever 115 account UID identity is not verified
+    if (!identityVerified || !isKnownAccountScope(getCurrentAccountScope())) {
+      toast.error('当前 115 账号身份尚未确认，请先刷新获取最新账号状态后再提交')
+      return
+    }
+    if (inputSource === 'file') {
+      // P1-05: In file mode, NEVER fall back to stale raw_text
+      if (!fileParseReady || parsedLinks.length === 0) {
+        toast.error('当前文件尚未解析出有效链接，请先完成解析（或重新输入密码解析）后再提交')
+        return
+      }
+      const chosenLinks = parsedLinks
+        .filter((l) => selectedIndexes.has(l.index))
+        .map((l) => l.link)
+      if (chosenLinks.length === 0) {
+        toast.error('请至少勾选 1 个有效链接')
+        return
+      }
+      const startDraftVer = draftVersionRef.current
+      const startAuthGen = getAuthSessionGen()
+      const startEpoch = getClientCacheEpoch()
+      const startScope = getCurrentAccountScope()
+      setSubmitting(true)
+      try {
+        const res = await api.submitDownload({
+          links: chosenLinks,
+          save_path: savePath.trim() || undefined,
+          custom_folder_name: folderName.trim() || undefined,
+          notify_tg: notifyTg,
+          remember_path: rememberPath,
+        })
+        // P1-03B: Discard late submit toast, draft clear & navigation after unmount/logout/relogin/account switch
+        if (
+          !mountedRef.current ||
+          startAuthGen !== getAuthSessionGen() ||
+          startEpoch !== getClientCacheEpoch() ||
+          startScope !== getCurrentAccountScope()
+        ) {
+          return
+        }
+        const livePrivacy = readStoredPrivacyMode()
+        toast.success(
+          `已投递 ${res.accepted_count} 个任务至 ${maskPath(res.target_display_path, livePrivacy)}`,
+        )
+        // P2-R03: Only wipe draft & navigate if no newer draft edits happened mid-flight
+        if (draftVersionRef.current === startDraftVer) {
+          setRawText('')
+          clearParsed()
+          onNavigate('tasks')
+        }
+      } catch (err: any) {
+        if (
+          !mountedRef.current ||
+          startAuthGen !== getAuthSessionGen() ||
+          startEpoch !== getClientCacheEpoch() ||
+          startScope !== getCurrentAccountScope()
+        ) {
+          return
+        }
+        toastPrivacyError(err, '提交下载失败')
+      } finally {
+        if (mountedRef.current) {
+          setSubmitting(false)
+        }
+      }
+      return
+    }
+
     const chosenLinks =
       parsedLinks.length > 0
         ? parsedLinks.filter((l) => selectedIndexes.has(l.index)).map((l) => l.link)
@@ -341,6 +608,10 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
       return
     }
 
+    const startDraftVer = draftVersionRef.current
+    const startAuthGen = getAuthSessionGen()
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
     setSubmitting(true)
     try {
       const res = await api.submitDownload({
@@ -351,14 +622,37 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
         notify_tg: notifyTg,
         remember_path: rememberPath,
       })
-      toast.success(`已投递 ${res.accepted_count} 个任务至 ${maskPath(res.target_display_path, privacyMode)}`)
-      setRawText('')
-      clearParsed()
-      onNavigate('tasks')
+      // P1-03B: Discard late submit toast, draft clear & navigation after unmount/logout/relogin/account switch
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
+      const livePrivacy = readStoredPrivacyMode()
+      toast.success(`已投递 ${res.accepted_count} 个任务至 ${maskPath(res.target_display_path, livePrivacy)}`)
+      // P2-R03: Only wipe draft & navigate if no newer draft edits happened mid-flight
+      if (draftVersionRef.current === startDraftVer) {
+        setRawText('')
+        clearParsed()
+        onNavigate('tasks')
+      }
     } catch (err: any) {
-      toast.error(err?.message || '提交下载失败')
+      if (
+        !mountedRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
+      toastPrivacyError(err, '提交下载失败')
     } finally {
-      setSubmitting(false)
+      if (mountedRef.current) {
+        setSubmitting(false)
+      }
     }
   }
 
@@ -434,6 +728,37 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
         </div>
       )}
 
+      {/* P1-03C: Unknown 115 Account Identity Guard Banner */}
+      {statusConfirmed && (!statusLoaded || authorized) && !identityVerified && (
+        <div
+          role="alert"
+          className="rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+          style={{
+            backgroundColor: 'var(--warning-soft)',
+            border: '1px solid var(--warning-border)',
+            color: 'var(--warning)',
+          }}
+        >
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-semibold">115 账号身份待确认，请先刷新状态</div>
+              <div className="leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                为避免跨账号误投递，需先确认当前 115 账号 UID 后才允许提交离线下载。
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAccountStatus(true)}
+            className="em-btn-secondary em-coarse-target h-11 sm:h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+            刷新账号状态
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg sm:text-xl font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
@@ -457,15 +782,17 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
           }}
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{privacyMode ? maskText(quotaWarning) : quotaWarning}</span>
+          <span>
+            {getPrivacySafeMessage('当前离线配额或接口存在告警，请稍后核对后再提交', quotaWarning, privacyMode)}
+          </span>
         </div>
       )}
 
       {/* Two-Column High-Efficiency Dispatch Workbench */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Left Column: Links Input + File Dropzone + Parsed Preview */}
-        <div className="lg:col-span-7 space-y-4">
-          <section className="em-panel rounded-xl space-y-3">
+        <div className="lg:col-span-7 space-y-4 min-w-0">
+          <section className="em-panel rounded-xl space-y-3 min-w-0 overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label
                 htmlFor="em-download-links"
@@ -478,7 +805,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
               <button
                 type="button"
                 onClick={() => void handleParseText()}
-                disabled={parsingText || !rawText.trim() || privacyMode}
+                disabled={parsingText || submitting || !rawText.trim() || privacyMode}
                 className="em-btn-secondary em-coarse-target h-11 sm:h-8 min-w-[106px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
               >
                 {parsingText && (
@@ -491,16 +818,22 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
               id="em-download-links"
               rows={7}
               value={privacyMode ? (rawText.trim() ? maskText(rawText) : '') : rawText}
-              readOnly={privacyMode}
+              readOnly={privacyMode || submitting}
+              disabled={submitting}
               onChange={(e) => {
-                if (!privacyMode) setRawText(e.target.value)
+                if (!privacyMode && !submitting) {
+                  draftVersionRef.current += 1
+                  setInputSource('text')
+                  setRawText(e.target.value)
+                  invalidateParsedPreview(false)
+                }
               }}
               placeholder={
                 privacyMode
                   ? '隐私脱敏模式已开启：链接文本已隐藏并锁定编辑（关闭顶栏隐私开关后可输入）'
                   : '粘贴 magnet:? / ed2k:// / thunder:// / .torrent 链接\n支持多行混合粘贴，首尾非链接标题行会自动提取为子目录名'
               }
-              className="em-input p-3 text-base sm:text-xs font-mono leading-relaxed resize-y"
+              className="em-input p-3 text-base sm:text-xs font-mono leading-relaxed resize-y disabled:opacity-65"
             />
             <p className="text-xs leading-relaxed flex items-start gap-1.5" style={{ color: 'var(--text-secondary)' }}>
               <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
@@ -514,46 +847,46 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
               <div
                 onDragOver={(e) => {
                   e.preventDefault()
-                  if (!parsingFile) setDragOver(true)
+                  if (!parsingFile && !submitting) setDragOver(true)
                 }}
                 onDragLeave={() => setDragOver(false)}
                 onDrop={(e) => {
                   e.preventDefault()
                   setDragOver(false)
-                  if (parsingFile) return
+                  if (parsingFile || submitting) return
                   const f = e.dataTransfer.files?.[0]
                   if (f) void handleFileSelected(f)
                 }}
                 onClick={() => {
-                  if (!parsingFile) fileInputRef.current?.click()
+                  if (!parsingFile && !submitting) fileInputRef.current?.click()
                 }}
                 role="button"
-                tabIndex={parsingFile ? -1 : 0}
-                aria-disabled={parsingFile}
+                tabIndex={parsingFile || submitting ? -1 : 0}
+                aria-disabled={parsingFile || submitting}
                 onKeyDown={(e) => {
-                  if (parsingFile) return
+                  if (parsingFile || submitting) return
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
                     fileInputRef.current?.click()
                   }
                 }}
                 className={`rounded-xl border border-dashed px-4 py-3.5 flex items-start gap-3 transition-colors ${
-                  parsingFile ? 'cursor-wait opacity-70' : 'cursor-pointer'
+                  parsingFile || submitting ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
                 }`}
                 style={{
-                  backgroundColor: dragOver && !parsingFile ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                  borderColor: dragOver && !parsingFile ? 'var(--accent)' : 'var(--border-control)',
+                  backgroundColor: dragOver && !parsingFile && !submitting ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                  borderColor: dragOver && !parsingFile && !submitting ? 'var(--accent)' : 'var(--border-control)',
                 }}
               >
                 <input
                   ref={fileInputRef}
                   type="file"
-                  disabled={parsingFile}
+                  disabled={parsingFile || submitting}
                   accept={ACCEPTED_LINK_FILE_EXTENSIONS}
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0]
-                    if (f && !parsingFile) void handleFileSelected(f)
+                    if (f && !parsingFile && !submitting) void handleFileSelected(f)
                     e.target.value = ''
                   }}
                 />
@@ -571,14 +904,14 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                     <Upload className="w-4 h-4" />
                   )}
                 </div>
-                <div className="min-w-0 space-y-0.5">
-                  <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <div className="min-w-0 flex-1 space-y-0.5 overflow-hidden">
+                  <div className="text-xs font-semibold break-words" style={{ color: 'var(--text-primary)' }}>
                     {parsingFile
                       ? '正在解析上传文件，请稍候…'
                       : '点击选择或将链接文档 / 压缩包拖拽到此处'}
                   </div>
-                  <div className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                    支持 .txt · .csv · .html/.htm · .xlsx/.xlsm/.xls · .torrent 与 ≤10MB 压缩包（.zip/.rar/.7z/.tar/.tar.gz/.tgz/.tar.bz2/.tar.xz）；压缩包仅白名单提取内部文本链接，自动过滤视频与可执行文件
+                  <div className="text-xs leading-relaxed break-words" style={{ color: 'var(--text-secondary)' }}>
+                    支持 .txt · .csv · .html · .htm · .xlsx · .xlsm · .xls · .torrent 与 ≤10MB 压缩包（.zip · .rar · .7z · .tar · .tar.gz · .tgz · .tar.bz2 · .tar.xz）；压缩包仅白名单提取内部文本链接，自动过滤视频与可执行文件
                   </div>
                 </div>
               </div>
@@ -636,7 +969,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                         </div>
                         <button
                           type="button"
-                          disabled={parsingFile}
+                          disabled={parsingFile || submitting}
                           onClick={handleClearArchiveSelection}
                           className="em-btn-secondary em-coarse-target h-11 w-11 sm:h-7 sm:w-7 rounded-lg inline-flex items-center justify-center shrink-0 disabled:opacity-45"
                           title="移除已选压缩包"
@@ -658,7 +991,11 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                         >
                           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                           <span style={{ color: 'var(--text-primary)' }}>
-                            {privacyMode ? maskText(archiveParseError) : archiveParseError}
+                            {getPrivacySafeErrorMessage(
+                              archiveParseError,
+                              '压缩包解析失败，请核对密码或文件格式',
+                              privacyMode,
+                            )}
                           </span>
                         </div>
                       )}
@@ -701,7 +1038,13 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                                 style={{ color: 'var(--text-primary)' }}
                               >
                                 {archiveReport.warnings.map((w, idx) => (
-                                  <li key={idx}>{privacyMode ? maskText(w) : w}</li>
+                                  <li key={idx}>
+                                    {getPrivacySafeMessage(
+                                      '压缩包中部分条目已被安全跳过或受密码保护',
+                                      w,
+                                      privacyMode,
+                                    )}
+                                  </li>
                                 ))}
                               </ul>
                             </div>
@@ -730,16 +1073,21 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                               value={
                                 privacyMode ? (archivePassword ? '••••••••' : '') : archivePassword
                               }
-                              readOnly={privacyMode}
-                              disabled={parsingFile}
+                              readOnly={privacyMode || submitting}
+                              disabled={parsingFile || submitting}
                               onChange={(e) => {
-                                if (!privacyMode) setArchivePassword(e.target.value)
+                                if (!privacyMode && !submitting) {
+                                  draftVersionRef.current += 1
+                                  setArchivePassword(e.target.value)
+                                  invalidateParsedPreview(true)
+                                }
                               }}
                               onKeyDown={(e) => {
                                 if (
                                   e.key === 'Enter' &&
                                   !e.nativeEvent.isComposing &&
                                   !parsingFile &&
+                                  !submitting &&
                                   !privacyMode &&
                                   selectedArchiveFile
                                 ) {
@@ -757,7 +1105,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                             />
                             <button
                               type="button"
-                              disabled={privacyMode || parsingFile}
+                              disabled={privacyMode || parsingFile || submitting}
                               onClick={() => setShowArchivePassword((v) => !v)}
                               className="em-btn-secondary em-coarse-target h-11 w-11 sm:h-9 sm:w-9 rounded-lg inline-flex items-center justify-center shrink-0 disabled:opacity-45"
                               title={
@@ -784,7 +1132,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                           </div>
                           <button
                             type="button"
-                            disabled={parsingFile || privacyMode || !selectedArchiveFile}
+                            disabled={parsingFile || submitting || privacyMode || !selectedArchiveFile}
                             onClick={() => void handleReparseArchive()}
                             className="em-btn-secondary em-coarse-target h-11 sm:h-9 min-w-[110px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-45"
                           >
@@ -831,15 +1179,21 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={submitting}
                     onClick={toggleAll}
-                    className="em-btn-secondary em-coarse-target h-11 sm:h-7 px-3 sm:px-2.5 rounded-lg text-xs tabular-nums"
+                    className="em-btn-secondary em-coarse-target h-11 sm:h-7 px-3 sm:px-2.5 rounded-lg text-xs tabular-nums disabled:opacity-45"
                   >
                     {selectedIndexes.size === parsedLinks.length ? '取消全选' : '全选'} ({selectedIndexes.size}/{parsedLinks.length})
                   </button>
                   <button
                     type="button"
-                    onClick={clearParsed}
-                    className="em-btn-danger em-coarse-target h-11 w-11 sm:h-7 sm:w-7 rounded-lg inline-flex items-center justify-center"
+                    disabled={submitting}
+                    onClick={() => {
+                      if (submitting) return
+                      draftVersionRef.current += 1
+                      clearParsed()
+                    }}
+                    className="em-btn-danger em-coarse-target h-11 w-11 sm:h-7 sm:w-7 rounded-lg inline-flex items-center justify-center disabled:opacity-45"
                     aria-label="清空预览列表"
                     title="清空预览"
                   >
@@ -909,7 +1263,13 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                       <ul className="space-y-1 min-w-0" style={{ color: 'var(--text-primary)' }}>
                         {archiveReport.warnings.map((w, idx) => (
-                          <li key={idx}>{privacyMode ? maskText(w) : w}</li>
+                          <li key={idx}>
+                            {getPrivacySafeMessage(
+                              '压缩包中部分条目已被安全跳过或受密码保护',
+                              w,
+                              privacyMode,
+                            )}
+                          </li>
                         ))}
                       </ul>
                     </div>
@@ -934,7 +1294,7 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                           toggleIndex(item.index)
                         }
                       }}
-                      className="flex items-start gap-2.5 px-3.5 py-2.5 cursor-pointer transition-colors"
+                      className="flex items-start gap-2.5 px-3.5 py-2.5 min-h-[44px] cursor-pointer transition-colors"
                       style={{
                         backgroundColor: checked ? 'var(--accent-soft)' : 'transparent',
                         opacity: checked ? 1 : 0.6,
@@ -1006,11 +1366,15 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      disabled={submitting}
                       onClick={() => {
+                        if (submitting) return
+                        draftVersionRef.current += 1
                         userEditedPathRef.current = true
+                        savePathSourceRef.current = 'manual'
                         setSavePath(f.path)
                       }}
-                      className="text-left rounded-lg px-3 py-2.5 transition-colors active:scale-[0.98] flex items-start justify-between gap-2 cursor-pointer"
+                      className="text-left rounded-lg px-3 py-2.5 transition-colors active:scale-[0.98] flex items-start justify-between gap-2 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
                       style={{
                         backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                         border: `1px solid ${active ? 'var(--accent)' : 'var(--border-control)'}`,
@@ -1057,15 +1421,18 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                 id="em-download-path"
                 type="text"
                 value={privacyMode ? maskPath(savePath) : savePath}
-                readOnly={privacyMode}
+                readOnly={privacyMode || submitting}
+                disabled={submitting}
                 onChange={(e) => {
-                  if (!privacyMode) {
+                  if (!privacyMode && !submitting) {
+                    draftVersionRef.current += 1
                     userEditedPathRef.current = true
+                    savePathSourceRef.current = 'manual'
                     setSavePath(e.target.value)
                   }
                 }}
                 placeholder={privacyMode ? '/•••/•••（隐私脱敏模式已锁定）' : '/影视/电影/外语电影'}
-                className="em-input h-9 px-3 text-base sm:text-xs font-mono"
+                className="em-input h-9 px-3 text-base sm:text-xs font-mono disabled:opacity-65"
               />
             </div>
 
@@ -1086,12 +1453,16 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                   id="em-download-subfolder-main"
                   type="text"
                   value={privacyMode ? maskResourceName(folderName) : folderName}
-                  readOnly={privacyMode}
+                  readOnly={privacyMode || submitting}
+                  disabled={submitting}
                   onChange={(e) => {
-                    if (!privacyMode) setFolderName(e.target.value)
+                    if (!privacyMode && !submitting) {
+                      draftVersionRef.current += 1
+                      setFolderName(e.target.value)
+                    }
                   }}
                   placeholder={privacyMode ? '••••••（隐私脱敏模式已锁定）' : '留空则按默认规则自动归档'}
-                  className="em-input h-9 px-3 text-base sm:text-xs"
+                  className="em-input h-9 px-3 text-base sm:text-xs disabled:opacity-65"
                 />
               </div>
             )}
@@ -1099,7 +1470,14 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
             <button
               type="button"
               onClick={() => void handleSubmit()}
-              disabled={submitting || (statusLoaded && !authorized)}
+              disabled={
+                submitting ||
+                parsingFile ||
+                parsingText ||
+                (statusLoaded && !authorized) ||
+                !identityVerified ||
+                submitBlockedByFileMode
+              }
               className="em-btn-primary em-coarse-target w-full h-11 sm:h-10 rounded-xl text-sm inline-flex items-center justify-center gap-2 disabled:opacity-55"
             >
               {submitting ? (
@@ -1139,26 +1517,40 @@ export default function DownloadPage({ onNavigate, onTriggerQr }: Props) {
                   id="em-download-subfolder"
                   type="text"
                   value={privacyMode ? maskResourceName(folderName) : folderName}
-                  readOnly={privacyMode}
+                  readOnly={privacyMode || submitting}
+                  disabled={submitting}
                   onChange={(e) => {
-                    if (!privacyMode) setFolderName(e.target.value)
+                    if (!privacyMode && !submitting) {
+                      draftVersionRef.current += 1
+                      setFolderName(e.target.value)
+                    }
                   }}
                   placeholder={privacyMode ? '••••••（隐私脱敏模式已锁定）' : '例如：2026-4K合集'}
-                  className="em-input h-9 px-3 text-base sm:text-xs"
+                  className="em-input h-9 px-3 text-base sm:text-xs disabled:opacity-65"
                 />
               </div>
 
               <div className="space-y-3 pt-1">
                 <ThemedCheckbox
                   checked={rememberPath}
-                  onChange={setRememberPath}
+                  onChange={(v) => {
+                    if (!submitting) {
+                      draftVersionRef.current += 1
+                      setRememberPath(v)
+                    }
+                  }}
                   label="将本次保存路径记住为默认下载目录"
                   description="下次打开下载页或快速投递台时自动预填该目录"
                 />
 
                 <ThemedCheckbox
                   checked={notifyTg}
-                  onChange={setNotifyTg}
+                  onChange={(v) => {
+                    if (!submitting) {
+                      draftVersionRef.current += 1
+                      setNotifyTg(v)
+                    }
+                  }}
                   label="离线下载完成后同步推送汇总至 Telegram"
                   description="仅当 Telegram Bot 已启用并在线时推送"
                 />

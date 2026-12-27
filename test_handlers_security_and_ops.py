@@ -118,7 +118,7 @@ def test_p0_01_video_handler_tempdir_isolation_and_streaming_sha1():
                     return False
 
                 async def get_messages(self, bot_name, limit=5):
-                    return [MagicMock(media=True)]
+                    return [MagicMock(id=55, chat_id=100, media=True, video=True, document=None, file_unique_id="uniq_vid_55")]
 
                 async def download_media(self, msg, file=None):
                     assert os.path.dirname(file).startswith(os.path.join(fake_temp, "tg_video_"))
@@ -142,7 +142,15 @@ def test_p0_01_video_handler_tempdir_isolation_and_streaming_sha1():
             )
             ctx = MagicMock(
                 bot=bot,
-                user_data={"video": {"file_name": "../../evil.webm", "chat_id": 100, "message_id": 55}},
+                user_data={
+                    "video": {
+                        "file_name": "../../evil.webm",
+                        "chat_id": 100,
+                        "message_id": 55,
+                        "media_kind": "video",
+                        "file_unique_id": "uniq_vid_55",
+                    }
+                },
             )
 
             asyncio.run(video_handler.select_sub_category_video(upd, ctx))
@@ -259,7 +267,9 @@ def test_p0_03_cloud_cache_bounded_and_hash_bound_deletion():
     item_text, item_markup = menu_handler.build_cloud_item_view(100, 6, "1", p6_prefix)
     assert p6_hash in item_text
     del_cbs = [btn.callback_data for row in item_markup.inline_keyboard for btn in row]
-    assert f"panel:cloud_del:6:1:{p6_prefix}:1" in del_cbs
+    del_keep_cb = next((cb for cb in del_cbs if cb.startswith(f"panel:cloud_del:6:1:{p6_prefix}:0:")), None)
+    del_src_cb = next((cb for cb in del_cbs if cb.startswith(f"panel:cloud_del:6:1:{p6_prefix}:1:")), None)
+    assert del_keep_cb is not None and del_src_cb is not None
     for cb in del_cbs:
         assert len(cb.encode("utf-8")) <= 64
 
@@ -281,7 +291,7 @@ def test_p0_03_cloud_cache_bounded_and_hash_bound_deletion():
 
     fake_115.del_faild_offline_task.return_value = True
     q_ok = MagicMock(
-        data=f"panel:cloud_del:6:1:{p6_prefix}:0",
+        data=del_keep_cb,
         answer=AsyncMock(),
         edit_message_text=AsyncMock(),
         message=MagicMock(chat_id=100, message_id=500, text="cloud"),
@@ -292,7 +302,8 @@ def test_p0_03_cloud_cache_bounded_and_hash_bound_deletion():
             MagicMock(bot=bot),
         )
     )
-    fake_115.del_faild_offline_task.assert_called_once_with(p6_hash, False)
+    fake_115.del_faild_offline_task.assert_called_once()
+    assert fake_115.del_faild_offline_task.call_args.args[:2] == (p6_hash, False)
 
 
 # =====================================================================
@@ -310,22 +321,35 @@ def test_p0_04_05_p1_12_dedicated_folder_safe_cleanup_and_ratelimit_abort():
         {"link": "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"},
     ]
     cloud_tasks = [
-        {"url": links[0]["link"], "name": "Good.mp4", "status": 2, "percentDone": 100, "info_hash": "ih_good"},
-        {"url": links[1]["link"], "name": "Bad.mp4", "status": -1, "percentDone": 0, "info_hash": "ih_bad"},
+        {"url": links[0]["link"], "name": "Good.mp4", "status": 2, "percentDone": 100, "info_hash": "1" * 40, "wp_path_id": "8001"},
+        {"url": links[1]["link"], "name": "Bad.mp4", "status": -1, "percentDone": 0, "info_hash": "2" * 40, "wp_path_id": "8001"},
     ]
 
+    def _owned_submit_detail(urls, *, wp_path_id):
+        return {
+            "ok": True,
+            "wp_path_id": wp_path_id,
+            "results": [
+                {"url": u, "status": "created", "owned_by_current_submit": True}
+                for u in urls
+            ],
+        }
+
+    # 1a. Existing directory WITHOUT verified new file_id on cloud task -> safely skips batch_auto_clean,
+    #     and cleans owned terminal tasks by info_hash (delete_source_file=False)
     fake_115 = MagicMock()
-    fake_115.create_dir_for_file_with_status.return_value = (True, False)
-    fake_115.offline_download_specify_path_batch.return_value = True
-    fake_115.get_file_info.return_value = {"file_id": "cid_existing"}
-    fake_115.get_file_list.return_value = []
-    fake_115.get_offline_tasks_for_links.return_value = cloud_tasks
+    fake_115.create_dir_for_file_with_status.return_value = (True, False, "8001")
+    fake_115.offline_download_specify_path_batch_with_detail.side_effect = lambda urls, _p: _owned_submit_detail(urls, wp_path_id="8001")
+    fake_115.get_file_info.return_value = {"file_id": "8001"}
+    fake_115.get_file_list.return_value = [{"fid": "8100", "fn": "ExistingOld.mp4", "fc": "1"}]
+    fake_115.get_offline_tasks_for_links.side_effect = [[], cloud_tasks]
     fake_115.clear_cloud_task.return_value = True
     init.openapi_115 = fake_115
 
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_exist"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status"), \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.core.batch_task_manager.generate_magnet_txt_file", return_value=True), \
@@ -334,20 +358,61 @@ def test_p0_04_05_p1_12_dedicated_folder_safe_cleanup_and_ratelimit_abort():
             links, "/dl", 42, custom_folder_name="ExistingDir", tracker_id="dl_ex", origin_message_id=10
         )
 
-    assert fake_115.batch_auto_clean.call_args.kwargs["is_dedicated_folder"] is False
+    fake_115.batch_auto_clean.assert_not_called()
     del_calls = {c.args[0]: c.kwargs["delete_source_file"] for c in fake_115.del_faild_offline_task.call_args_list}
-    assert del_calls == {"ih_bad": False, "ih_good": False}
+    assert del_calls == {"2" * 40: False, "1" * 40: False}
 
+    # 1b. Existing directory WITH verified new file_id + consistent wp_path_id & owned_by_current_submit=True ->
+    #     calls batch_auto_clean with is_dedicated_folder=False, expected_dir_cid & verified_new_file_ids
+    cloud_tasks_verified = [
+        {**cloud_tasks[0], "file_id": "8101", "wp_path_id": "8001"},
+        {**cloud_tasks[1], "wp_path_id": "8001"},
+    ]
+    fake_115_v = MagicMock()
+    fake_115_v.create_dir_for_file_with_status.return_value = (True, False, "8001")
+    fake_115_v.offline_download_specify_path_batch_with_detail.side_effect = lambda urls, _p: _owned_submit_detail(urls, wp_path_id="8001")
+    fake_115_v.get_file_info.return_value = {"file_id": "8001"}
+    fake_115_v.get_file_list.return_value = [{"fid": "8100", "fn": "ExistingOld.mp4", "fc": "1"}]
+    fake_115_v.get_offline_tasks_for_links.side_effect = [[], cloud_tasks_verified]
+    fake_115_v.clear_cloud_task.return_value = True
+    init.openapi_115 = fake_115_v
+
+    with patch("app.handlers.download_handler.time.sleep"), \
+         patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_exist_v"), \
+         patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
+         patch("app.core.batch_task_manager.update_task_item_status"), \
+         patch("app.core.batch_task_manager.update_task_group_counts"), \
+         patch("app.core.batch_task_manager.generate_magnet_txt_file", return_value=True), \
+         patch("app.utils.message_queue.add_task_to_queue"):
+        download_handler._download_tasks_batch_impl(
+            links, "/dl", 42, custom_folder_name="ExistingDir", tracker_id="dl_ex_v", origin_message_id=10
+        )
+
+    assert fake_115_v.batch_auto_clean.call_args.kwargs["is_dedicated_folder"] is False
+    assert fake_115_v.batch_auto_clean.call_args.kwargs["expected_dir_cid"] == "8001"
+    assert fake_115_v.batch_auto_clean.call_args.kwargs["verified_new_file_ids"] == ["8101"]
+    del_calls_v = {c.args[0]: c.kwargs["delete_source_file"] for c in fake_115_v.del_faild_offline_task.call_args_list}
+    assert del_calls_v == {"2" * 40: False, "1" * 40: False}
+
+    # 1c. Newly created dedicated directory with verified dir_cid + owned new file_id:
+    #     RateLimitAPIError inside batch_auto_clean MUST immediately abort remaining post-processing!
+    cloud_tasks_rl = [
+        {**cloud_tasks[0], "file_id": "8201", "wp_path_id": "8002"},
+        {**cloud_tasks[1], "wp_path_id": "8002"},
+    ]
     fake_115_rl = MagicMock()
-    fake_115_rl.create_dir_for_file_with_status.return_value = (True, True)
-    fake_115_rl.offline_download_specify_path_batch.return_value = True
-    fake_115_rl.get_offline_tasks_for_links.return_value = cloud_tasks
+    fake_115_rl.create_dir_for_file_with_status.return_value = (True, True, "8002")
+    fake_115_rl.offline_download_specify_path_batch_with_detail.side_effect = lambda urls, _p: _owned_submit_detail(urls, wp_path_id="8002")
+    fake_115_rl.get_file_info.return_value = {"file_id": "8002"}
+    fake_115_rl.get_offline_tasks_for_links.side_effect = [[], cloud_tasks_rl]
     fake_115_rl.batch_auto_clean.side_effect = RateLimitAPIError("limit", code=770004)
     init.openapi_115 = fake_115_rl
 
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_rl"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status"), \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.core.batch_task_manager.generate_magnet_txt_file") as mock_txt, \
@@ -357,6 +422,8 @@ def test_p0_04_05_p1_12_dedicated_folder_safe_cleanup_and_ratelimit_abort():
         )
 
     assert fake_115_rl.batch_auto_clean.call_args.kwargs["is_dedicated_folder"] is True
+    assert fake_115_rl.batch_auto_clean.call_args.kwargs["expected_dir_cid"] == "8002"
+    assert fake_115_rl.batch_auto_clean.call_args.kwargs["verified_new_file_ids"] == ["8201"]
     fake_115_rl.clear_cloud_task.assert_not_called()
     fake_115_rl.del_faild_offline_task.assert_not_called()
     mock_txt.assert_not_called()
@@ -476,6 +543,11 @@ def test_p0_08_sync_handler_safe_fetch_traversal_and_atomic_swap():
         assert old_strm.exists()
         assert "本地 strm 未受影响" in q2.edit_message_text.await_args.kwargs["text"]
 
+        keep_nfo = existing_dir / "movie.nfo"
+        keep_nfo.write_text("<movie>keep</movie>", encoding="utf-8")
+
+        # 1. Manifest containing an escaping entry (`../../evil_outside.mp4`) MUST abort the ENTIRE swap,
+        #    leaving original directory completely intact!
         fake_115.get_sync_dir.side_effect = None
         fake_115.get_sync_dir.return_value = [
             "Sub/GoodMovie.mkv",
@@ -483,7 +555,18 @@ def test_p0_08_sync_handler_safe_fetch_traversal_and_atomic_swap():
         ]
         q3 = MagicMock(data="sync:sub:0:0", answer=AsyncMock(), edit_message_text=AsyncMock())
         asyncio.run(sync_handler.select_sub_category_sync(MagicMock(callback_query=q3, effective_user=MagicMock(id=42)), MagicMock(user_data={})))
+        assert old_strm.exists()
+        assert keep_nfo.exists()
+        assert not (existing_dir / "Sub" / "GoodMovie.strm").exists()
+        assert not (Path(base_dir) / "evil_outside.strm").exists()
+        assert "本地 strm 未受影响" in q3.edit_message_text.await_args.kwargs["text"]
+
+        # 2. Clean manifest (`["Sub/GoodMovie.mkv"]`) swaps atomically, replaces old .strm, and preserves non-.strm files!
+        fake_115.get_sync_dir.return_value = ["Sub/GoodMovie.mkv"]
+        q4 = MagicMock(data="sync:sub:0:0", answer=AsyncMock(), edit_message_text=AsyncMock())
+        asyncio.run(sync_handler.select_sub_category_sync(MagicMock(callback_query=q4, effective_user=MagicMock(id=42)), MagicMock(user_data={})))
         assert (existing_dir / "Sub" / "GoodMovie.strm").exists()
+        assert keep_nfo.exists()
         assert not (Path(base_dir) / "evil_outside.strm").exists()
         assert not old_strm.exists()
 
@@ -714,10 +797,21 @@ def test_p1_15_offline_and_av_reliability():
     m2 = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"
     fake_115_off = MagicMock()
     fake_115_off.get_quota_info.return_value = {"count": 100, "used": 0}
-    fake_115_off.offline_download_specify_path.return_value = True
+    fake_115_off.get_file_info.side_effect = lambda p: {"file_id": "7001" if p == "/PathA" else "7002"}
+    fake_115_off.offline_download_specify_path_with_detail.side_effect = lambda u, p: {
+        "ok": True,
+        "wp_path_id": "7001" if p == "/PathA" else "7002",
+        "results": [{
+            "url": u,
+            "status": "created",
+            "owned_by_current_submit": True,
+            "wp_path_id": "7001" if p == "/PathA" else "7002",
+            "info_hash": ("1" * 40) if u == m1 else ("2" * 40),
+        }],
+    }
     fake_115_off.get_offline_tasks_for_links.return_value = [
-        {"url": m1, "name": "SingleFile.mkv", "status": 2, "percentDone": 100, "info_hash": "ih_off_1"},
-        {"url": m2, "name": "SlowFile.mkv", "status": 1, "percentDone": 10, "info_hash": "ih_off_2"},
+        {"url": m1, "name": "SingleFile.mkv", "status": 2, "percentDone": 100, "info_hash": "1" * 40, "wp_path_id": "7001"},
+        {"url": m2, "name": "SlowFile.mkv", "status": 1, "percentDone": 10, "info_hash": "2" * 40, "wp_path_id": "7002"},
     ]
     fake_115_off.is_directory.return_value = False
     fake_115_off.get_files_from_dir.return_value = []
@@ -738,12 +832,13 @@ def test_p1_15_offline_and_av_reliability():
          patch("app.handlers.offline_task_handler.add_task_to_queue", side_effect=lambda *a, **kw: queued_off.append((a, kw))):
         offline_task_handler.try_to_offline2115_again()
 
-    submit_paths = [c.args[1] for c in fake_115_off.offline_download_specify_path.call_args_list]
+    submit_paths = [c.args[1] for c in fake_115_off.offline_download_specify_path_with_detail.call_args_list]
     assert submit_paths == ["/PathA", "/PathB"]
     fake_115_off.move_file.assert_called_once_with("/PathA/SingleFile.mkv", "/PathA/temp")
     fake_115_off.clear_cloud_task.assert_not_called()
     del_args = [(c.args[0], c.kwargs["delete_source_file"]) for c in fake_115_off.del_faild_offline_task.call_args_list]
-    assert del_args == [("ih_off_1", False), ("ih_off_2", False)]
+    # R4-P0-01: completed owned ih_off_1 is cleaned with delete_source_file=False; active (10%) ih_off_2 MUST NOT be deleted!
+    assert del_args == [("1" * 40, False)]
     assert queued_off and queued_off[0][1].get("parse_mode") == "HTML"
 
     assert av_download_handler.sanitize_av_number("../../SSIS-001") == "SSIS-001"
@@ -764,11 +859,27 @@ def test_p1_15_offline_and_av_reliability():
         assert mock_get.call_args.kwargs["timeout"] == 15
     assert len(res) == 1 and res[0]["magnet"].startswith("magnet:")
 
+    # 1. Newly created AV cloud task with explicit owned_by_current_submit=True ->
+    #    cleaned by exact info_hash (delete_source_file=False)
     fake_115_av = MagicMock()
-    fake_115_av.offline_download_specify_path.return_value = True
+    fake_115_av.get_file_info.return_value = {"file_id": "9001"}
+    fake_115_av.offline_download_specify_path_with_detail.return_value = {
+        "ok": True,
+        "wp_path_id": "9001",
+        "results": [{"url": res[0]["magnet"], "status": "created", "owned_by_current_submit": True}],
+    }
     fake_115_av.check_offline_download_success.return_value = (True, "raw_folder")
-    fake_115_av.get_offline_tasks_for_links.return_value = [
-        {"url": res[0]["magnet"], "info_hash": "ih_av_1", "status": 2, "percentDone": 100}
+    _av_done_task = {
+        "url": res[0]["magnet"],
+        "info_hash": "a" * 40,
+        "status": 2,
+        "percentDone": 100,
+        "wp_path_id": "9001",
+    }
+    fake_115_av.get_offline_tasks_for_links.side_effect = [
+        [],  # 1) pre-submit snapshot: not yet in cloud
+        [_av_done_task],  # 2) post-download ownership & terminal-state verification
+        [_av_done_task],  # 3) finally cleanup by exact info_hash
     ]
     init.openapi_115 = fake_115_av
     queued_av = []
@@ -777,10 +888,24 @@ def test_p1_15_offline_and_av_reliability():
         av_download_handler.download_task(res, "../SSIS-001", "/AV", 42)
 
     fake_115_av.clear_cloud_task.assert_not_called()
-    fake_115_av.del_faild_offline_task.assert_called_once_with("ih_av_1", delete_source_file=False)
+    fake_115_av.del_faild_offline_task.assert_called_once_with("a" * 40, delete_source_file=False)
     assert queued_av and queued_av[0][1].get("parse_mode") == "HTML"
     assert "**" not in queued_av[0][0][2]
     assert "&lt;Test&gt;" in queued_av[0][0][2]
+
+    # 2. Pre-existing AV cloud task (already present before submit) -> MUST be protected and NOT deleted!
+    fake_115_av_pre = MagicMock()
+    fake_115_av_pre.offline_download_specify_path.return_value = True
+    fake_115_av_pre.check_offline_download_success.return_value = (True, "raw_folder")
+    fake_115_av_pre.get_offline_tasks_for_links.return_value = [
+        {"url": res[0]["magnet"], "info_hash": "ih_av_existing", "status": 2, "percentDone": 100}
+    ]
+    init.openapi_115 = fake_115_av_pre
+    with patch("app.handlers.av_download_handler.get_av_cover", return_value=("", "AV Title <Test>")), \
+         patch("app.utils.message_queue.add_task_to_queue"):
+        av_download_handler.download_task(res, "../SSIS-001", "/AV", 42)
+    fake_115_av_pre.clear_cloud_task.assert_not_called()
+    fake_115_av_pre.del_faild_offline_task.assert_not_called()
 
 
 # =====================================================================
@@ -910,9 +1035,10 @@ def test_p2_09_auth_pkce_bool_update_type_message_and_no_unauth_doc_double_reply
     menu_handler.reset_panel_states()
 
     # 1. auth_handler: openapi_115 is None -> friendly error, no AttributeError
+    auth_handler.reset_active_auth_tasks()
     init.openapi_115 = None
     msg = MagicMock(message_id=10, reply_text=AsyncMock())
-    bot = MagicMock(set_message_reaction=AsyncMock(return_value=True))
+    bot = MagicMock(send_message=AsyncMock(), set_message_reaction=AsyncMock(return_value=True))
     asyncio.run(
         auth_handler.auth_pkce_115(
             MagicMock(message=msg, effective_user=MagicMock(id=42), effective_chat=MagicMock(id=100)),
@@ -921,29 +1047,34 @@ def test_p2_09_auth_pkce_bool_update_type_message_and_no_unauth_doc_double_reply
     )
     assert "尚未初始化" in msg.reply_text.await_args.args[0]
 
-    # 2. auth_handler: auth_pkce() returns False even though STALE tokens exist -> MUST report failure!
-    stale_client = MagicMock(access_token="stale_at", refresh_token="stale_rt")
-    stale_client.auth_pkce.return_value = False
-    init.openapi_115 = stale_client
-    msg.reply_text.reset_mock()
-    asyncio.run(
-        auth_handler.auth_pkce_115(
+    # 2. auth_handler: auth_pkce() runs in supervised background task and returns False even with STALE tokens ->
+    #    MUST report failure after background task completes!
+    async def _run_auth_bg(return_val: bool):
+        stale_client = MagicMock(access_token="stale_at", refresh_token="stale_rt")
+        stale_client.auth_pkce.return_value = return_val
+        init.openapi_115 = stale_client
+        msg.reply_text.reset_mock()
+        bot.send_message.reset_mock()
+        await auth_handler.auth_pkce_115(
             MagicMock(message=msg, effective_user=MagicMock(id=42), effective_chat=MagicMock(id=100)),
             MagicMock(bot=bot),
         )
-    )
-    assert "失败" in msg.reply_text.await_args.args[0]
+        assert "后台启动" in msg.reply_text.await_args.args[0]
+        bg_task = auth_handler._ACTIVE_AUTH_TASKS.get(42)
+        if bg_task is not None:
+            await bg_task
+        return bot.send_message.await_args.kwargs["text"]
 
-    # 3. auth_handler: auth_pkce() returns True -> reports success
-    stale_client.auth_pkce.return_value = True
-    msg.reply_text.reset_mock()
-    asyncio.run(
-        auth_handler.auth_pkce_115(
-            MagicMock(message=msg, effective_user=MagicMock(id=42), effective_chat=MagicMock(id=100)),
-            MagicMock(bot=bot),
-        )
-    )
-    assert "授权成功" in msg.reply_text.await_args.args[0]
+    fail_text = asyncio.run(_run_auth_bg(False))
+    assert "失败" in fail_text
+
+    # 3. auth_handler: auth_pkce() returns True -> reports success via background task
+    ok_text = asyncio.run(_run_auth_bg(True))
+    assert "授权成功" in ok_text
+    auth_handler.reset_active_auth_tasks()
+
+    stale_client = MagicMock(access_token="stale_at", refresh_token="stale_rt")
+    init.openapi_115 = stale_client
 
     # 4. menu_handler panel:auth strictly honors auth_pkce() bool return (False with stale tokens -> failure)
     async def _test_panel_auth_false():
@@ -1064,11 +1195,11 @@ def test_p2_10_strm_guard_sanitize_pending_tasks_ttl_grace_poll_and_dead_code():
         poll_round["n"] += 1
         if poll_round["n"] == 1:
             return []  # Not yet indexed on round 1!
-        return [{"url": m1, "name": "DelayedVisible.mkv", "status": 2, "percentDone": 100, "info_hash": "ih_delay"}]
+        return [{"url": m1, "name": "DelayedVisible.mkv", "status": 2, "percentDone": 100, "info_hash": "a" * 40}]
 
     fake_115 = MagicMock()
     fake_115.offline_download_specify_path_batch.return_value = True
-    fake_115.get_file_info.return_value = {"file_id": "cid_grace"}
+    fake_115.get_file_info.return_value = {"file_id": "9101"}
     fake_115.get_file_list.return_value = []
     fake_115.get_offline_tasks_for_links.side_effect = _grace_fetch
     init.openapi_115 = fake_115
@@ -1076,6 +1207,7 @@ def test_p2_10_strm_guard_sanitize_pending_tasks_ttl_grace_poll_and_dead_code():
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_grace"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status") as mock_item_st, \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.utils.message_queue.add_task_to_queue"):
@@ -1088,16 +1220,17 @@ def test_p2_10_strm_guard_sanitize_pending_tasks_ttl_grace_poll_and_dead_code():
     ed1 = "ed2k://|file|SameName.mp4|1000|11111111111111111111111111111111|/"
     ed2 = "ed2k://|file|SameName.mp4|1000|22222222222222222222222222222222|/"
     fake_115_dup = MagicMock()
-    fake_115_dup.create_dir_for_file_with_status.return_value = (True, True)
+    fake_115_dup.create_dir_for_file_with_status.return_value = (True, True, "9102")
     fake_115_dup.offline_download_specify_path_batch.return_value = True
     fake_115_dup.get_offline_tasks_for_links.return_value = []  # absent past grace rounds -> dir fallback
-    fake_115_dup.get_file_info.return_value = {"file_id": "cid_dup"}
-    fake_115_dup.get_file_list.return_value = [{"fn": "SameName.mp4", "fc": "1"}]  # ONLY 1 file exists!
+    fake_115_dup.get_file_info.return_value = {"file_id": "9102"}
+    fake_115_dup.get_file_list.return_value = [{"fid": "9201", "fn": "SameName.mp4", "fc": "1"}]  # ONLY 1 file exists!
     init.openapi_115 = fake_115_dup
 
     with patch("app.handlers.download_handler.time.sleep"), \
          patch("app.core.batch_task_manager.create_batch_task_group", return_value="grp_dup2"), \
          patch("app.core.batch_task_manager.save_batch_task_items"), \
+         patch("app.core.batch_task_manager.confirm_group_effective_target_path", return_value=True), \
          patch("app.core.batch_task_manager.update_task_item_status") as mock_dup_st, \
          patch("app.core.batch_task_manager.update_task_group_counts"), \
          patch("app.core.batch_task_manager.generate_magnet_txt_file", return_value=True), \

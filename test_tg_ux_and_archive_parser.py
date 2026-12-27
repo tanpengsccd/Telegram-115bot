@@ -246,7 +246,7 @@ def test_semantic_button_colors_across_panels_and_dialogs():
     # High-risk confirm dialog: confirm destroy = danger, cancel = neutral (anti-misclick!)
     bot = MagicMock(set_message_reaction=AsyncMock(return_value=True))
     q = MagicMock(
-        data="panel:cloud_clear_ask:1:1",
+        data=clm["⚠️ 清空全部记录"][0],
         answer=AsyncMock(),
         edit_message_text=AsyncMock(),
         message=MagicMock(chat_id=100, message_id=50, text="cloud"),
@@ -450,8 +450,8 @@ def test_message_queue_html_mode_and_batch_completion_collapsible_notification()
         fake_115.create_dir_for_file.return_value = True
         fake_115.offline_download_specify_path_batch.return_value = True
         fake_115.get_offline_tasks_for_links.return_value = [
-            {"url": m1, "name": "Movie_One.mkv", "status": 2, "percentDone": 100, "info_hash": "h1"},
-            {"url": m2, "name": "Movie_Two.mkv", "status": 2, "percentDone": 100, "info_hash": "h2"},
+            {"url": m1, "name": "Movie_One.mkv", "status": 2, "percentDone": 100, "info_hash": "1" * 40},
+            {"url": m2, "name": "Movie_Two.mkv", "status": 2, "percentDone": 100, "info_hash": "2" * 40},
         ]
         fake_115.clear_cloud_task.return_value = True
         init.openapi_115 = fake_115
@@ -870,7 +870,7 @@ def test_archive_size_gate_and_downloader_routing():
             async def disconnect(self):
                 self._connected = False
             async def get_messages(self, entity, ids=None):
-                return MagicMock(media=MagicMock(), file=MagicMock(size=20))
+                return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=20))
             async def iter_download(self, media, **kwargs):
                 yield b"PK\x03\x04large_payload"
 
@@ -1141,7 +1141,7 @@ def test_bot_api_file_too_big_fallback_and_other_handler_button_colors():
             async def get_me(self): return MagicMock(id=654321)
             async def start(self, bot_token=None): self._c = True
             async def disconnect(self): self._c = False
-            async def get_messages(self, entity, ids=None): return MagicMock(media=MagicMock(), file=MagicMock(size=10))
+            async def get_messages(self, entity, ids=None): return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=10))
             async def iter_download(self, media, **kwargs):
                 yield b"PK\x03\x04fb"
 
@@ -1485,7 +1485,7 @@ def test_telethon_concurrency_session_isolation_entity_none_and_redaction():
                 self._connected = False
                 self.disconnected = True
             async def get_messages(self, entity, ids=None):
-                return MagicMock(media=MagicMock(), file=MagicMock(size=100))
+                return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=100))
             async def iter_download(self, media, **kwargs):
                 nonlocal active_dl, max_concurrent
                 active_dl += 1
@@ -1542,7 +1542,7 @@ def test_telethon_concurrency_session_isolation_entity_none_and_redaction():
             async def start(self, bot_token=None): self._connected = True
             async def disconnect(self): self._connected = False
             async def get_messages(self, entity, ids=None):
-                return MagicMock(media=MagicMock(), file=MagicMock(size=10))
+                return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=10))
             async def iter_download(self, media, **kwargs):
                 yield b"ok"
 
@@ -1575,12 +1575,12 @@ def test_telethon_concurrency_session_isolation_entity_none_and_redaction():
                 if entity is not None:
                     raise ValueError("Could not find the input entity")
                 if ids == 101:
-                    return MagicMock(media=MagicMock(), file=MagicMock(size=4), peer_id=tl_types.PeerUser(42))
+                    return MagicMock(id=101, chat_id=None, media=MagicMock(), file=MagicMock(size=4), peer_id=tl_types.PeerUser(42))
                 if ids == 102:
-                    return MagicMock(media=MagicMock(), file=MagicMock(size=4), peer_id=tl_types.PeerChat(500))
+                    return MagicMock(id=102, chat_id=None, media=MagicMock(), file=MagicMock(size=4), peer_id=tl_types.PeerChat(500))
                 if ids == 103:
                     # Wrong peer! Must be rejected!
-                    return MagicMock(media=MagicMock(), file=MagicMock(size=4), peer_id=tl_types.PeerUser(999))
+                    return MagicMock(id=103, chat_id=None, media=MagicMock(), file=MagicMock(size=4), peer_id=tl_types.PeerUser(999))
                 return None
             async def iter_download(self, media, **kwargs):
                 yield b"data"
@@ -1629,8 +1629,8 @@ def test_telethon_concurrency_session_isolation_entity_none_and_redaction():
             async def disconnect(self): self._connected = False
             async def get_messages(self, entity, ids=None):
                 if ids == 201:
-                    return MagicMock(media=MagicMock(), file=MagicMock(size=2048))  # >= max_bytes=1024
-                return MagicMock(media=MagicMock(), file=MagicMock(size=512))  # forged small size
+                    return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=2048))  # >= max_bytes=1024
+                return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=512))  # forged small size
             async def iter_download(self, media, **kwargs):
                 self.iter_called = True
                 yield b"a" * 600
@@ -1671,7 +1671,7 @@ def test_telethon_concurrency_session_isolation_entity_none_and_redaction():
             async def start(self, bot_token=None): self._connected = True
             async def disconnect(self): self._connected = False
             async def get_messages(self, entity, ids=None):
-                return MagicMock(media=MagicMock(), file=MagicMock(size=1024))
+                return MagicMock(id=ids, chat_id=entity, peer_id=None, media=MagicMock(), file=MagicMock(size=1024))
             async def iter_download(self, media, **kwargs):
                 yield b"partial"
                 await asyncio.sleep(5.0)

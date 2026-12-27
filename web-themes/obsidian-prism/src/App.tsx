@@ -35,12 +35,19 @@ import { Toaster, toast } from 'sonner'
 import {
   ApiError,
   api,
+  clearAccountScopedCaches,
   clearAllClientCache,
+  markAuthSessionActive,
   setUnauthorizedHandler,
   type ThemeMode,
 } from '@shared/api/client'
 import { useColorMode } from '@shared/hooks/useColorMode'
-import { maskAccount, usePrivacyMode } from '@shared/hooks/usePrivacyMode'
+import {
+  getPrivacySafeErrorMessage,
+  maskAccount,
+  readStoredPrivacyMode,
+  usePrivacyMode,
+} from '@shared/hooks/usePrivacyMode'
 import {
   scrollToSettingAnchor,
   useUrlRouter,
@@ -179,12 +186,17 @@ export default function App() {
   })
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia
-      ? window.matchMedia('(max-width: 767px)').matches
+      ? window.matchMedia('(max-width: 1023px)').matches
       : false,
   )
 
-  // Unsaved settings navigation guard
+  // Unsaved settings navigation guard (synced to React state for reactive Toaster offset)
   const settingsDirtyRef = useRef(false)
+  const [settingsDirty, setSettingsDirty] = useState(false)
+  const [settingsSaveBarHeight, setSettingsSaveBarHeight] = useState(0)
+  const [topNavClearance, setTopNavClearance] = useState(68)
+  const desktopHeaderRef = useRef<HTMLElement | null>(null)
+  const mobileHeaderRef = useRef<HTMLElement | null>(null)
   const [pendingNav, setPendingNav] = useState<PendingNav | null>(null)
 
   // Debounced theme options persistence
@@ -197,10 +209,10 @@ export default function App() {
     (typeof window !== 'undefined' &&
       Boolean(new URLSearchParams(window.location.search).get('theme_preview')))
 
-  // Responsive viewport listener for Toaster placement (avoids mobile bottom nav)
+  // Responsive viewport listener for Toaster placement (aligns <= 1023px tablet/mobile to top-center to avoid bottom nav & sticky bar)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
-    const mq = window.matchMedia('(max-width: 767px)')
+    const mq = window.matchMedia('(max-width: 1023px)')
     const sync = () => setIsMobileViewport(mq.matches)
     sync()
     if (typeof mq.addEventListener === 'function') {
@@ -210,6 +222,37 @@ export default function App() {
     mq.addListener(sync)
     return () => mq.removeListener(sync)
   }, [])
+
+  // P2-05: Measure actual sticky top header height so top-center/top-right Toasts clear header on 390px, 601-1023px & desktop short pages
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const measure = () => {
+      const nodes = [desktopHeaderRef.current, mobileHeaderRef.current]
+      let maxBottom = 0
+      for (const el of nodes) {
+        if (!el) continue
+        const r = el.getBoundingClientRect()
+        if (r.height > 0 && r.bottom > 0 && r.top >= -1 && r.bottom <= 200) {
+          maxBottom = Math.max(maxBottom, Math.ceil(r.bottom))
+        }
+      }
+      setTopNavClearance(maxBottom > 0 ? maxBottom + 12 : 68)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    window.addEventListener('scroll', measure, { passive: true })
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure)
+      if (desktopHeaderRef.current) ro.observe(desktopHeaderRef.current)
+      if (mobileHeaderRef.current) ro.observe(mobileHeaderRef.current)
+    }
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('scroll', measure)
+      ro?.disconnect()
+    }
+  }, [tab, isMobileViewport, username, initialized])
 
   // Apply density & reduced-motion data attributes immediately to <html>
   useEffect(() => {
@@ -383,6 +426,10 @@ export default function App() {
 
   const handleDirtyChange = useCallback((dirty: boolean) => {
     settingsDirtyRef.current = dirty
+    setSettingsDirty(dirty)
+    if (!dirty) {
+      setSettingsSaveBarHeight(0)
+    }
   }, [])
 
   const guardedNavigate = useCallback(
@@ -419,6 +466,8 @@ export default function App() {
     if (!pendingNav) return
     const target = pendingNav
     settingsDirtyRef.current = false
+    setSettingsDirty(false)
+    setSettingsSaveBarHeight(0)
     setSettingsDiscardNonce((n) => n + 1)
     setPendingNav(null)
     navigate(target.tab, target.section, target.replace, target.taskFilter)
@@ -479,16 +528,25 @@ export default function App() {
   const handleLogout = async () => {
     if (loggingOut) return
     setLoggingOut(true)
+    let serverRevoked = false
     try {
       await api.logout()
+      serverRevoked = true
     } catch {
-      // Proceed clearing local session even if server session already expired
+      serverRevoked = false
     } finally {
       settingsDirtyRef.current = false
+      setSettingsDirty(false)
+      setSettingsSaveBarHeight(0)
+      clearAccountScopedCaches()
       clearAllClientCache()
       setUsername(null)
       setLoggingOut(false)
-      toast.success('已安全退出登录')
+      if (serverRevoked) {
+        toast.success('已安全退出登录')
+      } else {
+        toast.warning('本地已清理，但服务端会话吊销未确认，请检查网络后重新登录或再次退出')
+      }
     }
   }
 
@@ -866,7 +924,19 @@ export default function App() {
   }, [tab, section, cloudView, guardedNavigate, syncCloudViewUrl])
 
   const sidebarCollapsed = themeOptions.sidebar_collapsed
-  const toasterPosition = isMobileViewport ? 'top-center' : 'bottom-right'
+  const desktopSaveBarClearance =
+    tab === 'settings' && settingsDirty ? Math.max(84, settingsSaveBarHeight + 16) : 16
+  const useTopRightForShortSettings =
+    !isMobileViewport &&
+    tab === 'settings' &&
+    settingsDirty &&
+    typeof window !== 'undefined' &&
+    desktopSaveBarClearance > Math.floor(window.innerHeight * 0.45)
+  const toasterPosition = isMobileViewport
+    ? 'top-center'
+    : useTopRightForShortSettings
+    ? 'top-right'
+    : 'bottom-right'
   const toasterOffset = isMobileViewport ? 64 : 16
 
   if (checkingAuth) {
@@ -915,7 +985,7 @@ export default function App() {
               无法连接控制台服务
             </h1>
             <p className="text-xs sm:text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              {bootError}
+              {getPrivacySafeErrorMessage(bootError, '服务连接暂不可用，请检查服务状态后重试', privacyMode)}
             </p>
           </div>
           <div
@@ -957,6 +1027,7 @@ export default function App() {
           colorMode={mode}
           onColorModeChange={handleColorModeChange}
           onComplete={(u) => {
+            markAuthSessionActive()
             setInitialized(true)
             setUsername(u)
             toast.success('初始化完成，欢迎使用 Obsidian Prism')
@@ -974,8 +1045,9 @@ export default function App() {
           colorMode={mode}
           onColorModeChange={handleColorModeChange}
           onSuccess={(u) => {
+            markAuthSessionActive()
             setUsername(u)
-            toast.success(`欢迎回来，${maskAccount(u, privacyMode)}`)
+            toast.success(`欢迎回来，${maskAccount(u, readStoredPrivacyMode())}`)
           }}
         />
         <Toaster position={toasterPosition} offset={toasterOffset} richColors theme={resolved} />
@@ -1251,6 +1323,7 @@ export default function App() {
         >
           {/* Desktop Sticky Frosted Command Bar */}
           <header
+            ref={desktopHeaderRef}
             className="prism-desktop-header hidden md:flex sticky top-0 z-25 h-14 px-6 items-center justify-between gap-4 backdrop-blur-md shrink-0 transition-[height,padding] duration-150"
             style={{
               backgroundColor: 'var(--bg-glass)',
@@ -1290,21 +1363,23 @@ export default function App() {
             </nav>
 
             {/* Right Controls: Cmd+K Pill + 3-State Theme Switcher + Privacy + Active Skin Badge */}
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
-                className="h-8 px-3 rounded-xl flex items-center gap-2.5 text-xs cursor-pointer transition-[border-color,transform] duration-150 active:scale-[0.97]"
+                aria-label="搜索或执行命令"
+                title="搜索或执行命令 (⌘K)"
+                className="h-8 px-2.5 lg:px-3 rounded-xl flex items-center justify-center gap-2.5 text-xs cursor-pointer transition-[border-color,transform] duration-150 active:scale-[0.97]"
                 style={{
                   backgroundColor: 'var(--bg-subtle)',
                   border: '1px solid var(--border-control)',
                   color: 'var(--text-secondary)',
                 }}
               >
-                <Search className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                <span>搜索或执行命令…</span>
+                <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                <span className="hidden lg:inline">搜索或执行命令…</span>
                 <kbd
-                  className="px-1.5 py-0.5 text-xs font-mono rounded"
+                  className="hidden lg:inline px-1.5 py-0.5 text-xs font-mono rounded"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     color: 'var(--text-secondary)',
@@ -1342,7 +1417,8 @@ export default function App() {
 
           {/* Mobile Sticky Frosted Header */}
           <header
-            className="prism-mobile-header md:hidden sticky top-0 z-30 h-14 px-3.5 flex items-center justify-between gap-2 backdrop-blur-md transition-[height] duration-150"
+            ref={mobileHeaderRef}
+            className="prism-mobile-header md:hidden sticky top-0 z-30 h-14 px-2.5 sm:px-3.5 flex items-center justify-between gap-1.5 backdrop-blur-md transition-[height] duration-150"
             style={{
               backgroundColor: 'var(--bg-glass)',
               borderBottom: '1px solid var(--border-subtle)',
@@ -1350,8 +1426,8 @@ export default function App() {
               WebkitBackdropFilter: 'blur(12px)',
             }}
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <PrismBrandMark size={30} />
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+              <PrismBrandMark size={28} />
               <span
                 aria-current="page"
                 className="text-sm font-semibold truncate"
@@ -1361,21 +1437,55 @@ export default function App() {
               </span>
             </div>
 
-            <div className="prism-mobile-header-actions flex items-center gap-1.5 shrink-0">
+            <div className="prism-mobile-header-actions flex items-center gap-0.5 sm:gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
                 aria-label="打开命令面板"
-                className="relative w-9 h-9 rounded-xl flex items-center justify-center active:scale-[0.97] after:content-[''] after:absolute after:-inset-1"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-control)',
-                  color: 'var(--accent)',
-                }}
+                className="w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 active:scale-[0.97] transition-transform"
               >
-                <Search className="w-4 h-4" />
+                <span
+                  className="w-9 h-9 rounded-xl flex items-center justify-center"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-control)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  <Search className="w-4 h-4" />
+                </span>
               </button>
-              <ColorModeToggle mode={mode} onChange={handleColorModeChange} />
+              {/* QA P1-3 & P1-UI01: Collapse 3-state ColorModeToggle into a single 44x44px hit-area cycling button on <640px narrow phones */}
+              <button
+                type="button"
+                onClick={() => {
+                  const next = mode === 'light' ? 'dark' : mode === 'dark' ? 'system' : 'light'
+                  handleColorModeChange(next)
+                }}
+                aria-label={`切换外观模式（当前：${mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '跟随系统'}）`}
+                title={`点击切换浅/深/系统（当前：${mode === 'light' ? '浅色' : mode === 'dark' ? '深色' : '跟随系统'}）`}
+                className="sm:hidden w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 active:scale-[0.97] transition-transform"
+              >
+                <span
+                  className="w-9 h-9 rounded-xl flex items-center justify-center"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-control)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  {mode === 'light' ? (
+                    <Sun className="w-4 h-4" />
+                  ) : mode === 'dark' ? (
+                    <Moon className="w-4 h-4" />
+                  ) : (
+                    <Monitor className="w-4 h-4" />
+                  )}
+                </span>
+              </button>
+              <div className="hidden sm:inline-flex">
+                <ColorModeToggle mode={mode} onChange={handleColorModeChange} />
+              </div>
               <PrivacyModeToggle
                 privacyMode={privacyMode}
                 onToggle={handleTogglePrivacy}
@@ -1386,18 +1496,22 @@ export default function App() {
                 disabled={loggingOut}
                 onClick={() => void handleLogout()}
                 aria-label={loggingOut ? '退出中' : '退出登录'}
-                className="relative w-9 h-9 rounded-xl flex items-center justify-center active:scale-[0.97] disabled:opacity-50 after:content-[''] after:absolute after:-inset-1"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-control)',
-                  color: 'var(--text-secondary)',
-                }}
+                className="w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 active:scale-[0.97] transition-transform disabled:opacity-50"
               >
-                {loggingOut ? (
-                  <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
-                ) : (
-                  <LogOut className="w-4 h-4" />
-                )}
+                <span
+                  className="w-9 h-9 rounded-xl flex items-center justify-center"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-control)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {loggingOut ? (
+                    <Loader2 data-loading-spinner="true" className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
+                  ) : (
+                    <LogOut className="w-4 h-4" />
+                  )}
+                </span>
               </button>
             </div>
           </header>
@@ -1445,6 +1559,10 @@ export default function App() {
                   onSectionChange={(sec) => guardedNavigate('settings', sec)}
                   docsEnabled={docsEnabled}
                   onDirtyChange={handleDirtyChange}
+                  onSaveBarHeightChange={setSettingsSaveBarHeight}
+                  onUsernameChange={(nextUser) => {
+                    setUsername((prev) => (prev ? nextUser : prev))
+                  }}
                   discardSignal={settingsDiscardNonce}
                 />
               )}
@@ -1475,7 +1593,7 @@ export default function App() {
                   aria-label={item.label}
                   title={item.label}
                   onClick={() => guardedNavigate(item.id)}
-                  className="prism-mobile-nav-item min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors active:scale-[0.96]"
+                  className="prism-mobile-nav-item min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors active:scale-[0.96]"
                   style={{ color: active ? 'var(--accent)' : 'var(--text-secondary)' }}
                 >
                   <Icon className="w-[18px] h-[18px]" />
@@ -1489,7 +1607,7 @@ export default function App() {
               aria-label="系统设置"
               title="系统设置"
               onClick={() => guardedNavigate('settings', section)}
-              className="prism-mobile-nav-item min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors active:scale-[0.96]"
+              className="prism-mobile-nav-item min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors active:scale-[0.96]"
               style={{ color: tab === 'settings' ? 'var(--accent)' : 'var(--text-secondary)' }}
             >
               <Settings className="w-[18px] h-[18px]" />
@@ -1513,11 +1631,20 @@ export default function App() {
         {/* Native Accessible Cmd+K Command Palette */}
         <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} items={commandItems} />
 
-        {/* Top-Center Sonner Toaster (Never overlaps sticky bottom save bar OR top-right controls) */}
+        {/* Responsive Sonner Toaster: Desktop bottom-right with dynamic viewport-clearance save-bar avoidance, Tablet/Mobile top-center below header */}
         <Toaster
-          position="top-center"
-          offset={{ top: 12 }}
-          mobileOffset={{ top: 62, left: 12, right: 12 }}
+          position={toasterPosition}
+          offset={
+            isMobileViewport
+              ? { top: topNavClearance, left: 12, right: 12 }
+              : useTopRightForShortSettings
+              ? { top: topNavClearance, right: 16 }
+              : {
+                  bottom: desktopSaveBarClearance,
+                  right: 16,
+                }
+          }
+          mobileOffset={{ top: topNavClearance, left: 12, right: 12 }}
           richColors
           theme={resolved}
         />

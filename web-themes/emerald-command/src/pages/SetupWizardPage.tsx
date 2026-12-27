@@ -16,6 +16,12 @@ import { motion } from 'motion/react'
 import { api, type QrSession, type ThemeMode } from '@shared/api/client'
 import { QrSafeFrame } from '@shared/components/QrSafeFrame'
 import { TagChipInput } from '@shared/components/TagChipInput'
+import {
+  getPrivacySafeErrorMessage,
+  getPrivacySafeMessage,
+  maskUid,
+  usePrivacyMode,
+} from '@shared/hooks/usePrivacyMode'
 import { EmeraldBrandMark } from '../components/EmeraldBrandMark'
 import { EmeraldSwitch } from '../components/EmeraldSwitch'
 import { ColorModeToggle } from '../components/ColorModeToggle'
@@ -33,6 +39,7 @@ const STEPS = [
 ]
 
 export default function SetupWizardPage({ onComplete, colorMode, onColorModeChange }: Props) {
+  const { privacyMode } = usePrivacyMode()
   const [step, setStep] = useState<1 | 2 | 3>(1)
 
   const [username, setUsername] = useState('admin')
@@ -45,8 +52,12 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
   const [qrSession, setQrSession] = useState<QrSession | null>(null)
   const [qrLoading, setQrLoading] = useState(false)
   const [qrError, setQrError] = useState<string | null>(null)
+  const [authorizedAppId, setAuthorizedAppId] = useState('')
+  const qrBoundAppIdRef = useRef('')
   const pollTimerRef = useRef<number | null>(null)
   const pollGenRef = useRef(0)
+
+  const reauthRequired = Boolean(authorizedAppId && appId115.trim() !== authorizedAppId)
 
   const [tgEnabled, setTgEnabled] = useState(true)
   const [botToken, setBotToken] = useState('')
@@ -64,24 +75,51 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
     }
   }
 
+  // P1-R01 + P2-06: Unified QR session reset guarantees qrLoading & in-flight polls never leak across AppID changes
+  const resetQrSessionState = (clearAuthorized = false) => {
+    stopPoll()
+    qrBoundAppIdRef.current = ''
+    setQrLoading(false)
+    setQrRequested(false)
+    setQrSession(null)
+    setQrError(null)
+    if (clearAuthorized) {
+      setAuthorizedAppId('')
+    }
+  }
+
+  const leaveQrStep = () => {
+    if (qrSession?.status !== 'authorized') {
+      resetQrSessionState(false)
+    } else {
+      stopPoll()
+      setQrLoading(false)
+    }
+  }
+
   useEffect(() => {
     return () => stopPoll()
   }, [])
 
-  const schedulePoll = (sessionId: string, gen: number) => {
+  const schedulePoll = (sessionId: string, gen: number, boundAppId: string) => {
     pollTimerRef.current = window.setTimeout(async () => {
-      if (gen !== pollGenRef.current) return
+      if (gen !== pollGenRef.current || boundAppId !== qrBoundAppIdRef.current) return
       try {
         const st = await api.setupQrStatus(sessionId)
-        if (gen !== pollGenRef.current) return
+        if (gen !== pollGenRef.current || boundAppId !== qrBoundAppIdRef.current) return
         setQrSession(st)
-        if (st.status === 'authorized' || st.status === 'expired' || st.status === 'error') {
+        if (st.status === 'authorized') {
+          stopPoll()
+          setAuthorizedAppId(boundAppId)
+          return
+        }
+        if (st.status === 'expired' || st.status === 'error' || st.status === 'cancelled') {
           stopPoll()
           return
         }
-        schedulePoll(sessionId, gen)
+        schedulePoll(sessionId, gen, boundAppId)
       } catch (err: any) {
-        if (gen !== pollGenRef.current) return
+        if (gen !== pollGenRef.current || boundAppId !== qrBoundAppIdRef.current) return
         stopPoll()
         setQrError(err?.message || '轮询扫码状态失败，请重新生成二维码')
       }
@@ -107,24 +145,24 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
 
   const startQr = async () => {
     if (qrLoading) return
-    if (!appId115.trim()) {
+    const cleanAppId = appId115.trim()
+    if (!cleanAppId) {
       setError('请先填写 115 开放平台 AppID')
       return
     }
     setError('')
-    stopPoll()
+    resetQrSessionState(false)
     const gen = pollGenRef.current
+    qrBoundAppIdRef.current = cleanAppId
     setQrRequested(true)
     setQrLoading(true)
-    setQrError(null)
-    setQrSession(null)
     try {
-      const res = await api.setupQrStart(appId115.trim())
-      if (gen !== pollGenRef.current) return
+      const res = await api.setupQrStart(cleanAppId)
+      if (gen !== pollGenRef.current || cleanAppId !== qrBoundAppIdRef.current) return
       setQrSession(res)
-      schedulePoll(res.session_id, gen)
+      schedulePoll(res.session_id, gen, cleanAppId)
     } catch (err: any) {
-      if (gen !== pollGenRef.current) return
+      if (gen !== pollGenRef.current || cleanAppId !== qrBoundAppIdRef.current) return
       const msg = err?.message || '生成二维码失败，请核对 AppID 与网络连接'
       setQrError(msg)
       setError(msg)
@@ -137,16 +175,22 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
 
   const finishSetup = async () => {
     if (submitting) return
+    // P2-06: Block submission if AppID was changed after completing 115 QR authorization without re-authorizing
+    if (reauthRequired) {
+      setError('115 AppID 已变更但尚未重新扫码授权，请返回第 2 步重新扫码授权、恢复原 AppID 或显式解除旧绑定')
+      return
+    }
     setError('')
     setSubmitting(true)
     try {
+      const enableTg = tgEnabled && Boolean(botToken.trim())
       const res = await api.setupComplete({
         username: username.trim(),
         password,
         app_id_115: appId115.trim(),
-        tg_enabled: tgEnabled && Boolean(botToken.trim()),
-        bot_token: botToken.trim(),
-        allowed_users: allowedUserIds.join(', '),
+        tg_enabled: enableTg,
+        bot_token: enableTg ? botToken.trim() : '',
+        allowed_users: enableTg ? allowedUserIds.join(', ') : '',
         default_save_path: defaultPath.trim(),
       })
       stopPoll()
@@ -311,23 +355,32 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                 <label htmlFor="em-setup-appid" className="block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                   115 开放平台 AppID
                 </label>
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     id="em-setup-appid"
                     type="text"
                     value={appId115}
                     onChange={(e) => {
-                      setAppId115(e.target.value)
-                      if (error) setError('')
+                      const nextVal = e.target.value
+                      setAppId115(nextVal)
+                      if (qrBoundAppIdRef.current && nextVal.trim() !== qrBoundAppIdRef.current) {
+                        // P1-R01 + P2-06: Changing AppID resets QR session & qrLoading immediately
+                        resetQrSessionState(false)
+                        setError('AppID 已更改，原扫码授权会话已失效，请重新生成二维码并扫码授权')
+                      } else if (authorizedAppId && nextVal.trim() !== authorizedAppId) {
+                        setError('已授权的 AppID 被修改，请重新扫码授权、恢复原 AppID 或先解除旧绑定')
+                      } else if (error) {
+                        setError('')
+                      }
                     }}
                     placeholder="例如：100195123"
-                    className="em-input h-10 px-3 text-base sm:text-sm font-mono flex-1"
+                    className="em-input min-h-[44px] sm:h-10 px-3 text-base sm:text-sm font-mono flex-1 min-w-0"
                   />
                   <button
                     type="button"
                     onClick={() => void startQr()}
                     disabled={qrLoading}
-                    className="em-btn-secondary h-10 min-w-[114px] px-4 rounded-xl text-xs shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+                    className="em-btn-secondary w-full sm:w-auto min-h-[44px] sm:min-w-[116px] px-4 rounded-xl text-xs shrink-0 inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
                   >
                     {qrLoading && (
                       <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
@@ -335,6 +388,48 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                     <span>{qrLoading ? '生成中…' : '生成二维码'}</span>
                   </button>
                 </div>
+                {reauthRequired && (
+                  <div
+                    role="alert"
+                    className="rounded-xl px-3.5 py-2.5 space-y-2 text-xs leading-relaxed"
+                    style={{
+                      backgroundColor: 'var(--warning-soft)',
+                      border: '1px solid var(--warning-border)',
+                      color: 'var(--warning)',
+                    }}
+                  >
+                    <div style={{ color: 'var(--text-primary)' }}>
+                      已为原 AppID（<code className="font-mono">{authorizedAppId}</code>）完成扫码授权，但当前输入框中的 AppID 已改变。为防止配置与授权令牌错配，请使用新 AppID 重新扫码授权，或选择下方操作：
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          // P1-R01 + P2-06: Cancel any in-flight QR start/poll for the edited AppID before restoring
+                          resetQrSessionState(false)
+                          setAppId115(authorizedAppId)
+                          qrBoundAppIdRef.current = authorizedAppId
+                          setError('')
+                        }}
+                        className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs"
+                      >
+                        恢复原 AppID
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          // P1-R01: Unified reset clears qrLoading + in-flight poll + authorized binding
+                          resetQrSessionState(true)
+                          setAppId115('')
+                          setError('')
+                        }}
+                        className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs"
+                      >
+                        解除旧绑定并清空 AppID
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                   登录 <code className="font-mono">open.115.com</code> 开放平台创建应用即可获取数字 AppID；若暂时手头没有，可直接点击下方「跳过并继续」，稍后在「系统设置 → 核心凭证」补填。
                 </p>
@@ -353,7 +448,11 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                     size={208}
                     state={qrFrameState}
                     loadingLabel="正在生成 115 登录二维码…"
-                    errorMessage={qrError || qrSession?.message || '二维码已过期或获取失败'}
+                    errorMessage={getPrivacySafeMessage(
+                      '二维码已过期或获取失败，请重新生成',
+                      qrError || qrSession?.message,
+                      privacyMode,
+                    )}
                     onRetry={() => void startQr()}
                     retrying={qrLoading}
                     caption="使用手机 115 App 扫一扫确认授权"
@@ -384,7 +483,15 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                       }}
                     >
                       {qrSession.status === 'authorized' && <CheckCircle2 className="w-3.5 h-3.5" />}
-                      {qrSession.message}
+                      {getPrivacySafeMessage(
+                        qrSession.status === 'authorized'
+                          ? '115 授权成功'
+                          : qrFrameState === 'error'
+                          ? '二维码已过期或获取失败，请重新生成'
+                          : '请使用手机 115 App 扫码确认授权',
+                        qrSession.message,
+                        privacyMode,
+                      )}
                     </div>
                   )}
                 </div>
@@ -416,13 +523,13 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                     </label>
                     <input
                       id="em-setup-bot-token"
-                      type="text"
+                      type={privacyMode ? 'password' : 'text'}
                       value={botToken}
                       onChange={(e) => {
                         setBotToken(e.target.value)
                         if (error) setError('')
                       }}
-                      placeholder="123456:ABC-DEF..."
+                      placeholder={privacyMode ? '••••••（隐私模式）' : '123456:ABC-DEF...'}
                       className="em-input h-10 px-3 text-base sm:text-sm font-mono"
                     />
                     <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
@@ -455,7 +562,9 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                       values={allowedUserIds}
                       onChange={setAllowedUserIds}
                       ariaLabel="允许的 TG 用户 ID"
-                      placeholder="例如：123456789"
+                      placeholder={privacyMode ? '隐私模式下已隐藏明文输入' : '例如：123456789'}
+                      readOnly={privacyMode}
+                      formatDisplay={(id) => (privacyMode ? maskUid(id) : id)}
                       validate={(tok) => (/^-?\d+$/.test(tok) ? null : '须为数字 ID')}
                     />
                     <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
@@ -496,32 +605,34 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
                 color: 'var(--danger)',
               }}
             >
-              {error}
+              {getPrivacySafeErrorMessage(error, '操作失败，请检查配置或网络后重试', privacyMode)}
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-3 pt-2" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+          <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 pt-2" style={{ borderTop: '1px solid var(--border-subtle)' }}>
             {step > 1 ? (
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => {
                   setError('')
+                  if (step === 2) leaveQrStep()
                   setStep((step - 1) as 1 | 2)
                 }}
-                className="em-btn-secondary h-10 min-w-[104px] px-4 rounded-xl text-xs sm:text-sm inline-flex items-center justify-center gap-1.5"
+                className="em-btn-secondary w-full sm:w-auto min-h-[44px] sm:min-w-[104px] px-4 rounded-xl text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
                 <ArrowLeft className="w-4 h-4 shrink-0" />
                 <span>上一步</span>
               </button>
             ) : (
-              <div />
+              <div className="hidden sm:block" />
             )}
 
             {step === 1 && (
               <button
                 type="button"
                 onClick={nextFromStep1}
-                className="em-btn-primary h-10 min-w-[120px] px-6 rounded-xl text-sm inline-flex items-center justify-center gap-1.5"
+                className="em-btn-primary w-full sm:w-auto min-h-[44px] sm:min-w-[120px] px-6 rounded-xl text-sm inline-flex items-center justify-center gap-1.5"
               >
                 <span>下一步</span>
                 <ArrowRight className="w-4 h-4 shrink-0" />
@@ -531,14 +642,25 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
             {step === 2 && (
               <button
                 type="button"
+                disabled={reauthRequired}
                 onClick={() => {
+                  if (reauthRequired) {
+                    setError('AppID 已变更，请先使用新 AppID 重新扫码授权、恢复原 AppID 或解除旧绑定后再继续')
+                    return
+                  }
                   setError('')
-                  stopPoll()
+                  leaveQrStep()
                   setStep(3)
                 }}
-                className="em-btn-primary h-10 min-w-[136px] px-6 rounded-xl text-sm inline-flex items-center justify-center gap-1.5"
+                className="em-btn-primary w-full sm:w-auto min-h-[44px] sm:min-w-[136px] px-6 rounded-xl text-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                <span>{qrSession?.status === 'authorized' ? '下一步' : '跳过并继续'}</span>
+                <span>
+                  {reauthRequired
+                    ? '请先重新扫码或解除旧绑定'
+                    : qrSession?.status === 'authorized' || Boolean(authorizedAppId)
+                    ? '下一步'
+                    : '跳过并继续'}
+                </span>
                 <ArrowRight className="w-4 h-4 shrink-0" />
               </button>
             )}
@@ -547,8 +669,8 @@ export default function SetupWizardPage({ onComplete, colorMode, onColorModeChan
               <button
                 type="button"
                 onClick={() => void finishSetup()}
-                disabled={submitting}
-                className="em-btn-primary h-10 min-w-[196px] px-6 rounded-xl text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                disabled={submitting || reauthRequired}
+                className="em-btn-primary w-full sm:w-auto min-h-[44px] sm:min-w-[196px] px-6 rounded-xl text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 {submitting ? (
                   <>

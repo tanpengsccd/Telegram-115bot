@@ -16,7 +16,7 @@ export function EmeraldSwitch({ checked, disabled = false, onChange, ariaLabel }
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full cursor-pointer transition-[background-color,border-color,transform] duration-150 disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.97] disabled:active:scale-100 after:content-[''] after:absolute after:-inset-2.5"
+      className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full cursor-pointer transition-[background-color,border-color,transform] duration-150 disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.97] disabled:active:scale-100 after:content-[''] after:absolute after:-inset-3.5"
       style={{
         backgroundColor: checked ? 'var(--accent-solid)' : 'var(--bg-subtle)',
         border: `1px solid ${checked ? 'var(--accent-solid)' : 'var(--border-control)'}`,

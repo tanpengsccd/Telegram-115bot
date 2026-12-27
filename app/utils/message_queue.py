@@ -45,10 +45,13 @@ def add_task_to_queue(
     reply_to_message_id=None,
     parse_mode="MarkdownV2",
 ):
-    """向消息队列中添加任务（线程安全 + 同事件循环防死锁，支持引用原消息与自定义 parse_mode）"""
+    """向消息队列中添加任务（线程安全 + 同事件循环防死锁，消费者未就绪或已退出时直接返回 False 拒绝积压）"""
     global global_loop, message_queue
-    if global_loop is None or message_queue is None:
-        init.logger.error("事件循环或消息队列尚未初始化，无法添加任务到队列")
+    loop = global_loop
+    queue = message_queue
+    if loop is None or queue is None or loop.is_closed():
+        if getattr(init, "logger", None):
+            init.logger.error("消息队列消费者未就绪或已退出，拒绝入队以防消息静默积压")
         return False
 
     payload = (sub_user, post_url, message, keyboard, retry_count, reply_to_message_id, parse_mode)
@@ -58,14 +61,14 @@ def add_task_to_queue(
         except RuntimeError:
             running_loop = None
 
-        if running_loop is global_loop:
-            message_queue.put_nowait(payload)
+        if running_loop is loop:
+            queue.put_nowait(payload)
             init.logger.debug(
                 f"任务已同步入队(同loop): {sub_user}, {post_url}, reply={reply_to_message_id}, parse_mode={parse_mode}"
             )
             return True
 
-        future = asyncio.run_coroutine_threadsafe(message_queue.put(payload), global_loop)
+        future = asyncio.run_coroutine_threadsafe(queue.put(payload), loop)
         future.result(timeout=30)
         init.logger.debug(
             f"任务已添加到队列: {sub_user}, {post_url}, reply={reply_to_message_id}, parse_mode={parse_mode}, {message}"
@@ -104,8 +107,10 @@ def send_document_via_bot(chat_id, file_path, caption="", reply_to_message_id=No
         with open(file_path, "rb") as f:
             await bot_instance.send_document(document=f, **send_kwargs)
 
-    if global_loop is not None and global_bot is not None:
-        future = asyncio.run_coroutine_threadsafe(_send(global_bot), global_loop)
+    loop_ref = global_loop
+    bot_ref = global_bot
+    if loop_ref is not None and bot_ref is not None and not loop_ref.is_closed():
+        future = asyncio.run_coroutine_threadsafe(_send(bot_ref), loop_ref)
         future.result(timeout=60)
         return True
 
@@ -121,15 +126,28 @@ def send_document_via_bot(chat_id, file_path, caption="", reply_to_message_id=No
     )
     bot = Bot(token=init.get_bot_token(), request=request)
     loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(_send(bot))
-    finally:
+
+    async def _send_with_lifecycle():
         try:
-            res = bot.shutdown()
-            if inspect.isawaitable(res):
-                loop.run_until_complete(res)
-        except Exception:
-            pass
+            init_fn = getattr(bot, "initialize", None)
+            if callable(init_fn):
+                res = init_fn()
+                if inspect.isawaitable(res):
+                    await res
+            await _send(bot)
+        finally:
+            shutdown_fn = getattr(bot, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    res = shutdown_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+
+    try:
+        loop.run_until_complete(_send_with_lifecycle())
+    finally:
         loop.close()
     return True
 
@@ -286,18 +304,18 @@ async def _deliver_task(bot, task_data):
     init.logger.info(f"消息已发送至 {sub_user}")
 
 
-async def _drain_queue_bounded(bot, timeout_sec: float = _QUEUE_DRAIN_TIMEOUT_SEC):
+async def _drain_queue_bounded(bot, queue=None, timeout_sec: float = _QUEUE_DRAIN_TIMEOUT_SEC):
     """Best-effort bounded drain of already-enqueued tasks when worker is cancelled."""
-    global message_queue
-    if message_queue is None:
+    target_queue = queue if queue is not None else message_queue
+    if target_queue is None:
         return
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    while not message_queue.empty():
+    while not target_queue.empty():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         try:
-            task_data = message_queue.get_nowait()
+            task_data = target_queue.get_nowait()
         except asyncio.QueueEmpty:
             break
         try:
@@ -306,19 +324,21 @@ async def _drain_queue_bounded(bot, timeout_sec: float = _QUEUE_DRAIN_TIMEOUT_SE
             init.logger.warn(f"退出排空队列任务失败: {drain_err}")
         finally:
             try:
-                message_queue.task_done()
+                target_queue.task_done()
             except Exception:
                 pass
 
 
-async def queue_worker(loop, token):
+async def queue_worker(loop, token, ready_event=None):
+    """
+    后台队列处理任务：
+    - 先完成 bot.initialize() 后再发布 global_loop / global_bot / message_queue 并触发 ready_event；
+    - 初始化失败或消费者异常/取消退出时，在 finally 中立即撤销全局队列引用并执行 bot.shutdown()，
+      彻底杜绝消费者未就绪或已死亡后仍静默接受任务积压！
+    """
     global global_loop, message_queue, global_bot
-    """后台队列处理任务"""
-    global_loop = loop
 
-    if message_queue is None:
-        message_queue = asyncio.Queue()
-
+    local_queue = asyncio.Queue()
     import httpx
 
     proxy = (os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or None
@@ -330,25 +350,38 @@ async def queue_worker(loop, token):
         httpx_kwargs={"limits": httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=15.0)},
     )
     bot = Bot(token=token, request=request)
-    global_bot = bot
-    init.logger.info("消息队列线程启动成功！")
+    published = False
 
     try:
+        init_fn = getattr(bot, "initialize", None)
+        if callable(init_fn):
+            res = init_fn()
+            if inspect.isawaitable(res):
+                await res
+
+        global_loop = loop
+        global_bot = bot
+        message_queue = local_queue
+        published = True
+        if ready_event is not None:
+            ready_event.set()
+        init.logger.info("消息队列线程启动成功！")
+
         while True:
-            task_data = await message_queue.get()
+            task_data = await local_queue.get()
             task_marked_done = False
             sub_user, post_url, message, keyboard, retry_count, reply_to_message_id, parse_mode = _unpack_task_data(
                 task_data
             )
             try:
                 await _deliver_task(bot, task_data)
-                message_queue.task_done()
+                local_queue.task_done()
                 task_marked_done = True
                 await asyncio.sleep(3)
             except asyncio.CancelledError:
                 if not task_marked_done:
                     try:
-                        message_queue.task_done()
+                        local_queue.task_done()
                     except Exception:
                         pass
                 raise
@@ -367,21 +400,21 @@ async def queue_worker(loop, token):
                 )
                 try:
                     if retry_count < 2:
-                        await message_queue.put(
+                        await local_queue.put(
                             (sub_user, post_url, message, keyboard, retry_count + 1, reply_to_message_id, parse_mode)
                         )
-                        message_queue.task_done()
+                        local_queue.task_done()
                         task_marked_done = True
                         await asyncio.sleep(wait_sec)
                     else:
                         init.logger.error(f"❌ RetryAfter 重试次数已达上限，放弃消息: 用户[{sub_user}]")
-                        message_queue.task_done()
+                        local_queue.task_done()
                         task_marked_done = True
                 except Exception as retry_err:
                     init.logger.error(f"RetryAfter 重试处理失败: {retry_err}")
                     if not task_marked_done:
                         try:
-                            message_queue.task_done()
+                            local_queue.task_done()
                             task_marked_done = True
                         except Exception:
                             pass
@@ -402,11 +435,11 @@ async def queue_worker(loop, token):
 
                     if should_retry and retry_count < 2:
                         new_retry_count = retry_count + 1
-                        await message_queue.put(
+                        await local_queue.put(
                             (sub_user, post_url, message, keyboard, new_retry_count, reply_to_message_id, parse_mode)
                         )
                         init.logger.info(f"任务已重新入队，将进行第 {new_retry_count + 1} 次尝试")
-                        message_queue.task_done()
+                        local_queue.task_done()
                         task_marked_done = True
                         retry_delay = 5 * (2 ** retry_count)
                         await asyncio.sleep(retry_delay)
@@ -420,20 +453,31 @@ async def queue_worker(loop, token):
                                 f"❌ 任务因不可重试错误直接放弃: 用户[{sub_user}], 错误: {error_msg}"
                             )
                         init.logger.error(f"❌ 失败消息内容: {message}")
-                        message_queue.task_done()
+                        local_queue.task_done()
                         task_marked_done = True
                 except Exception as retry_error:
                     init.logger.error(f"重试处理失败: {retry_error}")
                     if not task_marked_done:
                         try:
-                            message_queue.task_done()
+                            local_queue.task_done()
                             task_marked_done = True
                         except Exception:
                             pass
     except asyncio.CancelledError:
-        await _drain_queue_bounded(bot)
+        if message_queue is local_queue:
+            message_queue = None
+        if published:
+            await _drain_queue_bounded(bot, queue=local_queue)
         raise
     finally:
+        if message_queue is local_queue:
+            message_queue = None
+        if global_bot is bot:
+            global_bot = None
+        if global_loop is loop:
+            global_loop = None
+        if ready_event is not None and not ready_event.is_set():
+            ready_event.set()
         shutdown_fn = getattr(bot, "shutdown", None)
         if callable(shutdown_fn):
             try:

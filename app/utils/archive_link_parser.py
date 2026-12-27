@@ -41,6 +41,7 @@ from app.utils.file_link_parser import (
     extract_links_from_txt_content,
     is_supported_link_document,
     parse_document_links,
+    preflight_zip_central_directory,
 )
 
 # Size, count, and time guardrails
@@ -48,6 +49,9 @@ MAX_ARCHIVE_SIZE_BYTES = 100 * 1024 * 1024       # Strict < 100MB
 MAX_SINGLE_MEMBER_BYTES = 10 * 1024 * 1024       # 10MB per extracted member
 MAX_TOTAL_EXTRACTED_BYTES = 50 * 1024 * 1024     # 50MB cumulative extracted bytes per archive
 MAX_PARSED_FILES = 500                           # Max whitelisted files parsed per archive
+MAX_ZIP_SCAN_ENTRIES = 10000                     # Max total ZIP/archive entries scanned (dirs + skipped + files)
+MAX_ZIP_CD_BYTES = 16 * 1024 * 1024              # Max ZIP central directory bytes allowed in preflight
+MAX_ARCHIVE_SCAN_ENTRIES = MAX_ZIP_SCAN_ENTRIES
 MAX_PARSE_TIMEOUT_SEC = 30.0                     # Max parse duration per archive
 MAX_PASSWORD_CANDIDATES = 20                     # Max password attempts per archive
 UNENCRYPTED_PASSWORD_SCAN_BYTES = 32 * 1024      # Scan up to 32KB per plain text file for password hints
@@ -203,7 +207,7 @@ class _PasswordGuessTimeoutError(Exception):
 
 
 class _ExtractionGuard:
-    """Tracks cumulative bytes, parsed file counts, and wall-clock deadline across an archive."""
+    """Tracks cumulative bytes, parsed file counts, scanned entries, and wall-clock deadline across an archive."""
 
     def __init__(
         self,
@@ -211,21 +215,32 @@ class _ExtractionGuard:
         max_single_bytes: int = MAX_SINGLE_MEMBER_BYTES,
         max_total_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
         max_parsed_files: int = MAX_PARSED_FILES,
+        max_scan_entries: int = MAX_ARCHIVE_SCAN_ENTRIES,
         timeout_sec: float = MAX_PARSE_TIMEOUT_SEC,
     ):
         self.max_single_bytes = max(1, int(max_single_bytes))
         self.max_total_bytes = max(1, int(max_total_bytes))
         self.max_parsed_files = max(1, int(max_parsed_files))
+        self.max_scan_entries = max(1, int(max_scan_entries))
         self.timeout_sec = max(0.1, float(timeout_sec))
         self.deadline = time.monotonic() + self.timeout_sec
         self.total_bytes = 0
         self.parsed_count = 0
+        self.scanned_entries = 0
         self.truncated_reason = ""
 
     def check_time(self) -> None:
         if time.monotonic() > self.deadline:
             self.truncated_reason = "timeout"
             raise _TimeoutLimitError("压缩包解析超时")
+
+    def count_scanned_entry(self) -> bool:
+        self.check_time()
+        self.scanned_entries += 1
+        if self.scanned_entries > self.max_scan_entries:
+            self.truncated_reason = "entry_count_limit"
+            return False
+        return True
 
     def remaining_time(self) -> float:
         return max(0.05, self.deadline - time.monotonic())
@@ -544,17 +559,25 @@ def extract_password_candidates(
     return [pwd for pwd, _ in _extract_password_candidates_with_meta(sources, max_candidates=max_candidates)]
 
 
-def _parse_inner_member_bytes(display_name: str, raw_bytes: bytes) -> Tuple[List[Tuple[str, str]], Optional[str]]:
+def _parse_inner_member_bytes(
+    display_name: str,
+    raw_bytes: bytes,
+    guard: Optional[_ExtractionGuard] = None,
+) -> Tuple[List[Tuple[str, str]], Optional[str]]:
     """
-    Parse links from an extracted whitelisted member.
+    Parse links from an extracted whitelisted member, forwarding outer time/byte budgets to nested parsers.
     Returns (pairs, decoded_plain_text_snippet_or_None).
     """
     _, ext = os.path.splitext(display_name.lower())
     text_snippet: Optional[str] = None
 
     if ext in ARCHIVE_ALLOWED_DOC_EXTENSIONS or ext in (".txt", ".csv", ".html", ".htm"):
+        parse_kwargs = {}
+        if guard is not None:
+            parse_kwargs["deadline"] = guard.deadline
+            parse_kwargs["max_total_bytes"] = max(1, guard.max_total_bytes - guard.total_bytes)
         try:
-            pairs, _, _ = parse_document_links(display_name, raw_bytes)
+            pairs, _, _ = parse_document_links(display_name, raw_bytes, **parse_kwargs)
         except UnicodeDecodeError:
             pairs = []
         if ext in (".txt", ".csv", ".html", ".htm"):
@@ -905,6 +928,21 @@ def _parse_zip_archive(
     ext_counter: Counter = Counter()
     raw_pairs: List[Tuple[str, str]] = []
 
+    # 0. Strict fail-closed preflight walks actual PK\x01\x02 central directory records BEFORE ZipFile()
+    ok_cd, total_cd_entries, _cd_size, reject_reason = preflight_zip_central_directory(
+        file_path,
+        max_entries=guard.max_scan_entries,
+        max_cd_bytes=MAX_ZIP_CD_BYTES,
+    )
+    if not ok_cd:
+        if reject_reason in ("entry_count_limit", "central_directory_size_limit"):
+            guard.truncated_reason = reject_reason
+            result.total_entries = total_cd_entries
+            result.truncated_reason = reject_reason
+            return _finalize_links(result, raw_pairs)
+        result.error_message = f"ZIP 文件损坏或中央目录校验不通过（{reject_reason}），已拒绝解析"
+        return result
+
     try:
         zf = zipfile.ZipFile(file_path, "r")
     except Exception as e:
@@ -921,41 +959,48 @@ def _parse_zip_archive(
         plain_entries: List[Tuple[zipfile.ZipInfo, str]] = []
         enc_entries: List[Tuple[zipfile.ZipInfo, str]] = []
 
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            # Skip symlinks stored inside ZIP
-            unix_mode = info.external_attr >> 16
-            if unix_mode and stat.S_ISLNK(unix_mode):
-                continue
+        try:
+            for info in zf.infolist():
+                # 统一将所有成员（含目录、符号链接、元数据与跳过项）计入条目上限与时间预算
+                if not guard.count_scanned_entry():
+                    break
+                if info.is_dir():
+                    continue
+                # Skip symlinks stored inside ZIP
+                unix_mode = info.external_attr >> 16
+                if unix_mode and stat.S_ISLNK(unix_mode):
+                    continue
 
-            decoded_name = _decode_zip_filename(info)
-            display_name = _sanitize_member_display_name(decoded_name)
-            if _is_ignored_metadata_entry(display_name):
-                continue
+                decoded_name = _decode_zip_filename(info)
+                display_name = _sanitize_member_display_name(decoded_name)
+                if _is_ignored_metadata_entry(display_name):
+                    continue
 
-            result.total_entries += 1
-            cat, ext_label = _classify_inner_extension(display_name)
-            if cat == "nested_archive":
-                result.nested_archives.append(display_name)
-                continue
-            if cat != "whitelist":
-                result.skipped_non_text_count += 1
-                ext_counter[ext_label] += 1
-                continue
-            if info.file_size > guard.max_single_bytes:
-                result.skipped_oversize.append(display_name)
-                continue
+                result.total_entries += 1
+                cat, ext_label = _classify_inner_extension(display_name)
+                if cat == "nested_archive":
+                    result.nested_archives.append(display_name)
+                    continue
+                if cat != "whitelist":
+                    result.skipped_non_text_count += 1
+                    ext_counter[ext_label] += 1
+                    continue
+                if info.file_size > guard.max_single_bytes:
+                    result.skipped_oversize.append(display_name)
+                    continue
 
-            if info.flag_bits & 0x1:
-                enc_entries.append((info, display_name))
-            else:
-                plain_entries.append((info, display_name))
+                if info.flag_bits & 0x1:
+                    enc_entries.append((info, display_name))
+                else:
+                    plain_entries.append((info, display_name))
+        except _TimeoutLimitError:
+            pass
 
         result.encrypted_entry_count = len(enc_entries)
         _record_skipped_ext(ext_counter, result)
 
         if not plain_entries and not enc_entries:
+            result.truncated_reason = guard.truncated_reason
             return _finalize_links(result, raw_pairs)
 
         # Stage 2: read unencrypted whitelisted entries + harvest extra password hints
@@ -977,7 +1022,7 @@ def _parse_zip_archive(
 
             guard.parsed_count += 1
             result.parsed_files.append(display_name)
-            pairs, snippet = _parse_inner_member_bytes(display_name, raw_bytes)
+            pairs, snippet = _parse_inner_member_bytes(display_name, raw_bytes, guard=guard)
             raw_pairs.extend(pairs)
             if snippet and len(stage2_sources) < UNENCRYPTED_PASSWORD_SCAN_FILES:
                 stage2_sources.append(("包内未加密文本", snippet))
@@ -1042,7 +1087,7 @@ def _parse_zip_archive(
                 if first_bytes is not None and not first_oversize and guard.check_file_quota():
                     guard.parsed_count += 1
                     result.parsed_files.append(first_display)
-                    pairs, _ = _parse_inner_member_bytes(first_display, first_bytes)
+                    pairs, _ = _parse_inner_member_bytes(first_display, first_bytes, guard=guard)
                     raw_pairs.extend(pairs)
 
                 for info, display_name in enc_entries[1:]:
@@ -1065,7 +1110,7 @@ def _parse_zip_archive(
 
                     guard.parsed_count += 1
                     result.parsed_files.append(display_name)
-                    pairs, _ = _parse_inner_member_bytes(display_name, raw_bytes)
+                    pairs, _ = _parse_inner_member_bytes(display_name, raw_bytes, guard=guard)
                     raw_pairs.extend(pairs)
 
     result.truncated_reason = guard.truncated_reason
@@ -1176,7 +1221,7 @@ def _parse_tar_archive(
 
                     guard.parsed_count += 1
                     result.parsed_files.append(display_name)
-                    pairs, _ = _parse_inner_member_bytes(display_name, raw_bytes)
+                    pairs, _ = _parse_inner_member_bytes(display_name, raw_bytes, guard=guard)
                     raw_pairs.extend(pairs)
     except (_TimeoutLimitError, _TotalLimitError):
         pass
@@ -1244,6 +1289,11 @@ def _classify_7z_entries(
     preceding_non_whitelist_bytes = 0
 
     for info in infos:
+        try:
+            if not guard.count_scanned_entry():
+                break
+        except _TimeoutLimitError:
+            break
         uncompressed = max(0, int(getattr(info, "uncompressed", 0) or 0))
         if _is_dangerous_7z_entry(info):
             if not getattr(info, "is_directory", False):
@@ -1489,7 +1539,7 @@ def _parse_7z_archive(
             break
         guard.parsed_count += 1
         result.parsed_files.append(disp)
-        pairs, _ = _parse_inner_member_bytes(disp, extracted_map[norm_key])
+        pairs, _ = _parse_inner_member_bytes(disp, extracted_map[norm_key], guard=guard)
         raw_pairs.extend(pairs)
 
     result.truncated_reason = guard.truncated_reason
@@ -1777,33 +1827,38 @@ def _parse_rar_archive(
         plain_entries = []
         enc_entries = []
 
-        for info in infolist:
-            if _is_rar_entry_dir(info) or _is_rar_entry_symlink(info):
-                continue
-            display_name = _sanitize_member_display_name(getattr(info, "filename", ""))
-            if _is_ignored_metadata_entry(display_name):
-                continue
+        try:
+            for info in infolist:
+                if not guard.count_scanned_entry():
+                    break
+                if _is_rar_entry_dir(info) or _is_rar_entry_symlink(info):
+                    continue
+                display_name = _sanitize_member_display_name(getattr(info, "filename", ""))
+                if _is_ignored_metadata_entry(display_name):
+                    continue
 
-            result.total_entries += 1
-            cat, ext_label = _classify_inner_extension(display_name)
-            if cat == "nested_archive":
-                result.nested_archives.append(display_name)
-                continue
-            if cat != "whitelist":
-                result.skipped_non_text_count += 1
-                ext_counter[ext_label] += 1
-                continue
-            declared_size = getattr(info, "file_size", 0) or 0
-            if declared_size > guard.max_single_bytes:
-                result.skipped_oversize.append(display_name)
-                continue
+                result.total_entries += 1
+                cat, ext_label = _classify_inner_extension(display_name)
+                if cat == "nested_archive":
+                    result.nested_archives.append(display_name)
+                    continue
+                if cat != "whitelist":
+                    result.skipped_non_text_count += 1
+                    ext_counter[ext_label] += 1
+                    continue
+                declared_size = getattr(info, "file_size", 0) or 0
+                if declared_size > guard.max_single_bytes:
+                    result.skipped_oversize.append(display_name)
+                    continue
 
-            if _is_rar_entry_encrypted(info, archive_needs_pwd) and matched_pwd is None:
-                enc_entries.append((info, display_name))
-            elif matched_pwd is not None:
-                enc_entries.append((info, display_name))
-            else:
-                plain_entries.append((info, display_name))
+                if _is_rar_entry_encrypted(info, archive_needs_pwd) and matched_pwd is None:
+                    enc_entries.append((info, display_name))
+                elif matched_pwd is not None:
+                    enc_entries.append((info, display_name))
+                else:
+                    plain_entries.append((info, display_name))
+        except _TimeoutLimitError:
+            pass
 
         result.encrypted_entry_count = len(enc_entries)
         _record_skipped_ext(ext_counter, result)
@@ -1830,7 +1885,7 @@ def _parse_rar_archive(
 
             guard.parsed_count += 1
             result.parsed_files.append(display_name)
-            pairs, snippet = _parse_inner_member_bytes(display_name, raw_bytes)
+            pairs, snippet = _parse_inner_member_bytes(display_name, raw_bytes, guard=guard)
             raw_pairs.extend(pairs)
             if snippet and len(stage2_sources) < UNENCRYPTED_PASSWORD_SCAN_FILES:
                 stage2_sources.append(("包内未加密文本", snippet))
@@ -1906,7 +1961,7 @@ def _parse_rar_archive(
                 elif first_bytes is not None and not first_oversize and guard.check_file_quota():
                     guard.parsed_count += 1
                     result.parsed_files.append(first_disp)
-                    pairs, _ = _parse_inner_member_bytes(first_disp, first_bytes)
+                    pairs, _ = _parse_inner_member_bytes(first_disp, first_bytes, guard=guard)
                     raw_pairs.extend(pairs)
 
             if matched_pwd is not None:
@@ -1930,7 +1985,7 @@ def _parse_rar_archive(
 
                     guard.parsed_count += 1
                     result.parsed_files.append(display_name)
-                    pairs, _ = _parse_inner_member_bytes(display_name, raw_bytes)
+                    pairs, _ = _parse_inner_member_bytes(display_name, raw_bytes, guard=guard)
                     raw_pairs.extend(pairs)
 
     result.truncated_reason = guard.truncated_reason
@@ -1947,6 +2002,7 @@ def parse_archive_links(
     max_single_member_bytes: int = MAX_SINGLE_MEMBER_BYTES,
     max_total_extracted_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
     max_parsed_files: int = MAX_PARSED_FILES,
+    max_scan_entries: int = MAX_ARCHIVE_SCAN_ENTRIES,
     timeout_sec: float = MAX_PARSE_TIMEOUT_SEC,
 ) -> ArchiveParseResult:
     """
@@ -1983,6 +2039,7 @@ def parse_archive_links(
         max_single_bytes=max_single_member_bytes,
         max_total_bytes=max_total_extracted_bytes,
         max_parsed_files=max_parsed_files,
+        max_scan_entries=max_scan_entries,
         timeout_sec=timeout_sec,
     )
 
@@ -2052,6 +2109,8 @@ def format_archive_report_lines(
         reason_map = {
             "total_bytes_limit": "整包累计解压达 50MB 安全上限，已安全截断",
             "file_count_limit": f"已解析文件数达 {MAX_PARSED_FILES} 上限，其余文件已跳过",
+            "entry_count_limit": f"压缩包总条目数达 {MAX_ARCHIVE_SCAN_ENTRIES} 安全上限，已中止扫描",
+            "central_directory_size_limit": "压缩包中央目录元数据体积超过安全上限，已中止扫描",
             "timeout": f"解析耗时超过 {int(MAX_PARSE_TIMEOUT_SEC)} 秒安全上限，已安全停止",
         }
         lines.append(f"• ⚠️ {reason_map.get(result.truncated_reason, _html.escape(result.truncated_reason))}")

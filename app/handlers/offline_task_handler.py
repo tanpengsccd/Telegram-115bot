@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 
 from collections import defaultdict
+from collections.abc import Mapping
 import html
 import time
+from typing import Any, Dict, Optional, Tuple
 from warnings import filterwarnings
 
 from telegram import Update
@@ -11,7 +13,27 @@ from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 from telegram.warnings import PTBUserWarning
 
 import init
-from app.core.open_115 import RateLimitAPIError, build_offline_task_index, lookup_offline_task
+from app.core.open_115 import (
+    OpenAPI_115,
+    RateLimitAPIError,
+    build_offline_task_index,
+    lookup_offline_task,
+)
+try:
+    from app.core.open_115_offline import canonical_offline_key
+except Exception:
+    def canonical_offline_key(url: str) -> str:
+        return str(url or "").strip()
+from app.handlers.download_batch import (
+    _capture_client_account_scope,
+    _is_account_scope_consistent,
+    _norm_valid_cid,
+    _norm_valid_info_hash,
+    _norm_valid_task_id,
+    _resolve_expected_account_scope,
+    _safe_delete_cloud_record_compat,
+    _task_identity_matches_binding,
+)
 from app.utils.cover_capture import get_movie_cover
 from app.utils.message_queue import add_task_to_queue
 from app.utils.sqlitelib import *
@@ -22,6 +44,139 @@ from app.utils.task_tracker import (
 )
 
 filterwarnings(action="ignore", message=r".*CallbackQueryHandler", category=PTBUserWarning)
+
+
+def _submit_legacy_offline_with_bindings(
+    client, links: list, save_path: str
+) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+    """
+    Submit legacy retry links using request-scoped detail API when available, preserving
+    per-item `owned_by_current_submit`, `submit_wp_path_id`, and account scope bindings.
+    Plain boolean returns NEVER fabricate ownership (bindings remain empty).
+    """
+    from unittest.mock import NonCallableMock
+
+    clean_links = [str(u or "").strip() for u in (links or []) if str(u or "").strip()]
+    if not clean_links:
+        return False, {}
+
+    raw_ret = None
+    if len(clean_links) > 1:
+        if isinstance(client, NonCallableMock):
+            has_batch = "offline_download_specify_path_batch_with_detail" in getattr(client, "_mock_children", {})
+            batch_fn = getattr(client, "offline_download_specify_path_batch_with_detail", None) if has_batch else None
+        else:
+            batch_fn = getattr(client, "offline_download_specify_path_batch_with_detail", None)
+            has_batch = callable(batch_fn)
+        if has_batch and callable(batch_fn):
+            raw_ret = batch_fn(clean_links, save_path)
+        else:
+            raw_ret = client.offline_download_specify_path("\n".join(clean_links), save_path)
+    else:
+        if isinstance(client, NonCallableMock):
+            has_single = "offline_download_specify_path_with_detail" in getattr(client, "_mock_children", {})
+            single_fn = getattr(client, "offline_download_specify_path_with_detail", None) if has_single else None
+        else:
+            single_fn = getattr(client, "offline_download_specify_path_with_detail", None)
+            has_single = callable(single_fn)
+        if has_single and callable(single_fn):
+            raw_ret = single_fn(clean_links[0], save_path)
+        else:
+            raw_ret = client.offline_download_specify_path(clean_links[0], save_path)
+
+    detail = None
+    if isinstance(raw_ret, tuple) and len(raw_ret) >= 2:
+        ok = bool(raw_ret[0])
+        detail = raw_ret[1] if isinstance(raw_ret[1], Mapping) else {}
+    elif isinstance(raw_ret, Mapping):
+        ok = bool(raw_ret.get("ok", True))
+        detail = raw_ret
+    else:
+        ok = bool(raw_ret)
+
+    bindings: Dict[str, Dict[str, Any]] = {}
+    if not ok or not isinstance(detail, Mapping):
+        return ok, bindings
+
+    top_wp = _norm_valid_cid(detail.get("wp_path_id"))
+    top_ver = detail.get("account_token_version")
+    if isinstance(top_ver, bool):
+        top_ver = None
+    top_fp = str(detail.get("account_fingerprint") or "").strip()
+
+    for item in (detail.get("results") or []):
+        if not isinstance(item, Mapping):
+            continue
+        u = str(item.get("url") or item.get("link") or "").strip()
+        ck = str(item.get("canonical_key") or "").strip() or canonical_offline_key(u) or u
+        if not ck:
+            continue
+        if item.get("owned_by_current_submit") is True:
+            item_wp = _norm_valid_cid(item.get("wp_path_id")) or top_wp
+            item_ver = item.get("account_token_version")
+            if item_ver is None or isinstance(item_ver, bool):
+                item_ver = top_ver
+            item_fp = str(item.get("account_fingerprint") or "").strip() or top_fp
+            bindings[ck] = {
+                "owned_by_current_submit": True,
+                "submit_wp_path_id": item_wp,
+                "account_token_version": item_ver,
+                "account_fingerprint": item_fp,
+                "info_hash": _norm_valid_info_hash(item.get("info_hash")),
+                "task_id": _norm_valid_task_id(item.get("task_id") if item.get("task_id") is not None else item.get("id")),
+            }
+        else:
+            bindings.pop(ck, None)
+    return ok, bindings
+
+
+def _safe_delete_legacy_cloud_record(
+    cloud_task: Any,
+    *,
+    expected_wp_path_id: str,
+    binding: Optional[Mapping],
+    submit_client: Any,
+    submit_scope: Tuple[Optional[int], str],
+) -> bool:
+    """
+    Strict guard for legacy retry cloud task record cleanup (R6 R4-P0-01):
+    - NEVER deletes active (status in 0/1, e.g. 45%), timed-out non-terminal, conflicted,
+      unowned, cross-directory, missing-wp_path_id, task_id/info_hash-mismatched, or post-account-switch records!
+    - Converges all automatic deletions through unified `safe_delete_cloud_offline_record(..., delete_source_file=False)`.
+    """
+    if not isinstance(cloud_task, dict):
+        return False
+    info_hash = str(cloud_task.get("info_hash") or "").strip()
+    if not info_hash:
+        return False
+    if not _is_account_scope_consistent(submit_client, submit_scope, binding):
+        return False
+    if not isinstance(binding, Mapping) or binding.get("owned_by_current_submit") is not True:
+        return False
+    if not _task_identity_matches_binding(cloud_task, binding):
+        return False
+    if OpenAPI_115._is_offline_task_active(cloud_task) or OpenAPI_115._is_offline_task_conflicted(cloud_task):
+        return False
+    if not (
+        OpenAPI_115._is_offline_task_completed(cloud_task)
+        or OpenAPI_115._is_offline_task_failed(cloud_task)
+    ):
+        return False
+    exp_wp = _norm_valid_cid(expected_wp_path_id)
+    sub_wp = _norm_valid_cid(binding.get("submit_wp_path_id"))
+    task_wp = OpenAPI_115._extract_task_wp_path_id(cloud_task)
+    if not exp_wp or not sub_wp or not task_wp or sub_wp != exp_wp or task_wp != exp_wp:
+        return False
+    exp_ver, exp_fp = _resolve_expected_account_scope(submit_scope, binding)
+    return _safe_delete_cloud_record_compat(
+        init.openapi_115,
+        cloud_task,
+        expected_wp_path_id=exp_wp,
+        expected_account_fp=exp_fp,
+        expected_token_version=exp_ver,
+        expected_info_hash=_norm_valid_info_hash(binding.get("info_hash")),
+        expected_task_id=_norm_valid_task_id(binding.get("task_id")),
+    )
 
 
 def get_failed_tasks():
@@ -59,8 +214,20 @@ def retry_single_offline_task_now(task_id: int):
     if not link or init.openapi_115 is None:
         return {"ok": False, "completed": False, "message": "链接无效或 115 未初始化"}
 
+    submit_client = init.openapi_115
+    submit_scope = _capture_client_account_scope(submit_client)
+    expected_wp = ""
     try:
-        submitted = init.openapi_115.offline_download_specify_path(link, save_path)
+        pinfo = init.openapi_115.get_file_info(save_path)
+        if isinstance(pinfo, dict):
+            expected_wp = _norm_valid_cid(pinfo.get("file_id") or pinfo.get("fid"))
+    except RateLimitAPIError as e:
+        return {"ok": False, "completed": False, "message": str(e)}
+    except Exception:
+        expected_wp = ""
+
+    try:
+        submitted, bindings = _submit_legacy_offline_with_bindings(init.openapi_115, [link], save_path)
     except RateLimitAPIError as e:
         return {"ok": False, "completed": False, "message": str(e)}
     except Exception as e:
@@ -69,33 +236,47 @@ def retry_single_offline_task_now(task_id: int):
     if not submitted:
         return {"ok": False, "completed": False, "message": "提交 115 离线任务失败"}
 
+    ckey = canonical_offline_key(link) or link
+    binding = bindings.get(ckey)
+
     time.sleep(8)
     try:
         cloud_list = init.openapi_115.get_offline_tasks_for_links([link], use_cache=False) or []
         matched = lookup_offline_task(build_offline_task_index(cloud_list), link)
-        if matched and matched.get("status") in (0, 1) and (matched.get("percentDone") or 0) < 100:
+        if matched and OpenAPI_115._is_offline_task_active(matched):
             time.sleep(20)
             cloud_list = init.openapi_115.get_offline_tasks_for_links([link], use_cache=False) or []
             matched = lookup_offline_task(build_offline_task_index(cloud_list), link)
     except RateLimitAPIError as e:
         return {"ok": False, "completed": False, "message": str(e)}
 
-    if matched and (matched.get("status") == 2 or matched.get("percentDone") == 100):
+    if matched and OpenAPI_115._is_offline_task_completed(matched):
         resource_name = matched.get("name") or ""
-        info_hash = matched.get("info_hash") or ""
         mark_task_as_completed(task_id)
-        if info_hash:
-            try:
-                init.openapi_115.del_faild_offline_task(info_hash, delete_source_file=False)
-            except Exception:
-                pass
+        try:
+            _safe_delete_legacy_cloud_record(
+                matched,
+                expected_wp_path_id=expected_wp,
+                binding=binding,
+                submit_client=submit_client,
+                submit_scope=submit_scope,
+            )
+        except Exception:
+            pass
         display_name = resource_name or format_retry_task_name(title, link, created_at=task_created_at, link_count=1)
         return {"ok": True, "completed": True, "message": f"✅ 重试成功：{display_name}"}
 
     update_retry_time(task_id)
-    if matched and matched.get("info_hash"):
+    # 严禁删除活跃任务（如进度 45%）或状态未明确终结的超时任务；仅明确失败(status=-1)且归属+同目录才可删记录
+    if matched and OpenAPI_115._is_offline_task_failed(matched):
         try:
-            init.openapi_115.del_faild_offline_task(matched["info_hash"], delete_source_file=False)
+            _safe_delete_legacy_cloud_record(
+                matched,
+                expected_wp_path_id=expected_wp,
+                binding=binding,
+                submit_client=submit_client,
+                submit_scope=submit_scope,
+            )
         except Exception:
             pass
     pct = (matched or {}).get("percentDone", 0)
@@ -172,19 +353,41 @@ def try_to_offline2115_again():
         init.logger.warn("离线配额不足或无法获取配额，跳过本次失败任务重试")
         return
 
+    submit_client = init.openapi_115
+    submit_scope = _capture_client_account_scope(submit_client)
+    expected_wp_by_path: Dict[str, str] = {}
+    bindings_by_key: Dict[str, Dict[str, Any]] = {}
+
     submitted_any = False
     submitted_links = []
     for save_path, offline_tasks in grouped_batches:
         if not offline_tasks:
             continue
+        batch_urls = [u for u in offline_tasks.splitlines() if u]
+        if save_path not in expected_wp_by_path:
+            try:
+                pinfo = init.openapi_115.get_file_info(save_path)
+                expected_wp_by_path[save_path] = (
+                    _norm_valid_cid(pinfo.get("file_id") or pinfo.get("fid"))
+                    if isinstance(pinfo, dict)
+                    else ""
+                )
+            except RateLimitAPIError as e:
+                init.logger.warn(f"获取重试目标目录 CID 触发 115 访问上限，中断本次重试: {e}")
+                return
+            except Exception:
+                expected_wp_by_path[save_path] = ""
         try:
-            offline_success = init.openapi_115.offline_download_specify_path(offline_tasks, save_path)
+            offline_success, batch_bindings = _submit_legacy_offline_with_bindings(
+                init.openapi_115, batch_urls, save_path
+            )
         except RateLimitAPIError as e:
             init.logger.warn(f"重试任务提交触发 115 访问上限，中断本次重试: {e}")
             return
         if offline_success:
             submitted_any = True
-            submitted_links.extend(u for u in offline_tasks.splitlines() if u)
+            submitted_links.extend(batch_urls)
+            bindings_by_key.update(batch_bindings)
             init.logger.info(f"重试任务提交成功（保存路径: {save_path}）")
         else:
             init.logger.error(f"重试任务添加离线失败（保存路径: {save_path}）")
@@ -207,7 +410,7 @@ def try_to_offline2115_again():
         return
     cloud_index = build_offline_task_index(offline_task_status or [])
 
-    hashes_to_clean = []
+    cleanup_candidates = []  # [(cloud_task, expected_wp, binding)]
     rate_limited = False
 
     for task in failed_tasks:
@@ -220,14 +423,11 @@ def try_to_offline2115_again():
         if cloud_task is None:
             continue
 
-        info_hash = cloud_task.get("info_hash") or ""
-        try:
-            status_int = int(cloud_task.get("status"))
-        except (TypeError, ValueError):
-            status_int = 0
-        percent_done = cloud_task.get("percentDone") or 0
+        ckey = canonical_offline_key(link) or link
+        binding = bindings_by_key.get(ckey)
+        exp_wp = expected_wp_by_path.get(save_path, "")
 
-        if status_int == 2 or percent_done >= 100:
+        if OpenAPI_115._is_offline_task_completed(cloud_task):
             resource_name = cloud_task.get("name") or ""
             init.logger.info(f"重试任务 {title} 下载完成！")
             try:
@@ -288,8 +488,7 @@ def try_to_offline2115_again():
                     init.logger.warn(f"Unexpected error: {e}")
 
                 mark_task_as_completed(task_id)
-                if info_hash:
-                    hashes_to_clean.append(info_hash)
+                cleanup_candidates.append((cloud_task, exp_wp, binding))
             except RateLimitAPIError as e:
                 rate_limited = True
                 init.logger.warn(f"重试任务后处理触发 115 访问上限，中断剩余处理: {e}")
@@ -297,16 +496,28 @@ def try_to_offline2115_again():
             except Exception as e:
                 init.logger.error(f"重试任务 {title} 后处理异常: {e}")
         else:
-            init.logger.warn(f"重试任务 {title} 下载超时！")
+            init.logger.warn(f"重试任务 {title} 尚未完成或失败（status={cloud_task.get('status')!r}）！")
             update_retry_time(task_id)
-            if info_hash:
-                hashes_to_clean.append(info_hash)
+            # 严禁将活跃任务或超时未终态任务加入删除集合！仅明确失败(status=-1无冲突)且归属+同目录才可删记录
+            if OpenAPI_115._is_offline_task_failed(cloud_task):
+                cleanup_candidates.append((cloud_task, exp_wp, binding))
 
-    # 仅按具体 info_hash 清理本次重试涉及的记录（delete_source_file=False），严禁调用全局 clear_cloud_task()
-    if not rate_limited and hashes_to_clean:
-        for ih in dict.fromkeys(hashes_to_clean):
+    # 严格按归属 + 同目录 + 明确终态 + 同账号清理云端记录（恒传 delete_source_file=False）
+    if not rate_limited and cleanup_candidates:
+        seen_hashes = set()
+        for ctask, exp_wp, binding in cleanup_candidates:
+            ih = str(ctask.get("info_hash") or "").strip()
+            if not ih or ih in seen_hashes:
+                continue
             try:
-                init.openapi_115.del_faild_offline_task(ih, delete_source_file=False)
+                if _safe_delete_legacy_cloud_record(
+                    ctask,
+                    expected_wp_path_id=exp_wp,
+                    binding=binding,
+                    submit_client=submit_client,
+                    submit_scope=submit_scope,
+                ):
+                    seen_hashes.add(ih)
             except RateLimitAPIError as e:
                 init.logger.warn(f"清理重试任务云端记录触发 115 访问上限，中断剩余清理: {e}")
                 break

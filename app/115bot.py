@@ -4,7 +4,9 @@ import json
 import logging
 import os
 import signal
+import sys
 import time
+from typing import Any, Dict, Optional
 
 # 导入 init 模块（此时 __init__.py 已经设置了模块路径）
 import init
@@ -48,6 +50,91 @@ def update_logger_level():
     logging.getLogger('telegram.Bot').setLevel(logging.WARNING)
 
 
+def _write_bootstrap_password_file(password: str, username: str = "admin") -> str:
+    """原子写入 0o600 权限的首次 Web 初始密码凭据文件（严禁打印明文密码至 stderr 或日志）。"""
+    cfg_dir = getattr(init, "CONFIG", None) or "config"
+    os.makedirs(cfg_dir, exist_ok=True)
+    target_path = os.path.join(cfg_dir, ".web_initial_password")
+    tmp_path = f"{target_path}.tmp.{os.getpid()}"
+    content = (
+        f"username={username}\n"
+        f"password={password}\n"
+        "# 首次登录 Web 控制台后请立即修改密码并删除此文件。\n"
+    )
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target_path)
+        os.chmod(target_path, 0o600)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return target_path
+
+
+def handle_web_auth_bootstrap(auth_result: Any) -> Optional[str]:
+    """
+    安全处理 Web 鉴权引导返回值：
+    - 绝对禁止将明文密码写入 stderr 或任何日志；
+    - 若包含 bootstrap_password_file，仅输出文件路径与领取方式；
+    - 若仅含 bootstrap_password / generated_password，则写入 0o600 文件 config/.web_initial_password 并仅提示路径。
+    """
+    if not isinstance(auth_result, dict):
+        return None
+    username = str(auth_result.get("username") or "admin").strip() or "admin"
+    pwd_file = str(auth_result.get("bootstrap_password_file") or "").strip()
+    plain_pwd = str(
+        auth_result.get("bootstrap_password")
+        or auth_result.get("generated_password")
+        or ""
+    ).strip()
+
+    if pwd_file:
+        notice = (
+            f"[Telegram-115Bot] 已为 Web 账号「{username}」生成一次性初始密码，"
+            f"请查看仅属主可读凭据文件: {pwd_file}（登录后请立即修改密码并清理该文件）"
+        )
+        try:
+            print(notice, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        if init.logger:
+            init.logger.warn(
+                f"🔐 Web 账号「{username}」一次性初始密码已保存至 0600 凭据文件: {pwd_file}（未输出明文）"
+            )
+        return pwd_file
+
+    if plain_pwd:
+        written_path = _write_bootstrap_password_file(plain_pwd, username=username)
+        notice = (
+            f"[Telegram-115Bot] 已为 Web 账号「{username}」生成一次性初始密码，"
+            f"请查看仅属主可读凭据文件: {written_path}（权限 0600，登录后请立即修改密码并删除该文件）"
+        )
+        try:
+            print(notice, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        if init.logger:
+            init.logger.warn(
+                f"🔐 Web 账号「{username}」一次性初始密码已写入 0600 凭据文件: {written_path}（未输出明文）"
+            )
+        return written_path
+
+    return None
+
+
 def main():
     init.init()
     update_logger_level()
@@ -56,6 +143,13 @@ def main():
     is_115_ready = init.initialize_115open()
     if not is_115_ready:
         init.logger.warn("115 尚未授权或 Token 已失效，程序将继续启动以便通过 Web 控制台或 /auth 扫码授权。")
+    else:
+        try:
+            from app.core.batch_task_retry import recover_orphaned_pending_tasks
+            recover_orphaned_pending_tasks(startup=True)
+        except Exception as rec_err:
+            if init.logger:
+                init.logger.warn(f"启动扫描遗留 pending 任务失败: {rec_err}")
 
     # 启动后台定时任务调度器（BackgroundScheduler 幂等防重入）
     start_scheduler()
@@ -71,12 +165,16 @@ def main():
     from app.web.app import create_web_app
     from app.web.config import get_web_config, is_web_enabled
     from app.core.config_store import is_system_initialized
-    from app.web.auth import ensure_web_credentials
+    import app.web.auth as web_auth
 
     try:
         if is_web_enabled():
             if is_system_initialized():
-                ensure_web_credentials()
+                init_auth_fn = getattr(web_auth, "ensure_web_auth_initialized", None) or getattr(
+                    web_auth, "ensure_web_credentials"
+                )
+                auth_res = init_auth_fn()
+                handle_web_auth_bootstrap(auth_res)
             cfg = get_web_config()
             host = cfg["host"]
             port = cfg["port"]

@@ -23,8 +23,12 @@ import {
   api,
   clearCloudClientCache,
   getCachedCloudPage,
+  getClientCacheEpoch,
+  getCurrentAccountScope,
   getLastCloudPage,
+  isKnownAccountScope,
   setCachedCloudPage,
+  subscribeClientCacheEpoch,
   type ClearCloudFlag,
   type CloudTaskItem,
   type CloudTasksResponse,
@@ -37,9 +41,11 @@ import {
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
 import { SegmentedControl } from '@shared/components/SegmentedControl'
 import {
+  getPrivacySafeErrorMessage,
   maskLink,
   maskResourceName,
   maskText,
+  toastPrivacyError,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { RefreshControlBar } from '../components/RefreshControlBar'
@@ -98,7 +104,8 @@ const CLOUD_COLUMNS: ReadonlyArray<ColumnWidthDef<CloudColKey>> = [
 interface CloudConfirmAction {
   title: string
   description: string
-  targetLabel?: string
+  rawTarget?: string
+  rawBatchTargets?: string[]
   consequences?: string[]
   confirmLabel: string
   confirmPhrase?: string
@@ -196,8 +203,10 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
   const [searchInput, setSearchInput] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
 
-  // Request sequence guard prevents rapid page-turning race overwrites
+  // Request sequence, account-cache epoch & verified scope guards prevent rapid page-turning or cross-account races
   const reqSeqRef = useRef(0)
+  const knownEpochRef = useRef(getClientCacheEpoch())
+  const knownScopeRef = useRef(getCurrentAccountScope())
 
   // On-demand batch mode (hidden by default for clean operational scanning)
   const [batchMode, setBatchMode] = useState(false)
@@ -235,11 +244,32 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
     return () => window.clearTimeout(t)
   }, [searchInput])
 
+  // Immediately clear search input & debounced query on entering privacy mode (anti-side-channel)
+  useEffect(() => {
+    if (privacyMode) {
+      setSearchInput('')
+      setDebouncedQuery('')
+    }
+  }, [privacyMode])
+
+  const resetStaleCloudView = () => {
+    // P1-03A: Clear stale cloud state AND reset loading so invalidated in-flight requests never strand loading=true
+    setData(null)
+    setSelected(new Set())
+    setConfirmState(null)
+    setRateLimitNotice(null)
+    setLoading(false)
+  }
+
   const load = async (targetPage = page, force = false) => {
     const seq = ++reqSeqRef.current
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
+    knownEpochRef.current = startEpoch
+    knownScopeRef.current = startScope
 
-    if (!force) {
-      const mem = getCachedCloudPage(targetPage)
+    if (!force && isKnownAccountScope(startScope)) {
+      const mem = getCachedCloudPage(targetPage, startScope)
       if (mem) {
         setData(mem)
         setPage(mem.page || targetPage)
@@ -256,31 +286,60 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
     try {
       const res = await api.cloudTasks(targetPage, force)
       if (seq !== reqSeqRef.current) return
+      const curEpoch = getClientCacheEpoch()
+      const curScope = getCurrentAccountScope()
+      // P1-03A: Reject response & wipe stale list/selection/confirm modal if epoch changed
+      // OR scope changed (including initial unknown '' -> newly confirmed B!)
+      if (startEpoch !== curEpoch || curScope !== startScope) {
+        resetStaleCloudView()
+        return
+      }
       const resolvedPage = res.page || targetPage
 
       if (res.rate_limited) {
         setRateLimitNotice(
           res.error || '115 云端任务接口触发频率限制，已保留当前缓存列表，请等待片刻后再刷新。',
         )
-        // Preserve existing cached list instead of wiping UI to empty
-        setData((prev) => {
-          if (prev && prev.tasks.length > 0 && (!res.tasks || res.tasks.length === 0)) {
-            return { ...prev, cached: true, rate_limited: true, error: res.error }
-          }
-          return res
-        })
+        // Preserve existing cached list ONLY when current verified identity is still known
+        if (isKnownAccountScope(curScope)) {
+          setData((prev) => {
+            if (prev && prev.tasks.length > 0 && (!res.tasks || res.tasks.length === 0)) {
+              return { ...prev, cached: true, rate_limited: true, error: res.error }
+            }
+            return res
+          })
+        } else {
+          setData(res)
+          setSelected(new Set())
+          setConfirmState(null)
+        }
       } else {
         setRateLimitNotice(null)
-        if (res.ok) setCachedCloudPage(resolvedPage, res)
+        // P1-03A: Strictly require verified startScope === curScope === current verified UID before writing cache
+        if (
+          res.ok &&
+          isKnownAccountScope(startScope) &&
+          curScope === startScope &&
+          curEpoch === startEpoch
+        ) {
+          setCachedCloudPage(resolvedPage, res, startEpoch, startScope)
+        }
         setData(res)
         setPage(resolvedPage)
         setSelected(new Set())
       }
     } catch (err: any) {
       if (seq !== reqSeqRef.current) return
+      const curEpoch = getClientCacheEpoch()
+      const curScope = getCurrentAccountScope()
+      // P1-03A: Error branch MUST also wipe stale view if epoch or account scope changed mid-flight!
+      if (startEpoch !== curEpoch || curScope !== startScope) {
+        resetStaleCloudView()
+        return
+      }
       const msg = err?.message || '获取 115 云端任务失败'
       setLoadError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '获取 115 云端任务失败')
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false)
@@ -288,8 +347,37 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
     }
   }
 
+  const subViewRef = useRef(subView)
+  subViewRef.current = subView
+
+  // P1-03A: Immediately wipe stale cloud list, selection & confirm modal whenever global account scope/epoch changes
   useEffect(() => {
-    if (subView === 'tasks' && !getCachedCloudPage(page) && !data) {
+    return subscribeClientCacheEpoch(({ epoch, accountScope }) => {
+      if (epoch === knownEpochRef.current && accountScope === knownScopeRef.current) return
+      knownEpochRef.current = epoch
+      knownScopeRef.current = accountScope
+      reqSeqRef.current += 1
+      resetStaleCloudView()
+      setPage(1)
+      if (subViewRef.current === 'tasks' && isKnownAccountScope(accountScope)) {
+        void load(1, true)
+      }
+    })
+  }, [])
+
+  useEffect(() => {
+    if (subView !== 'tasks') return
+    const curEpoch = getClientCacheEpoch()
+    const curScope = getCurrentAccountScope()
+    if (curEpoch !== knownEpochRef.current || curScope !== knownScopeRef.current) {
+      knownEpochRef.current = curEpoch
+      knownScopeRef.current = curScope
+      resetStaleCloudView()
+      setPage(1)
+      void load(1, true)
+      return
+    }
+    if (!getCachedCloudPage(page) && !data) {
       void load(page, false)
     }
   }, [subView])
@@ -298,16 +386,51 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
   const visibleTasks = useMemo(() => {
     if (!debouncedQuery) return tasks
     return tasks.filter((t) => {
+      if (privacyMode) {
+        const maskedName = maskResourceName(t.name || '')
+        const hay = `${maskedName} ${t.status_label || ''}`.toLowerCase()
+        return hay.includes(debouncedQuery)
+      }
       const hay = `${t.name || ''} ${t.info_hash || ''} ${t.status_label || ''}`.toLowerCase()
       return hay.includes(debouncedQuery)
     })
-  }, [tasks, debouncedQuery])
+  }, [tasks, debouncedQuery, privacyMode])
 
-  const selectableHashes = visibleTasks
-    .map((t) => t.info_hash)
-    .filter((h): h is string => Boolean(h))
+  const selectableHashes = useMemo(
+    () =>
+      visibleTasks
+        .map((t) => t.info_hash)
+        .filter((h): h is string => Boolean(h)),
+    [visibleTasks],
+  )
+
+  // Always prune selection to the currently visible filtered list (WYSIWYG batch delete safety)
+  useEffect(() => {
+    const visibleSet = new Set(selectableHashes)
+    setSelected((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<string>()
+      prev.forEach((h) => {
+        if (visibleSet.has(h)) next.add(h)
+        else changed = true
+      })
+      return changed ? next : prev
+    })
+  }, [selectableHashes])
+
   const allSelected = selectableHashes.length > 0 && selectableHashes.every((h) => selected.has(h))
   const selectedCount = selected.size
+  const isSearchPending = searchInput.trim().toLowerCase() !== debouncedQuery
+
+  const isSearchPendingRef = useRef(isSearchPending)
+  isSearchPendingRef.current = isSearchPending
+  const loadingRef = useRef(loading)
+  loadingRef.current = loading
+  const visibleSelectableSetRef = useRef<Set<string>>(new Set())
+  visibleSelectableSetRef.current = new Set(selectableHashes)
+  const selectedRef = useRef<Set<string>>(selected)
+  selectedRef.current = selected
 
   const cloudUnavailable = Boolean(!data || (!data.ok && !data.rate_limited) || loadError)
   const clearActionsDisabled = cloudUnavailable || loading || batchBusy
@@ -322,6 +445,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
   }
 
   const toggleSelectAll = () => {
+    if (isSearchPending || loading) return
     if (allSelected) setSelected(new Set())
     else setSelected(new Set(selectableHashes))
   }
@@ -332,7 +456,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
       description: deleteSource
         ? '此操作会同步永久删除 115 网盘中对应的已下载源文件，无法撤回。'
         : '仅从 115 离线任务列表移除记录，已下载至网盘的文件完整保留。',
-      targetLabel: privacyMode ? maskResourceName(name) : name,
+      rawTarget: name,
       consequences: deleteSource
         ? ['移除 115 离线任务列表记录', '同步永久删除对应的 115 网盘源文件（不可逆）']
         : ['移除 115 离线任务列表记录', '保留网盘内全部已下载源文件'],
@@ -354,22 +478,49 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
   }
 
   const requestBatchDelete = (deleteSource: boolean) => {
-    const hashes = Array.from(selected)
+    if (batchBusy || loading || isSearchPending) return
+    // Strictly restrict batch delete to currently visible selected tasks
+    const visibleSelectedTasks = visibleTasks.filter(
+      (t) => Boolean(t.info_hash) && selected.has(t.info_hash!),
+    )
+    const hashes = visibleSelectedTasks.map((t) => t.info_hash!)
     if (hashes.length === 0) return
+    const targetNames = visibleSelectedTasks.map((t) => t.name || t.info_hash!)
     setConfirmState({
       title: deleteSource
         ? `批量删除 ${hashes.length} 条任务及网盘源文件`
         : `批量移除 ${hashes.length} 条云端记录`,
       description: deleteSource
-        ? `将永久删除所选 ${hashes.length} 条云端任务并一并删除对应的 115 网盘源文件！`
-        : `将批量移除所选 ${hashes.length} 条云端记录，网盘源文件不受影响。`,
+        ? `将永久删除当前列表中选中的 ${hashes.length} 条云端任务并一并删除对应的 115 网盘源文件！`
+        : `将批量移除当前列表中选中的 ${hashes.length} 条云端记录，网盘源文件不受影响。`,
+      rawBatchTargets: targetNames,
       consequences: deleteSource
-        ? [`涉及 ${hashes.length} 条离线任务`, '同步永久删除对应网盘源文件（不可逆高危操作）']
-        : [`涉及 ${hashes.length} 条离线任务记录`, '所有已下载源文件保持原样'],
+        ? [`涉及 ${hashes.length} 条当前可见离线任务`, '同步永久删除对应网盘源文件（不可逆高危操作）']
+        : [`涉及 ${hashes.length} 条当前可见离线任务记录`, '所有已下载源文件保持原样'],
       confirmLabel: deleteSource ? '确认批量删含源文件' : '确认批量仅删记录',
       confirmPhrase: deleteSource ? 'DELETE' : undefined,
       tone: deleteSource ? 'danger' : 'warning',
       run: async () => {
+        // P1-02: Re-verify live visible intersection at confirm time (blocks stale snapshot deletion)
+        if (isSearchPendingRef.current || loadingRef.current) {
+          toast.warning('列表正在刷新或筛选尚未稳定，已取消删除，请重新确认')
+          return
+        }
+        const liveVisible = visibleSelectableSetRef.current
+        const liveSelected = selectedRef.current
+        const liveVisibleSelected: string[] = []
+        liveSelected.forEach((h) => {
+          if (liveVisible.has(h)) liveVisibleSelected.push(h)
+        })
+        const stillMatchesAll =
+          liveVisibleSelected.length === hashes.length &&
+          hashes.every((h) => liveVisible.has(h) && liveSelected.has(h))
+        if (!stillMatchesAll) {
+          setSelected(new Set(liveVisibleSelected))
+          toast.warning('当前可见筛选结果或选中范围已变化，已中止删除并更新选中集，请重新确认')
+          return
+        }
+
         setBatchBusy(true)
         try {
           const res = await api.batchDeleteCloudTasks(hashes, deleteSource)
@@ -440,7 +591,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
       await confirmState.run()
       setConfirmState(null)
     } catch (err: any) {
-      toast.error(err?.message || '操作失败')
+      toastPrivacyError(err, '操作失败')
     } finally {
       setConfirmBusy(false)
     }
@@ -452,8 +603,8 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
         <button
           type="button"
           onClick={toggleSelectAll}
-          disabled={batchBusy}
-          className="em-btn-secondary h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5"
+          disabled={batchBusy || loading || isSearchPending}
+          className="em-btn-secondary h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
         >
           {allSelected ? (
             <CheckSquare className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
@@ -470,7 +621,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
           </span>
           <button
             type="button"
-            disabled={batchBusy}
+            disabled={batchBusy || loading || isSearchPending}
             onClick={() => requestBatchDelete(false)}
             className="em-btn-secondary h-7 px-2.5 rounded-lg text-xs disabled:opacity-50"
           >
@@ -478,7 +629,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
           </button>
           <button
             type="button"
-            disabled={batchBusy}
+            disabled={batchBusy || loading || isSearchPending}
             onClick={() => requestBatchDelete(true)}
             className="h-7 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1 active:scale-[0.97] transition-transform disabled:opacity-50"
             style={{ backgroundColor: 'var(--danger-solid, var(--danger))', color: 'var(--danger-solid-fg, #FFFFFF)' }}
@@ -679,7 +830,13 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
         >
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>{privacyMode ? maskText(rateLimitNotice) : rateLimitNotice}</span>
+            <span>
+              {getPrivacySafeErrorMessage(
+                rateLimitNotice,
+                '115 云端任务接口触发限流，当前已沿用上次缓存列表，建议稍后再刷新。',
+                privacyMode,
+              )}
+            </span>
           </div>
           <span className="font-medium shrink-0">已保留缓存列表</span>
         </div>
@@ -702,11 +859,17 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
               <div className="font-semibold">无法获取 115 云端离线任务</div>
               <div style={{ color: 'var(--text-primary)' }}>
                 {loadError
-                  ? privacyMode
-                    ? maskText(loadError)
-                    : loadError
+                  ? getPrivacySafeErrorMessage(
+                      loadError,
+                      '获取 115 云端任务失败，请检查网络连接后重试',
+                      privacyMode,
+                    )
                   : data?.error
-                  ? maskText(data.error, privacyMode)
+                  ? getPrivacySafeErrorMessage(
+                      data.error,
+                      '无法获取 115 云端离线任务列表，请检查授权状态后重试',
+                      privacyMode,
+                    )
                   : '请检查 115 开放平台授权状态后重试。'}
               </div>
             </div>
@@ -856,7 +1019,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
                                 role="checkbox"
                                 aria-checked={isSelected}
                                 onClick={() => toggleSelect(t.info_hash!)}
-                                className="p-1 rounded"
+                                className="relative p-1 rounded after:content-[''] after:absolute after:-inset-2.5"
                                 aria-label={`选择 ${privacyMode ? maskResourceName(t.name) : t.name}`}
                               >
                                 {isSelected ? (
@@ -962,7 +1125,7 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
                           role="checkbox"
                           aria-checked={isSelected}
                           onClick={() => toggleSelect(t.info_hash!)}
-                          className="relative p-1 mt-0.5 shrink-0 after:content-[''] after:absolute after:-inset-2"
+                          className="relative p-1 mt-0.5 shrink-0 after:content-[''] after:absolute after:-inset-2.5"
                           aria-label={`选择 ${privacyMode ? maskResourceName(t.name) : t.name}`}
                         >
                           {isSelected ? (
@@ -1040,7 +1203,19 @@ export default function CloudPage({ onNavigate, onTriggerQr, requestedView }: Pr
         open={Boolean(confirmState)}
         title={confirmState?.title || ''}
         description={confirmState?.description || ''}
-        targetLabel={confirmState?.targetLabel}
+        targetLabel={(() => {
+          if (confirmState?.rawTarget) {
+            return privacyMode ? maskResourceName(confirmState.rawTarget) : confirmState.rawTarget
+          }
+          if (confirmState?.rawBatchTargets && confirmState.rawBatchTargets.length > 0) {
+            const total = confirmState.rawBatchTargets.length
+            const preview = confirmState.rawBatchTargets
+              .slice(0, 5)
+              .map((n) => (privacyMode ? maskResourceName(n) : n))
+            return `${preview.join('、')}${total > 5 ? ` …等共 ${total} 条任务` : `（共 ${total} 条任务）`}`
+          }
+          return undefined
+        })()}
         consequences={confirmState?.consequences}
         confirmLabel={confirmState?.confirmLabel || '确认'}
         confirmPhrase={confirmState?.confirmPhrase}

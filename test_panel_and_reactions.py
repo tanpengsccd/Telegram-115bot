@@ -206,16 +206,16 @@ def test_bottom_single_panel_and_minimal_mode_behavior():
     bot.delete_message = AsyncMock(return_value=True)
     bot.set_message_reaction = AsyncMock(return_value=True)
 
-    def _make_cb(action, panel_id):
+    def _make_cb(action, panel_id, chat_type="private"):
         q = MagicMock()
         q.data = action
         q.answer = AsyncMock()
         q.edit_message_text = AsyncMock()
-        q.message = MagicMock(chat_id=100, message_id=panel_id)
+        q.message = MagicMock(chat_id=100, message_id=panel_id, chat=MagicMock(id=100, type=chat_type))
         upd = MagicMock()
         upd.callback_query = q
         upd.effective_user = MagicMock(id=42)
-        upd.effective_chat = MagicMock(id=100)
+        upd.effective_chat = MagicMock(id=100, type=chat_type)
         ctx = MagicMock(bot=bot)
         return upd, ctx, q
 
@@ -523,16 +523,21 @@ def test_cloud_tasks_manager_and_callbacks():
     assert "panel:cloud_item:1:1:hash_done_1" in cbs
     assert "panel:cloud_item:1:2:hash_fail_2" in cbs
     assert "panel:cloud_edit:2" in cbs
-    assert "panel:cloud_clear:0:1" in cbs
-    assert "panel:cloud_clear:4:1" not in cbs
-    assert "panel:cloud_clear:2:1" in cbs
-    assert "panel:cloud_clear_ask:1:1" in cbs
+    clear_done_cb = next((cb for cb in cbs if cb.startswith("panel:cloud_clear:0:1:")), None)
+    clear_fail_cb = next((cb for cb in cbs if cb.startswith("panel:cloud_clear:2:1:")), None)
+    clear_ask_cb = next((cb for cb in cbs if cb.startswith("panel:cloud_clear_ask:1:1:")), None)
+    assert clear_done_cb is not None
+    assert not any(cb.startswith("panel:cloud_clear:4:1") for cb in cbs)
+    assert clear_fail_cb is not None
+    assert clear_ask_cb is not None
 
     item_text, item_markup = build_cloud_item_view(chat_id=100, page=1, idx_str="1", hash_prefix="hash_done_1")
     item_cbs = [btn.callback_data for row in item_markup.inline_keyboard for btn in row]
     assert "hash_done_1" in item_text
-    assert "panel:cloud_del:1:1:hash_done_1:0" in item_cbs
-    assert "panel:cloud_del:1:1:hash_done_1:1" in item_cbs
+    del_keep_cb = next((cb for cb in item_cbs if cb.startswith("panel:cloud_del:1:1:hash_done_1:0:")), None)
+    del_src_cb = next((cb for cb in item_cbs if cb.startswith("panel:cloud_del:1:1:hash_done_1:1:")), None)
+    assert del_keep_cb is not None
+    assert del_src_cb is not None
 
     bot = MagicMock()
     bot.send_message = AsyncMock(return_value=MagicMock(message_id=301))
@@ -554,39 +559,63 @@ def test_cloud_tasks_manager_and_callbacks():
     _run_cb("panel:cloud:1")
     assert bot.send_message.await_count >= 2  # cloud list + bottom panel
 
-    # 2. Click item #1 -> edits in place to item detail view
+    # 2. Click item #1 -> edits in place to item detail view (produces fresh one-time nonces)
     q = _run_cb("panel:cloud_item:1:1:hash_done_1")
     assert "MovieA.mkv" in q.edit_message_text.await_args.kwargs["text"]
+    fresh_item_cbs = [
+        btn.callback_data
+        for row in q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    fresh_keep_cb = next(cb for cb in fresh_item_cbs if cb.startswith("panel:cloud_del:1:1:hash_done_1:0:"))
+    fresh_src_cb = next(cb for cb in fresh_item_cbs if cb.startswith("panel:cloud_del:1:1:hash_done_1:1:"))
 
     # 3. Delete record only -> del_faild_offline_task("hash_done_1", False)
-    q = _run_cb("panel:cloud_del:1:1:hash_done_1:0")
-    fake_115.del_faild_offline_task.assert_called_with("hash_done_1", False)
+    q = _run_cb(fresh_keep_cb)
+    assert fake_115.del_faild_offline_task.call_args.args[:2] == ("hash_done_1", False)
     assert "仅移除记录" in q.edit_message_text.await_args.kwargs["text"]
 
-    # 4. Delete with source file -> del_faild_offline_task("hash_done_1", True)
-    q = _run_cb("panel:cloud_del:1:1:hash_done_1:1")
-    fake_115.del_faild_offline_task.assert_called_with("hash_done_1", True)
+    # 4. Re-open item detail to mint a fresh nonce, then delete with source file -> ("hash_done_1", True)
+    q_reopen = _run_cb("panel:cloud_item:1:1:hash_done_1")
+    reopen_cbs = [
+        btn.callback_data
+        for row in q_reopen.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    reopen_src_cb = next(cb for cb in reopen_cbs if cb.startswith("panel:cloud_del:1:1:hash_done_1:1:"))
+    q = _run_cb(reopen_src_cb)
+    assert fake_115.del_faild_offline_task.call_args.args[:2] == ("hash_done_1", True)
     assert "含源文件" in q.edit_message_text.await_args.kwargs["text"]
 
-    # 4b. Legacy idx-only or wrong-page/wrong-hash cloud_del MUST be rejected (anti-cross-page deletion)
+    # 4b. Legacy nonceless / idx-only / wrong-page / wrong-hash cloud_del MUST be rejected
     fake_115.del_faild_offline_task.reset_mock()
     for bad_del_cb in (
         "panel:cloud_del:1:1:1",
         "panel:cloud_del:2:1:hash_done_1:1",
         "panel:cloud_del:1:1:wrong_hash_0000:1",
+        "panel:cloud_del:1:1:hash_done_1:0",
     ):
         q = _run_cb(bad_del_cb)
         fake_115.del_faild_offline_task.assert_not_called()
-        assert "拒绝" in q.edit_message_text.await_args.kwargs["text"]
+        edited = q.edit_message_text.await_args.kwargs["text"]
+        assert "拒绝" in edited or "过期" in edited or "失效" in edited
 
-    # 5. Ask confirm clear all -> shows confirmation button panel:cloud_clear:1:1
-    q = _run_cb("panel:cloud_clear_ask:1:1")
+    # 5. Refresh cloud list to get fresh nonces, ask confirm clear all -> shows nonce-bound confirm button
+    q_list = _run_cb("panel:cloud_edit:1")
+    fresh_list_cbs = [
+        btn.callback_data
+        for row in q_list.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    fresh_clear_ask_cb = next(cb for cb in fresh_list_cbs if cb.startswith("panel:cloud_clear_ask:1:1:"))
+    fresh_clear_done_cb = next(cb for cb in fresh_list_cbs if cb.startswith("panel:cloud_clear:0:1:"))
+    q = _run_cb(fresh_clear_ask_cb)
     confirm_cbs = [btn.callback_data for row in q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard for btn in row]
-    assert "panel:cloud_clear:1:1" in confirm_cbs
+    assert any(cb.startswith("panel:cloud_clear:1:1:") for cb in confirm_cbs)
 
     # 6. Clear completed -> clear_cloud_task(0) (preserving source files)
-    q = _run_cb("panel:cloud_clear:0:1")
-    fake_115.clear_cloud_task.assert_called_with(0)
+    q = _run_cb(fresh_clear_done_cb)
+    assert fake_115.clear_cloud_task.call_args.args[:1] == (0,)
     assert "已清空 115 云端已完成任务记录（不删源文件）" in q.edit_message_text.await_args.kwargs["text"]
 
     # 7. Legacy / dangerous callbacks (panel:cloud_clear:4:1, 5:1, ask:4:1) MUST be blocked
@@ -602,8 +631,8 @@ def test_cloud_tasks_manager_and_callbacks():
             for row in q.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
             for btn in row
         ]
-        assert "panel:cloud_clear:0:1" in refreshed_cbs
-        assert "panel:cloud_clear:4:1" not in refreshed_cbs
+        assert any(cb.startswith("panel:cloud_clear:0:1:") for cb in refreshed_cbs)
+        assert not any(cb.startswith("panel:cloud_clear:4:1") for cb in refreshed_cbs)
 
 
 def test_message_queue_reply_to_origin_message():

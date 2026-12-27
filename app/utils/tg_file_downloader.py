@@ -4,7 +4,7 @@
 import asyncio
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 from weakref import WeakKeyDictionary
 
 from telethon import TelegramClient, utils as telethon_utils
@@ -83,6 +83,8 @@ def _get_loop_state() -> Dict[str, Any]:
             "client": None,
             "client_key": None,
             "verified_key": None,
+            "client_refs": {},
+            "retired_clients": {},
         }
         _LOOP_STATE[loop] = state
     return state
@@ -146,6 +148,26 @@ async def _verify_client_bot_identity(client: TelegramClient, expected_bot_id: O
     return True
 
 
+async def _retire_or_disconnect_client_locked(
+    state: Dict[str, Any],
+    client: Optional[TelegramClient],
+) -> None:
+    """若该客户端仍被其他并行下载持有引用，则标记为退休待最后一个使用者释放后再断开，绝不中断并发下载。"""
+    if client is None:
+        return
+    refs_map = state.setdefault("client_refs", {})
+    retired_map = state.setdefault("retired_clients", {})
+    cid = id(client)
+    if refs_map.get(cid, 0) > 0:
+        retired_map[cid] = client
+        return
+    retired_map.pop(cid, None)
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+
+
 async def _ensure_mtproto_client(
     state: Dict[str, Any],
     api_id: int,
@@ -159,14 +181,12 @@ async def _ensure_mtproto_client(
     client: Optional[TelegramClient] = state.get("client")
 
     if client is not None and state.get("client_key") != client_key:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        old_client = client
         client = None
         state["client"] = None
         state["client_key"] = None
         state["verified_key"] = None
+        await _retire_or_disconnect_client_locked(state, old_client)
 
     if client is None:
         client = TelegramClient(session_path, api_id, api_hash)
@@ -193,10 +213,11 @@ async def _ensure_mtproto_client(
         if not await _verify_client_bot_identity(client, expected_bot_id):
             if init.logger:
                 init.logger.warn("Telethon Bot 会话身份与当前 bot_token 不一致，清理旧 session 并重新登录")
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+            old_client = client
+            state["client"] = None
+            state["client_key"] = None
+            state["verified_key"] = None
+            await _retire_or_disconnect_client_locked(state, old_client)
             _remove_session_files(session_path)
             client = TelegramClient(session_path, api_id, api_hash)
             await client.start(bot_token=bot_token)
@@ -216,6 +237,52 @@ async def _ensure_mtproto_client(
     return client
 
 
+async def _acquire_mtproto_client_locked(
+    state: Dict[str, Any],
+    api_id: int,
+    api_hash: str,
+    bot_token: str,
+) -> TelegramClient:
+    client = await _ensure_mtproto_client(state, api_id, api_hash, bot_token)
+    refs_map = state.setdefault("client_refs", {})
+    cid = id(client)
+    refs_map[cid] = refs_map.get(cid, 0) + 1
+    return client
+
+
+async def _release_mtproto_client_locked(
+    state: Dict[str, Any],
+    client: Optional[TelegramClient],
+    *,
+    mark_broken: bool = False,
+) -> None:
+    if client is None:
+        return
+    refs_map = state.setdefault("client_refs", {})
+    retired_map = state.setdefault("retired_clients", {})
+    cid = id(client)
+
+    if mark_broken:
+        if state.get("client") is client:
+            state["client"] = None
+            state["client_key"] = None
+            state["verified_key"] = None
+        retired_map[cid] = client
+
+    remaining = max(0, refs_map.get(cid, 1) - 1)
+    if remaining > 0:
+        refs_map[cid] = remaining
+        return
+
+    refs_map.pop(cid, None)
+    retired_client = retired_map.pop(cid, None)
+    if retired_client is not None:
+        try:
+            await retired_client.disconnect()
+        except Exception:
+            pass
+
+
 async def _reset_mtproto_client(
     state: Dict[str, Any],
     *,
@@ -227,11 +294,7 @@ async def _reset_mtproto_client(
     state["client"] = None
     state["client_key"] = None
     state["verified_key"] = None
-    if client is not None:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+    await _retire_or_disconnect_client_locked(state, client)
 
 
 async def close_bot_mtproto_client() -> None:
@@ -253,6 +316,92 @@ def _is_channel_chat_id(chat_id: int) -> bool:
     return int(chat_id) <= -1000000000000
 
 
+def _extract_strict_int(val: Any) -> Optional[int]:
+    """仅接受严格 Python int（拒绝 bool、float、字符串与 MagicMock）。"""
+    return val if type(val) is int else None
+
+
+def _resolve_message_chat_id(msg: Any) -> Tuple[Optional[int], bool]:
+    """
+    严格提取 MTProto 消息归属会话 ID，返回 (chat_id_or_None, is_contradictory)：
+    - 同时核查 peer_id（经 telethon_utils.get_peer_id 解析）与 chat_id；
+    - 任一字段存在但类型非法、或两者均存在却数值矛盾 -> 判为矛盾拒绝；
+    - 两者皆缺失 -> 返回 (None, False)，调用方必须 fail-closed 拒绝！
+    """
+    peer_chat_id: Optional[int] = None
+    raw_peer = getattr(msg, "peer_id", None)
+    if raw_peer is not None:
+        try:
+            resolved = telethon_utils.get_peer_id(raw_peer)
+            peer_chat_id = _extract_strict_int(resolved)
+        except Exception:
+            return None, True
+        if peer_chat_id is None:
+            return None, True
+
+    attr_chat_id: Optional[int] = None
+    raw_chat_id = getattr(msg, "chat_id", None)
+    if raw_chat_id is not None:
+        attr_chat_id = _extract_strict_int(raw_chat_id)
+        if attr_chat_id is None:
+            return None, True
+
+    if peer_chat_id is not None and attr_chat_id is not None:
+        if peer_chat_id != attr_chat_id:
+            return None, True
+        return peer_chat_id, False
+    if peer_chat_id is not None:
+        return peer_chat_id, False
+    if attr_chat_id is not None:
+        return attr_chat_id, False
+    return None, False
+
+
+def validate_fetched_media_message(
+    msg: Any,
+    *,
+    expected_chat_id: int,
+    expected_message_id: int,
+    media_validator: Optional[Callable[[Any], bool]] = None,
+) -> Tuple[bool, str]:
+    """
+    严格核验 MTProto 查回的候选消息身份（杜绝错 chat、缺失 chat_id、错 message_id 或被篡改媒体放行）：
+    1. msg 非空且包含 media；
+    2. msg.id 为严格 int 且等于 expected_message_id；
+    3. 必须明确存在且一致的 chat_id / peer_id，并严格等于 expected_chat_id；
+    4. 若提供 media_validator，则必须返回 True。
+    """
+    if msg is None or not getattr(msg, "media", None):
+        return False, "missing_media"
+
+    exp_msg_id = _extract_strict_int(expected_message_id)
+    exp_chat_id = _extract_strict_int(expected_chat_id)
+    if exp_msg_id is None or exp_chat_id is None:
+        return False, "invalid_expected_ids"
+
+    actual_msg_id = _extract_strict_int(getattr(msg, "id", None))
+    if actual_msg_id is None or actual_msg_id != exp_msg_id:
+        return False, f"message_id_mismatch:{actual_msg_id!r}!={exp_msg_id}"
+
+    actual_chat_id, contradictory = _resolve_message_chat_id(msg)
+    if contradictory or actual_chat_id is None:
+        return False, "missing_or_contradictory_chat_id"
+    if actual_chat_id != exp_chat_id:
+        return False, f"chat_id_mismatch:{actual_chat_id}!={exp_chat_id}"
+
+    if media_validator is not None:
+        try:
+            if not bool(media_validator(msg)):
+                return False, "media_validator_rejected"
+        except Exception as e:
+            return False, f"media_validator_error:{type(e).__name__}"
+
+    return True, "ok"
+
+
+_validate_fetched_media_message = validate_fetched_media_message
+
+
 async def _fetch_media_message(
     client: TelegramClient,
     chat_id: int,
@@ -260,6 +409,7 @@ async def _fetch_media_message(
     *,
     bot_token: str = "",
     api_hash: str = "",
+    media_validator: Optional[Callable[[Any], bool]] = None,
 ):
     msg = None
     try:
@@ -273,28 +423,46 @@ async def _fetch_media_message(
     if isinstance(msg, list):
         msg = msg[0] if msg else None
 
-    if msg is not None and getattr(msg, "media", None):
-        return msg
+    if msg is not None:
+        valid, reason = validate_fetched_media_message(
+            msg,
+            expected_chat_id=chat_id,
+            expected_message_id=message_id,
+            media_validator=media_validator,
+        )
+        if valid:
+            return msg
+        if init.logger:
+            init.logger.warn(
+                f"Telethon get_messages(chat_id) 返回消息未通过严格身份核验 ({reason})，已拒绝使用"
+            )
 
     # Fallback for private chats and basic groups (non -100 channels/supergroups):
-    # fetch by global message_id without requiring cached InputPeer, then strictly verify peer_id == chat_id.
+    # fetch by global message_id without requiring cached InputPeer, then strictly verify id + chat_id + media_validator.
     if not _is_channel_chat_id(chat_id):
         try:
             msg2 = await client.get_messages(None, ids=message_id)
             if isinstance(msg2, list):
                 msg2 = msg2[0] if msg2 else None
-            if msg2 is not None and getattr(msg2, "media", None):
-                peer = getattr(msg2, "peer_id", None)
-                if peer is not None and telethon_utils.get_peer_id(peer) == int(chat_id):
+            if msg2 is not None:
+                valid2, reason2 = validate_fetched_media_message(
+                    msg2,
+                    expected_chat_id=chat_id,
+                    expected_message_id=message_id,
+                    media_validator=media_validator,
+                )
+                if valid2:
                     return msg2
                 if init.logger:
-                    init.logger.warn("Telethon get_messages(None) 返回消息 peer_id 与目标 chat_id 不一致，已拒绝使用")
+                    init.logger.warn(
+                        f"Telethon get_messages(None) 回退消息未通过严格身份核验 ({reason2})，已拒绝使用"
+                    )
         except Exception as e:
             if init.logger:
                 safe = _redact_secrets(str(e), bot_token=bot_token, api_hash=api_hash)
                 init.logger.warn(f"Telethon get_messages(None) 回退查询失败: {safe}")
 
-    return msg
+    return None
 
 
 async def _stream_download_msg_to_path(
@@ -334,6 +502,7 @@ async def _download_via_telethon_bot(
     chat_id: int,
     message_id: int,
     max_bytes: int = MAX_ARCHIVE_SIZE_BYTES,
+    media_validator: Optional[Callable[[Any], bool]] = None,
 ) -> str:
     api_id, api_hash, bot_token = _resolve_mtproto_credentials()
     state = _get_loop_state()
@@ -344,10 +513,11 @@ async def _download_via_telethon_bot(
         last_err: Optional[Exception] = None
         for attempt in range(2):
             client: Optional[TelegramClient] = None
+            mark_broken = False
             try:
-                # Hold state["lock"] strictly for client init / reconnect only
+                # Hold state["lock"] strictly for client init / ref-count acquire
                 async with lock:
-                    client = await _ensure_mtproto_client(state, api_id, api_hash, bot_token)
+                    client = await _acquire_mtproto_client_locked(state, api_id, api_hash, bot_token)
 
                 msg = await _fetch_media_message(
                     client,
@@ -355,6 +525,7 @@ async def _download_via_telethon_bot(
                     message_id,
                     bot_token=bot_token,
                     api_hash=api_hash,
+                    media_validator=media_validator,
                 )
                 if msg is None or not getattr(msg, "media", None):
                     raise RuntimeError("无法通过 Telegram MTProto 定位该文件消息，请重新发送后重试。")
@@ -391,12 +562,15 @@ async def _download_via_telethon_bot(
                 ):
                     if init.logger:
                         init.logger.warn(f"Telethon Bot 下载连接中断，尝试重连重试: {safe_err}")
-                    async with lock:
-                        await _reset_mtproto_client(state, expected_client=client)
+                    mark_broken = True
                     continue
                 if init.logger:
                     init.logger.error(f"Telethon Bot 下载文件失败: {safe_err}")
                 raise RuntimeError(f"大文件下载失败：{safe_err}") from None
+            finally:
+                if client is not None:
+                    async with lock:
+                        await _release_mtproto_client_locked(state, client, mark_broken=mark_broken)
 
         safe_err = _redact_secrets(str(last_err or "未知错误"), bot_token=bot_token, api_hash=api_hash)
         raise RuntimeError(f"大文件下载失败：{safe_err}") from None
@@ -410,6 +584,7 @@ async def download_telegram_document_to_path(
     chat_id: int,
     message_id: int,
     max_bytes: int = MAX_ARCHIVE_SIZE_BYTES,
+    media_validator: Optional[Callable[[Any], bool]] = None,
 ) -> Tuple[str, str]:
     """
     Download a Telegram Document to `dest_path` using the optimal safe channel.
@@ -463,5 +638,6 @@ async def download_telegram_document_to_path(
         chat_id=chat_id,
         message_id=message_id,
         max_bytes=max_bytes,
+        media_validator=media_validator,
     )
     return saved_path, "telethon_bot"

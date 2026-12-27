@@ -3,6 +3,7 @@
 
 import asyncio
 import html
+import inspect
 import os
 import threading
 import time
@@ -10,6 +11,7 @@ import traceback
 from typing import Dict, Optional
 
 from telegram import BotCommand, Update
+from telegram.error import InvalidToken
 from telegram.ext import Application, ContextTypes, TypeHandler
 from telegram.helpers import escape_markdown
 from telegram.request import HTTPXRequest
@@ -17,7 +19,29 @@ from telegram.request import HTTPXRequest
 import init
 from app.core.config_store import has_valid_tg_config
 from app.utils import message_queue as mq
+from app.utils.logger import redact_secret_text
 from app.utils.reaction import REACTION_ERROR, REACTION_PROCESSING, set_message_reaction_safe
+
+INVALID_TOKEN_ERROR_TEXT = "telegram_invalid_token: Bot Token 无效或已被吊销"
+
+
+def _is_invalid_token_error(exc: BaseException) -> bool:
+    if isinstance(exc, InvalidToken):
+        return True
+    cls_name = type(exc).__name__.lower()
+    if "invalidtoken" in cls_name:
+        return True
+    low = str(exc or "").lower()
+    return "rejected the token" in low or "invalid token" in low
+
+
+def _sanitize_bot_error(exc: BaseException, token: str = "") -> str:
+    if _is_invalid_token_error(exc):
+        return INVALID_TOKEN_ERROR_TEXT
+    raw = str(exc or "")
+    if token and token in raw:
+        raw = raw.replace(token, "[REDACTED_TG_TOKEN]")
+    return redact_secret_text(raw)
 
 
 def get_bot_menu():
@@ -90,19 +114,25 @@ async def react_on_incoming_message(update: Update, context: ContextTypes.DEFAUL
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     from app.handlers.menu_handler import refresh_bottom_panel_if_exists, send_panel_result
 
-    error_details = "".join(traceback.format_exception(None, context.error, context.error.__traceback__))
-    init.logger.error(f"处理更新时发生异常: {context.error}\n{error_details}")
+    safe_err = _sanitize_bot_error(context.error) if context.error else ""
+    if context.error and _is_invalid_token_error(context.error):
+        init.logger.error(f"处理更新时发生异常: {safe_err}")
+    else:
+        error_details = redact_secret_text(
+            "".join(traceback.format_exception(None, context.error, context.error.__traceback__))
+        )
+        init.logger.error(f"处理更新时发生异常: {safe_err}\n{error_details}")
     try:
         if update and getattr(update, "effective_chat", None) and getattr(update, "effective_user", None):
             if init.check_user(update.effective_user.id):
                 chat_id = update.effective_chat.id
-                err_text = html.escape(str(context.error)[:300])
+                err_text = html.escape(safe_err[:300])
                 await send_panel_result(context.bot, chat_id, f"❌ 执行失败：<code>{err_text}</code>")
                 await refresh_bottom_panel_if_exists(context.bot, chat_id)
                 if getattr(update, "message", None):
                     await set_message_reaction_safe(context.bot, chat_id, update.message.message_id, REACTION_ERROR)
     except Exception as notify_err:
-        init.logger.debug(f"发送异常反馈消息失败: {notify_err}")
+        init.logger.debug(f"发送异常反馈消息失败: {redact_secret_text(str(notify_err))}")
 
 
 def send_start_message(version: str = "v3.2.13"):
@@ -337,14 +367,29 @@ class TelegramBotManager:
 
         try:
             loop.run_until_complete(self._serve(loop, token, stop_event, my_gen))
-        except Exception as e:
-            err = str(e)
+        except InvalidToken:
+            safe_err = INVALID_TOKEN_ERROR_TEXT
             if init.logger:
-                init.logger.error(f"Telegram Bot 运行异常: {err}", exc_info=True)
+                init.logger.error(f"Telegram Bot 启动失败: {safe_err}")
             with self._lock:
                 if my_gen == self._generation:
                     self._state = "error"
-                    self._last_error = err
+                    self._last_error = safe_err
+        except Exception as e:
+            safe_err = _sanitize_bot_error(e, token)
+            if init.logger:
+                if _is_invalid_token_error(e):
+                    init.logger.error(f"Telegram Bot 启动失败: {safe_err}")
+                else:
+                    tb_text = traceback.format_exc()
+                    if token and token in tb_text:
+                        tb_text = tb_text.replace(token, "[REDACTED_TG_TOKEN]")
+                    tb_text = redact_secret_text(tb_text)
+                    init.logger.error(f"Telegram Bot 运行异常: {safe_err}\n{tb_text}")
+            with self._lock:
+                if my_gen == self._generation:
+                    self._state = "error"
+                    self._last_error = safe_err
         finally:
             try:
                 loop.close()
@@ -368,13 +413,48 @@ class TelegramBotManager:
         my_gen: Optional[int] = None,
     ) -> None:
         mq.message_queue = None
-        queue_task = loop.create_task(mq.queue_worker(loop, token))
+        mq.global_bot = None
+        mq.global_loop = None
+
+        queue_ready = asyncio.Event()
+        supports_ready_event = False
+        try:
+            sig = inspect.signature(mq.queue_worker)
+            params = sig.parameters
+            supports_ready_event = (
+                "ready_event" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            supports_ready_event = False
+
+        if supports_ready_event:
+            queue_task = loop.create_task(mq.queue_worker(loop, token, ready_event=queue_ready))
+        else:
+            queue_task = loop.create_task(mq.queue_worker(loop, token))
+
+        def _on_queue_worker_done(done_task: asyncio.Task) -> None:
+            if not queue_ready.is_set():
+                queue_ready.set()
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                if mq.global_loop is loop:
+                    mq.global_loop = None
+                    mq.global_bot = None
+                    mq.message_queue = None
+                if init.logger:
+                    init.logger.error(f"Telegram 消息队列消费者异常退出: {_sanitize_bot_error(exc, token)}")
+
+        queue_task.add_done_callback(_on_queue_worker_done)
+
         application = (
             Application.builder()
             .token(token)
             .request(build_bot_request())
             .get_updates_request(build_bot_request())
-            .concurrent_updates(4)
+            .concurrent_updates(False)
             .build()
         )
         _register_all_handlers(application)
@@ -384,16 +464,41 @@ class TelegramBotManager:
             try:
                 me = await application.bot.get_me()
                 bot_username = f"@{me.username}" if getattr(me, "username", None) else ""
-            except Exception:
+            except InvalidToken:
+                raise
+            except Exception as me_err:
+                if _is_invalid_token_error(me_err):
+                    raise InvalidToken(INVALID_TOKEN_ERROR_TEXT) from None
                 bot_username = ""
+
+            if supports_ready_event:
+                try:
+                    await asyncio.wait_for(queue_ready.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    if init.logger:
+                        init.logger.error("等待 Telegram 消息队列消费者初始化就绪超时，已撤销队列引用防止静默积压")
+                    queue_task.cancel()
+                if queue_task.done() and not queue_task.cancelled():
+                    q_exc = queue_task.exception()
+                    if q_exc is not None:
+                        if _is_invalid_token_error(q_exc):
+                            raise InvalidToken(INVALID_TOKEN_ERROR_TEXT) from None
+                        if init.logger:
+                            init.logger.warn(
+                                f"消息队列初始化失败，将保持队列关闭状态直至下次重启: {_sanitize_bot_error(q_exc, token)}"
+                            )
 
             try:
                 await application.bot.set_my_commands(get_bot_menu())
                 if init.logger:
                     init.logger.info("Bot菜单命令已设置!")
+            except InvalidToken:
+                raise
             except Exception as e:
+                if _is_invalid_token_error(e):
+                    raise InvalidToken(INVALID_TOKEN_ERROR_TEXT) from None
                 if init.logger:
-                    init.logger.error(f"设置Bot菜单失败: {e}")
+                    init.logger.error(f"设置Bot菜单失败: {_sanitize_bot_error(e, token)}")
 
             with self._lock:
                 aborted = self._stop_requested or (my_gen is not None and my_gen != self._generation)
@@ -443,13 +548,19 @@ class TelegramBotManager:
             except Exception as mt_err:
                 if init.logger:
                     init.logger.debug(f"关闭 MTProto 客户端跳过或异常: {mt_err}")
-            queue_task.cancel()
+            if not queue_task.done():
+                queue_task.cancel()
             try:
                 await queue_task
             except asyncio.CancelledError:
                 pass
-            except Exception:
-                pass
+            except Exception as q_stop_err:
+                if init.logger:
+                    init.logger.debug(f"停止消息队列消费者时捕获异常: {_sanitize_bot_error(q_stop_err, token)}")
+            if mq.global_loop is loop:
+                mq.global_loop = None
+                mq.global_bot = None
+                mq.message_queue = None
 
 
 tg_bot_manager = TelegramBotManager()

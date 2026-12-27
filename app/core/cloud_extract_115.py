@@ -20,13 +20,16 @@ import base64
 import copy
 import io
 import json
+import math
 import os
 import re
+import stat
 import threading
 import time
 import uuid
 import warnings
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import qrcode
@@ -145,6 +148,10 @@ _extract_lock = threading.RLock()
 _cooldown_lock = threading.Lock()
 _qr_lock = threading.Lock()
 
+# 凭据与扫码会话单调版本号（统一锁顺序：若同时持锁一律 _qr_lock -> _cookie_io_lock）
+_credential_version: int = 0
+_qr_session_seq: int = 0
+
 _last_extract_op_mono: float = 0.0
 _active_extract: Optional[Dict[str, Any]] = None
 _ACTIVE_EXTRACT_STALE_SECONDS = 7200  # 2h safety auto-release if upstream never reports done
@@ -217,6 +224,23 @@ class ExtractConflictError(CloudExtractError):
         )
 
 
+class ExtractStatusUnavailableError(CloudExtractError):
+    def __init__(self, message: str, *, active_task: Optional[Dict[str, Any]] = None):
+        super().__init__(
+            message,
+            code="extract_status_unavailable",
+            status_code=503,
+            extra={"active_task": active_task} if active_task else None,
+        )
+
+
+class ExtractUpstreamError(CloudExtractError):
+    """上游 115 云解压响应失败（含 state='false'/'0'/False 或结构异常）时抛出。"""
+
+    def __init__(self, message: str, *, code: str = "upstream_error", status_code: int = 502):
+        super().__init__(message, code=code, status_code=status_code)
+
+
 class ExtractCooldownError(CloudExtractError):
     def __init__(self, retry_after: float):
         secs = max(1, int(retry_after + 0.999))
@@ -254,8 +278,9 @@ class CookieQrRateLimitError(CloudExtractError):
 # ── Helpers & Redaction ──────────────────────────────────────────────────────
 
 def reset_cloud_extract_runtime() -> None:
-    """Reset in-memory locks, active task, cooldown, and QR sessions (for unit tests)."""
+    """Reset in-memory locks, active task, cooldown, credential/QR versions, and QR sessions (for unit tests)."""
     global _last_extract_op_mono, _active_extract, _qr_inflight_starts
+    global _credential_version, _qr_session_seq
     with _cooldown_lock:
         _last_extract_op_mono = 0.0
     with _extract_lock:
@@ -264,6 +289,33 @@ def reset_cloud_extract_runtime() -> None:
         _qr_sessions.clear()
         _qr_ip_timestamps.clear()
         _qr_inflight_starts = 0
+        _qr_session_seq = 0
+        with _cookie_io_lock:
+            _credential_version = 0
+
+
+def _get_credential_version() -> int:
+    with _cookie_io_lock:
+        return _credential_version
+
+
+def _enforce_cookie_file_mode_0600(path: str) -> bool:
+    """设置并校验本地 Cookie 文件的 0o600 权限，权限设置或核验失败时明确记录告警日志。"""
+    try:
+        os.chmod(path, 0o600)
+        if os.name == "posix":
+            actual_mode = stat.S_IMODE(os.stat(path).st_mode)
+            if actual_mode != 0o600:
+                if init.logger:
+                    init.logger.warn(
+                        f"⚠️ 115 Cookie 文件权限核验异常 ({path}): 期望 0o600，实际 {oct(actual_mode)}，请检查文件系统权限"
+                    )
+                return False
+        return True
+    except OSError as e:
+        if init.logger:
+            init.logger.warn(f"⚠️ 设置 115 Cookie 文件 0o600 权限失败 ({path}): {redact_cookie_text(e)}")
+        return False
 
 
 def redact_cookie_text(text: Any) -> str:
@@ -426,6 +478,7 @@ def _save_cookie_record(
     vip_level: str = "",
     verified_ok: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    global _credential_version
     path = _resolve_cookie_file_path()
     masked_uid, ssoent = mask_cookie_uid(cookie_dict.get("UID", ""))
     now_ts = int(time.time())
@@ -445,19 +498,27 @@ def _save_cookie_record(
     }
     with _cookie_io_lock:
         atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        _enforce_cookie_file_mode_0600(path)
+        _credential_version += 1
     return get_cookie_summary()
 
 
-def _update_cookie_verification_meta(*, verified_ok: bool, user_name: str = "", vip_level: str = "") -> None:
+def _update_cookie_verification_meta(
+    *,
+    verified_ok: bool,
+    user_name: str = "",
+    vip_level: str = "",
+    expected_cred_version: Optional[int] = None,
+) -> bool:
     path = _resolve_cookie_file_path()
     with _cookie_io_lock:
+        if expected_cred_version is not None and _credential_version != expected_cred_version:
+            if init.logger:
+                init.logger.info("Cookie 验证期间凭据版本已变更，丢弃旧验证结果不写回")
+            return False
         rec = _read_cookie_record()
         if not rec or not rec.get("cookie_str"):
-            return
+            return False
         rec["last_verified_at"] = int(time.time())
         rec["last_verified_ok"] = bool(verified_ok)
         if user_name:
@@ -465,10 +526,8 @@ def _update_cookie_verification_meta(*, verified_ok: bool, user_name: str = "", 
         if vip_level:
             rec["vip_level"] = str(vip_level).strip()
         atomic_write_text(path, json.dumps(rec, ensure_ascii=False, indent=2))
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        _enforce_cookie_file_mode_0600(path)
+        return True
 
 
 def _load_active_cookie_str() -> str:
@@ -570,13 +629,17 @@ def verify_cookie(
     """
     if raw_cookie is not None:
         cookie_str, cookie_dict = normalize_cookie_string(raw_cookie)
+        snapshot_cred_version = None
     else:
-        cookie_str = _load_active_cookie_str()
+        with _cookie_io_lock:
+            snapshot_cred_version = _credential_version
+            cookie_str = _load_active_cookie_str()
         _, cookie_dict = normalize_cookie_string(cookie_str)
 
     masked_uid, ssoent = mask_cookie_uid(cookie_dict.get("UID", ""))
     t0 = time.monotonic()
     valid = False
+    verification_unknown = False
     user_name = ""
     vip_level = ""
     message = ""
@@ -599,10 +662,11 @@ def verify_cookie(
         if init.logger:
             init.logger.warn(f"校验 115 Cookie 异常: {safe_err}")
         valid = False
+        verification_unknown = True
         if "timeout" in safe_err.lower() or "timed out" in safe_err.lower():
-            message = "连接 115 校验接口超时，请稍后重试"
+            message = "连接 115 校验接口超时，当前无法判定有效性，请稍后重试"
         else:
-            message = f"校验 115 Cookie 失败：{safe_err[:160]}"
+            message = f"校验 115 Cookie 暂时失败（未判定凭据失效）：{safe_err[:160]}"
 
     latency_ms = int((time.monotonic() - t0) * 1000)
     saved = False
@@ -629,15 +693,21 @@ def verify_cookie(
         record_operation(
             source,
             "保存 115 Cookie",
-            f"已验证并原子保存 Cookie（UID: {masked_uid}，耗时 {latency_ms}ms）",
+            f"已验证并以 0600 权限独立保存 Cookie（UID: {masked_uid}，耗时 {latency_ms}ms）",
             status="ok",
         )
-    elif raw_cookie is None and not dry_run:
-        _update_cookie_verification_meta(verified_ok=valid, user_name=user_name, vip_level=vip_level)
+    elif raw_cookie is None and not dry_run and not verification_unknown:
+        _update_cookie_verification_meta(
+            verified_ok=valid,
+            user_name=user_name,
+            vip_level=vip_level,
+            expected_cred_version=snapshot_cred_version,
+        )
 
     return {
         "ok": valid,
-        "valid": valid,
+        "valid": None if verification_unknown else valid,
+        "unknown": verification_unknown,
         "dry_run": bool(dry_run),
         "saved": saved,
         "latency_ms": latency_ms,
@@ -686,7 +756,8 @@ def save_cookie_without_verify(
 
 
 def clear_cookie(*, source: str = "Web") -> Dict[str, Any]:
-    """Securely remove `config/115_cookie.json` (idempotent)."""
+    """Securely remove `config/115_cookie.json` (idempotent) and bump credential version."""
+    global _credential_version
     path = _resolve_cookie_file_path()
     removed = False
     with _cookie_io_lock:
@@ -696,6 +767,7 @@ def clear_cookie(*, source: str = "Web") -> Dict[str, Any]:
                 removed = True
             except OSError as e:
                 raise CloudExtractError(f"删除 Cookie 文件失败: {e}", status_code=500)
+        _credential_version += 1
     record_operation(
         source,
         "清除 115 Cookie",
@@ -872,12 +944,29 @@ def _serialize_qr_session_public(sess: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _poll_cookie_qr_session(session_id: str) -> None:
-    deadline = time.time() + 180
-    while time.time() < deadline:
+    with _qr_lock:
+        init_sess = _qr_sessions.get(session_id)
+        if not init_sess:
+            return
+        created_base = float(init_sess.get("created_at") or time.time())
+        deadline = float(init_sess.get("expires_at") or (created_base + 180.0))
+
+    while time.time() <= deadline:
         with _qr_lock:
             sess = _qr_sessions.get(session_id)
             if not sess or sess["status"] in _QR_TERMINAL_STATUSES:
                 return
+            my_seq = sess.get("session_seq")
+            if my_seq is not None and my_seq != _qr_session_seq:
+                return
+            cur_expires = float(sess.get("expires_at") or ((sess.get("created_at") or created_base) + 180.0))
+            deadline = min(deadline, cur_expires)
+            if time.time() > deadline:
+                sess["status"] = "expired"
+                sess["message"] = "二维码等待超时，请重新生成"
+                sess["finished_at"] = time.time()
+                return
+            base_cred_version = sess.get("base_cred_version")
             payload = {"uid": sess["uid"], "time": sess["time"], "sign": sess["sign"]}
             app = sess["app"]
             source = sess.get("source", "Web")
@@ -888,13 +977,14 @@ def _poll_cookie_qr_session(session_id: str) -> None:
                 time.sleep(2)
                 continue
 
-            if res.get("state") == 0:
+            if res.get("state") in (0, False, "0", "false", "False"):
                 err_text = _format_qr_login_error(res, app)
                 with _qr_lock:
-                    if session_id in _qr_sessions:
-                        _qr_sessions[session_id]["status"] = "expired"
-                        _qr_sessions[session_id]["message"] = err_text
-                        _qr_sessions[session_id]["finished_at"] = time.time()
+                    cur = _qr_sessions.get(session_id)
+                    if cur and cur["status"] in _QR_ACTIVE_STATUSES:
+                        cur["status"] = "expired"
+                        cur["message"] = err_text
+                        cur["finished_at"] = time.time()
                 return
 
             data = res.get("data") if isinstance(res.get("data"), dict) else {}
@@ -904,39 +994,50 @@ def _poll_cookie_qr_session(session_id: str) -> None:
                 continue
             if st == 1:
                 with _qr_lock:
-                    if session_id in _qr_sessions:
-                        _qr_sessions[session_id]["status"] = "scanned"
-                        _qr_sessions[session_id]["message"] = "已扫码，请在 115 App 内点击确认登录"
+                    cur = _qr_sessions.get(session_id)
+                    if not cur or cur["status"] not in _QR_ACTIVE_STATUSES:
+                        return
+                    cur["status"] = "scanned"
+                    cur["message"] = "已扫码，请在 115 App 内点击确认登录"
                 time.sleep(1.5)
                 continue
             if st == -1:
                 with _qr_lock:
-                    if session_id in _qr_sessions:
-                        _qr_sessions[session_id]["status"] = "expired"
-                        _qr_sessions[session_id]["message"] = "二维码已过期，请重新生成"
-                        _qr_sessions[session_id]["finished_at"] = time.time()
+                    cur = _qr_sessions.get(session_id)
+                    if cur and cur["status"] in _QR_ACTIVE_STATUSES:
+                        cur["status"] = "expired"
+                        cur["message"] = "二维码已过期，请重新生成"
+                        cur["finished_at"] = time.time()
                 return
             if st == -2:
                 with _qr_lock:
-                    if session_id in _qr_sessions:
-                        _qr_sessions[session_id]["status"] = "cancelled"
-                        _qr_sessions[session_id]["message"] = "已在 115 App 内取消扫码登录"
-                        _qr_sessions[session_id]["finished_at"] = time.time()
+                    cur = _qr_sessions.get(session_id)
+                    if cur and cur["status"] in _QR_ACTIVE_STATUSES:
+                        cur["status"] = "cancelled"
+                        cur["message"] = "已在 115 App 内取消扫码登录"
+                        cur["finished_at"] = time.time()
                 return
             if st == 2:
                 result_resp = P115Client.login_qrcode_scan_result(payload["uid"], app=app)
                 result_data = result_resp.get("data") if isinstance(result_resp, dict) else None
                 raw_cookie = result_data.get("cookie") if isinstance(result_data, dict) else None
-                ok_state = bool(isinstance(result_resp, dict) and result_resp.get("state") not in (0, False) and raw_cookie)
+                raw_res_state = result_resp.get("state") if isinstance(result_resp, dict) else None
+                state_ok_qr = (
+                    raw_res_state is True
+                    or (type(raw_res_state) is int and raw_res_state == 1)
+                    or ("state" not in result_resp and bool(raw_cookie))
+                ) if isinstance(result_resp, dict) else False
+                ok_state = bool(state_ok_qr and raw_cookie)
                 if not ok_state:
                     err_msg = _format_qr_login_error(result_resp, app)
                     if init.logger:
                         init.logger.warn(f"115 Cookie 扫码换取失败 (app={app}): {redact_cookie_text(err_msg)}")
                     with _qr_lock:
-                        if session_id in _qr_sessions:
-                            _qr_sessions[session_id]["status"] = "error"
-                            _qr_sessions[session_id]["message"] = err_msg
-                            _qr_sessions[session_id]["finished_at"] = time.time()
+                        cur = _qr_sessions.get(session_id)
+                        if cur and cur["status"] in _QR_ACTIVE_STATUSES:
+                            cur["status"] = "error"
+                            cur["message"] = err_msg
+                            cur["finished_at"] = time.time()
                     return
 
                 cookie_str, cookie_dict = normalize_cookie_string(raw_cookie)
@@ -951,41 +1052,71 @@ def _poll_cookie_qr_session(session_id: str) -> None:
                         pass
 
                 app_meta = _QR_APP_MAP.get(app, {})
-                _save_cookie_record(
-                    cookie_dict,
-                    cookie_str,
-                    app_hint=app_meta.get("label", app),
-                    user_name=user_name,
-                    vip_level=vip_level,
-                    verified_ok=True,
-                )
+                # 在同一临界区（固定锁顺序 _qr_lock -> _cookie_io_lock）核验：
+                # 1) 会话仍活跃未取消；2) 会话版本 seq 匹配；3) 凭据版本未变；4) 当前时间未超过 expires_at（180s）！
+                committed = False
+                expired_on_commit = False
+                with _qr_lock:
+                    with _cookie_io_lock:
+                        now_commit = time.time()
+                        cur = _qr_sessions.get(session_id)
+                        still_active = bool(cur and cur["status"] in _QR_ACTIVE_STATUSES)
+                        seq_matches = (my_seq is None) or (my_seq == _qr_session_seq)
+                        cred_matches = (base_cred_version is None) or (_credential_version == base_cred_version)
+                        cur_exp = float(
+                            cur.get("expires_at")
+                            or ((cur.get("created_at") or created_base) + 180.0)
+                        ) if cur else 0.0
+                        not_expired = now_commit <= min(deadline, cur_exp)
+                        if still_active and not not_expired:
+                            cur["status"] = "expired"
+                            cur["message"] = "二维码已超过 180 秒有效期，已丢弃迟到的授权结果，请重新生成"
+                            cur["finished_at"] = now_commit
+                            expired_on_commit = True
+                        elif still_active and seq_matches and cred_matches and not_expired:
+                            _save_cookie_record(
+                                cookie_dict,
+                                cookie_str,
+                                app_hint=app_meta.get("label", app),
+                                user_name=user_name,
+                                vip_level=vip_level,
+                                verified_ok=True,
+                            )
+                            cur["status"] = "authorized"
+                            cur["masked_uid"] = masked_uid
+                            cur["user_name"] = user_name
+                            cur["vip_level"] = vip_level
+                            cur["message"] = (
+                                f"扫码成功！Cookie 已以 0600 权限保存至本机独立文件（UID: {masked_uid}）"
+                            )
+                            cur["finished_at"] = now_commit
+                            committed = True
+
+                if not committed:
+                    if init.logger:
+                        reason = "会话已超时(超过 180 秒)" if expired_on_commit else "会话已取消/被新会话替代或凭据版本已变更"
+                        init.logger.info(f"丢弃迟到的 115 Cookie 扫码结果 (session={session_id})：{reason}")
+                    return
+
                 record_operation(
                     source,
                     "115 扫码获取 Cookie",
-                    f"槽位 {app} 扫码成功并保存 0600 凭据（UID: {masked_uid}）",
+                    f"槽位 {app} 扫码成功并以 0600 权限保存本机独立凭据文件（UID: {masked_uid}）",
                     status="ok",
                 )
                 if init.logger:
                     init.logger.info(f"✅ 115 Cookie 扫码登录成功 (app={app}, UID={masked_uid})")
-
-                with _qr_lock:
-                    if session_id in _qr_sessions:
-                        _qr_sessions[session_id]["status"] = "authorized"
-                        _qr_sessions[session_id]["masked_uid"] = masked_uid
-                        _qr_sessions[session_id]["user_name"] = user_name
-                        _qr_sessions[session_id]["vip_level"] = vip_level
-                        _qr_sessions[session_id]["message"] = f"扫码成功！Cookie 已加密落盘（UID: {masked_uid}）"
-                        _qr_sessions[session_id]["finished_at"] = time.time()
                 return
         except Exception as e:
             safe_err = redact_cookie_text(str(e))
             if "ip登录异常" in safe_err or "ip登陆异常" in safe_err or "40101017" in safe_err:
                 err_msg = _format_qr_login_error(safe_err, app)
                 with _qr_lock:
-                    if session_id in _qr_sessions:
-                        _qr_sessions[session_id]["status"] = "error"
-                        _qr_sessions[session_id]["message"] = err_msg
-                        _qr_sessions[session_id]["finished_at"] = time.time()
+                    cur = _qr_sessions.get(session_id)
+                    if cur and cur["status"] in _QR_ACTIVE_STATUSES:
+                        cur["status"] = "error"
+                        cur["message"] = err_msg
+                        cur["finished_at"] = time.time()
                 return
             if init.logger:
                 init.logger.warn(f"115 Cookie 扫码轮询异常: {safe_err}")
@@ -1006,7 +1137,7 @@ def start_cookie_qr_session(
     start_poller: bool = True,
 ) -> Dict[str, Any]:
     """Start a 3A QR login session using `p115client` (`alipaymini` default)."""
-    global _qr_inflight_starts
+    global _qr_inflight_starts, _qr_session_seq
 
     cfg = get_cloud_extract_config()
     chosen_app = str(app or cfg.get("qr_app") or DEFAULT_CLOUD_EXTRACT_QR_APP).strip().lower()
@@ -1018,7 +1149,12 @@ def start_cookie_qr_session(
     now_wall = time.time()
     now_mono = time.monotonic()
 
+    # 关键：在发起上游 HTTP 获取二维码之前，先在锁内预留递增版本号 _qr_session_seq 与凭据基线，
+    # 防止并发发起的两个启动请求后发先至覆盖更新的会话版本！
     with _qr_lock:
+        with _cookie_io_lock:
+            base_cred_ver = _credential_version
+
         _prune_qr_sessions_locked(now_wall)
         _prune_qr_ip_buckets_locked(now_mono)
 
@@ -1028,7 +1164,7 @@ def start_cookie_qr_session(
             raise CookieQrRateLimitError("请求 Cookie 登录二维码过于频繁，请稍后再试", retry_after=retry_after)
 
         for old_sess in _qr_sessions.values():
-            if old_sess.get("status") == "waiting":
+            if old_sess.get("status") in _QR_ACTIVE_STATUSES:
                 old_sess["status"] = "cancelled"
                 old_sess["message"] = "已发起新的扫码会话，旧二维码已自动取消"
                 old_sess["finished_at"] = now_wall
@@ -1040,9 +1176,12 @@ def start_cookie_qr_session(
                 retry_after=30,
             )
 
+        _qr_session_seq += 1
+        my_seq = _qr_session_seq
         _qr_ip_timestamps.setdefault(ip_key, []).append(now_mono)
         _qr_inflight_starts += 1
 
+    should_start_poller = False
     try:
         token_resp = P115Client.login_qrcode_token(app=chosen_app)
         data = token_resp.get("data") if isinstance(token_resp, dict) else None
@@ -1053,33 +1192,43 @@ def start_cookie_qr_session(
         qr_content = str(data.get("qrcode") or f"https://115.com/scan/dg-{login_uid}")
         qr_data_url = _render_qr_data_url(qr_content)
         session_id = f"cqr_{uuid.uuid4().hex[:12]}"
-        record = {
-            "session_id": session_id,
-            "uid": login_uid,
-            "time": data.get("time"),
-            "sign": data.get("sign"),
-            "app": chosen_app,
-            "app_label": app_meta["label"],
-            "risk_level": app_meta["risk_level"],
-            "risk_hint": app_meta["risk_hint"],
-            "qr_data_url": qr_data_url,
-            "status": "waiting",
-            "message": f"请使用 115 App 扫描二维码（槽位：{app_meta['label']}）",
-            "masked_uid": "",
-            "user_name": "",
-            "vip_level": "",
-            "source": source,
-            "created_at": time.time(),
-            "finished_at": None,
-        }
+        created_ts = time.time()
         with _qr_lock:
+            is_superseded = my_seq != _qr_session_seq
+            record = {
+                "session_id": session_id,
+                "session_seq": my_seq,
+                "base_cred_version": base_cred_ver,
+                "uid": login_uid,
+                "time": data.get("time"),
+                "sign": data.get("sign"),
+                "app": chosen_app,
+                "app_label": app_meta["label"],
+                "risk_level": app_meta["risk_level"],
+                "risk_hint": app_meta["risk_hint"],
+                "qr_data_url": qr_data_url,
+                "status": "cancelled" if is_superseded else "waiting",
+                "message": (
+                    "已被更新的扫码会话替代，本旧会话已自动取消"
+                    if is_superseded
+                    else f"请使用 115 App 扫描二维码（槽位：{app_meta['label']}）"
+                ),
+                "masked_uid": "",
+                "user_name": "",
+                "vip_level": "",
+                "source": source,
+                "created_at": created_ts,
+                "expires_at": created_ts + 180.0,
+                "finished_at": created_ts if is_superseded else None,
+            }
             _qr_sessions[session_id] = record
-            _prune_qr_sessions_locked(time.time())
+            _prune_qr_sessions_locked(created_ts)
+            should_start_poller = bool(start_poller and not is_superseded)
     finally:
         with _qr_lock:
             _qr_inflight_starts = max(0, _qr_inflight_starts - 1)
 
-    if start_poller:
+    if should_start_poller:
         t = threading.Thread(target=_poll_cookie_qr_session, args=(session_id,), daemon=True, name=f"cookie-qr-{session_id}")
         t.start()
 
@@ -1414,41 +1563,229 @@ def _translate_upstream_error(resp: Any, *, default_msg: str) -> CloudExtractErr
         return ExtractConflictError("115 云端当前有其他解压任务正在执行，请稍后再试")
 
     safe = redact_cookie_text(msg)
-    return CloudExtractError(
+    return ExtractUpstreamError(
         f"{default_msg}：{safe}" if safe else default_msg,
         code=f"upstream_{code_str}" if code_str else "upstream_error",
         status_code=502,
     )
 
 
-def _normalize_push_status(pick_code: str, resp: Any) -> Dict[str, Any]:
+def _require_strict_upstream_state(resp: Any, *, default_msg: str) -> None:
+    """
+    严格校验上游 115 响应的 state 字段：
+    - 仅接受真实布尔 True 或整数 1（type(val) is int and val == 1）；
+    - 字符串 "false"/"0"/""、False、0 均视为上游失败；
+    - 缺失 state、None 或非法类型一律视为上游响应格式异常（ExtractUpstreamError, 502），
+      彻底杜绝 bool("false") == True 等 Python 假阳性！
+    """
     if not isinstance(resp, dict):
-        raise _translate_upstream_error(resp, default_msg="云端解析响应格式异常")
+        raise _translate_upstream_error(resp, default_msg=default_msg)
+    if "state" not in resp or resp.get("state") is None:
+        raise ExtractUpstreamError(
+            f"{default_msg}（上游响应缺少 state 字段）",
+            code="upstream_malformed",
+            status_code=502,
+        )
+    raw_state = resp.get("state")
+    if raw_state is True or (type(raw_state) is int and raw_state == 1):
+        return
+    if raw_state is False or (type(raw_state) is int and raw_state == 0):
+        raise _translate_upstream_error(resp, default_msg=default_msg)
+    if isinstance(raw_state, str) and raw_state.strip().lower() in ("false", "0", ""):
+        raise _translate_upstream_error(resp, default_msg=default_msg)
+    raise ExtractUpstreamError(
+        f"{default_msg}（上游 state 字段格式非法: {redact_cookie_text(raw_state)!r}）",
+        code="upstream_malformed",
+        status_code=502,
+    )
 
-    state_ok = bool(resp.get("state", True))
+
+_STRICT_INT_RE = re.compile(r"^-?\d+$")
+_VALID_UNZIP_STATUSES = frozenset({-1, 0, 1, 2, 3, 4})
+
+
+def _parse_strict_unzip_status(raw_unzip: Any) -> int:
+    """
+    严格校验 115 云端解析响应的 unzip_status 原始类型与合法枚举集合：
+    - 仅接受非 bool 的 int 或纯整数串 (^-?\\d+$)，拒绝 float（如 4.5）、bool 及任意非整数格式；
+    - 必须在合法枚举集合 {-1, 0, 1, 2, 3, 4} 内；非法或未知枚举一律抛出 ExtractStatusUnavailableError。
+    """
+    if isinstance(raw_unzip, bool) or isinstance(raw_unzip, float):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解析响应 unzip_status 类型非法 ({redact_cookie_text(raw_unzip)!r})，状态暂不可用"
+        )
+    if type(raw_unzip) is int:
+        val = raw_unzip
+    elif isinstance(raw_unzip, str) and _STRICT_INT_RE.match(raw_unzip.strip()):
+        val = int(raw_unzip.strip())
+    else:
+        raise ExtractStatusUnavailableError(
+            f"115 云端解析响应 unzip_status 格式非法 ({redact_cookie_text(raw_unzip)!r})，状态暂不可用"
+        )
+    if val not in _VALID_UNZIP_STATUSES:
+        raise ExtractStatusUnavailableError(
+            f"115 云端解析响应 unzip_status 枚举未知 ({val})，状态暂不可用"
+        )
+    return val
+
+
+_STRICT_DECIMAL_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+
+
+def _parse_strict_percent_decimal(raw_percent: Any, *, field_name: str = "percent") -> Optional[Decimal]:
+    """
+    使用严格正则 + Decimal 精确校验解压进度数值：
+    - None 或空串返回 None（由调用方结合状态字段判定）；
+    - 字符串在进入 Decimal(...) 之前必须严格匹配 ^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)$
+      （彻底拒绝 "1__00"、"1_00"、科学计数法等异常格式！）；
+    - 非空值必须为有限数值且严格位于 [Decimal("0"), Decimal("100")] 闭区间内：
+      * 拒绝 bool、NaN、Inf、sNaN、负数如 -1、越界值如 101 及高精度越界串 "100.000000000000001"！
+    - 严禁先转为 float 或截断越界值！
+    """
+    if raw_percent is None or raw_percent == "":
+        return None
+    if isinstance(raw_percent, bool):
+        raise ExtractStatusUnavailableError(
+            f"115 云端响应 {field_name} 类型非法 ({raw_percent!r})，状态暂不可用"
+        )
+    if type(raw_percent) is int:
+        dec = Decimal(raw_percent)
+    elif isinstance(raw_percent, float):
+        if not math.isfinite(raw_percent):
+            raise ExtractStatusUnavailableError(
+                f"115 云端响应 {field_name} 非有限数值 ({raw_percent!r})，状态暂不可用"
+            )
+        dec = Decimal(str(raw_percent))
+    elif isinstance(raw_percent, str):
+        s = raw_percent.strip()
+        if not s:
+            return None
+        if not _STRICT_DECIMAL_STR_RE.match(s):
+            raise ExtractStatusUnavailableError(
+                f"115 云端响应 {field_name} 格式非法 ({redact_cookie_text(raw_percent)!r})，状态暂不可用"
+            )
+        try:
+            dec = Decimal(s)
+        except InvalidOperation:
+            raise ExtractStatusUnavailableError(
+                f"115 云端响应 {field_name} 格式非法 ({redact_cookie_text(raw_percent)!r})，状态暂不可用"
+            ) from None
+    else:
+        raise ExtractStatusUnavailableError(
+            f"115 云端响应 {field_name} 类型非法 ({type(raw_percent).__name__})，状态暂不可用"
+        )
+    if not dec.is_finite() or dec < Decimal("0") or dec > Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端响应 {field_name} 越界或非有限数值 ({redact_cookie_text(raw_percent)!r})，状态暂不可用"
+        )
+    return dec
+
+
+def _parse_strict_percent(raw_percent: Any, *, field_name: str = "percent") -> Optional[int]:
+    """向后兼容封装：返回经 Decimal 精确校验后的整数百分比（[0, 100]），非法/越界抛 ExtractStatusUnavailableError。"""
+    dec = _parse_strict_percent_decimal(raw_percent, field_name=field_name)
+    return int(dec) if dec is not None else None
+
+
+def _validate_all_present_percents_decimal(candidates: Sequence[Tuple[str, Any]]) -> Optional[Decimal]:
+    """
+    严格校验响应中所有同时存在的进度别名字段（含嵌套与外层）并返回精确 Decimal：
+    - 每一个非空字段都必须独立通过严格正则 + Decimal [0, 100] 校验；
+    - 若多个字段同时存在且数值不一致，立即抛出 ExtractStatusUnavailableError (503) 保留运行态与并发锁！
+    """
+    seen_values: List[Tuple[str, Decimal]] = []
+    for field_name, raw_val in candidates:
+        dec = _parse_strict_percent_decimal(raw_val, field_name=field_name)
+        if dec is not None:
+            seen_values.append((field_name, dec))
+    if not seen_values:
+        return None
+    first_name, first_dec = seen_values[0]
+    for other_name, other_dec in seen_values[1:]:
+        if other_dec != first_dec:
+            raise ExtractStatusUnavailableError(
+                f"115 云端响应进度字段互相冲突 ({first_name}={first_dec}, {other_name}={other_dec})，状态暂不可用"
+            )
+    return first_dec
+
+
+def _validate_all_present_percents(candidates: Sequence[Tuple[str, Any]]) -> Optional[int]:
+    dec = _validate_all_present_percents_decimal(candidates)
+    return int(dec) if dec is not None else None
+
+
+def _validate_all_present_unzip_statuses(candidates: Sequence[Tuple[str, Any]]) -> Optional[int]:
+    """校验响应中所有同时存在的 unzip_status 别名（嵌套与外层）；任一非法或互相冲突立即抛 503。"""
+    seen: List[Tuple[str, int]] = []
+    for field_name, raw_val in candidates:
+        if raw_val is None or raw_val == "":
+            continue
+        parsed = _parse_strict_unzip_status(raw_val)
+        seen.append((field_name, parsed))
+    if not seen:
+        return None
+    first_name, first_val = seen[0]
+    for other_name, other_val in seen[1:]:
+        if other_val != first_val:
+            raise ExtractStatusUnavailableError(
+                f"115 云端解析响应 unzip_status 互相冲突 ({first_name}={first_val}, {other_name}={other_val})，状态暂不可用"
+            )
+    return first_val
+
+
+def _normalize_push_status(pick_code: str, resp: Any) -> Dict[str, Any]:
+    _require_strict_upstream_state(resp, default_msg="云端解析压缩包失败")
+
     data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
     ext_st = data.get("extract_status") if isinstance(data.get("extract_status"), dict) else {}
 
-    raw_unzip = ext_st.get("unzip_status")
-    if raw_unzip is None:
-        raw_unzip = data.get("unzip_status")
-    if raw_unzip is None:
-        raw_unzip = data.get("status")
-    try:
-        unzip_status = int(raw_unzip) if raw_unzip is not None else (4 if state_ok else 3)
-    except (TypeError, ValueError):
-        unzip_status = 4 if state_ok else 3
+    # 1. 校验所有同时存在的进度别名（嵌套与外层），保留精确 Decimal 以供状态交叉一致性校验！
+    parsed_dec = _validate_all_present_percents_decimal([
+        ("extract_status.progress", ext_st.get("progress")),
+        ("extract_status.percent", ext_st.get("percent")),
+        ("data.percent", data.get("percent")),
+        ("data.progress", data.get("progress")),
+    ])
+    parsed_percent = int(parsed_dec) if parsed_dec is not None else None
 
-    try:
-        percent = int(ext_st.get("progress") or data.get("percent") or data.get("progress") or (100 if unzip_status == 4 else 0))
-    except (TypeError, ValueError):
-        percent = 100 if unzip_status == 4 else 0
-    percent = max(0, min(100, percent))
+    # 2. 严格校验所有同时存在的 unzip_status 别名（绝不回退读取通用 data.status）
+    unzip_status = _validate_all_present_unzip_statuses([
+        ("extract_status.unzip_status", ext_st.get("unzip_status")),
+        ("data.unzip_status", data.get("unzip_status")),
+    ])
 
     err_text = str(resp.get("error") or resp.get("message") or data.get("error") or "").strip()
 
-    if not state_ok:
-        raise _translate_upstream_error(resp, default_msg="云端解析压缩包失败")
+    # 严禁将缺失的 unzip_status 默认为 4 (ready/100%)！
+    if unzip_status is None:
+        return {
+            "ok": True,
+            "pick_code": pick_code,
+            "status": "running",
+            "ready": False,
+            "need_secret": False,
+            "unzip_status": None,
+            "percent": parsed_percent if parsed_percent is not None else 0,
+            "message": "云端已受理，等待上游返回解析进度...",
+        }
+
+    # 3. 强制状态与进度交叉一致性校验：
+    #    - unzip_status == 4 (ready) 却 percent != 100（如 6）-> 抛 503，严禁伪造 ready=True / 100%！
+    #    - unzip_status in (0, 1) (解析中) 或 3/<0 (失败) 却 percent == 100 -> 冲突抛 503！
+    if unzip_status == 4 and parsed_dec is not None and parsed_dec != Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解析响应状态与进度冲突 (unzip_status=4, percent={parsed_dec})，状态暂不可用"
+        )
+    if unzip_status in (0, 1) and parsed_dec is not None and parsed_dec >= Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解析响应状态与进度冲突 (unzip_status={unzip_status}, percent={parsed_dec})，状态暂不可用"
+        )
+    if (unzip_status == 3 or unzip_status < 0) and parsed_dec is not None and parsed_dec >= Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解析响应状态与进度冲突 (unzip_status={unzip_status}, percent={parsed_dec})，状态暂不可用"
+        )
+
+    percent = parsed_percent if parsed_percent is not None else (100 if unzip_status == 4 else 0)
 
     # 115 push_extract unzip_status conventions:
     # 0/1 = parsing in progress, 2 = need secret / wrong secret, 3 = failed/corrupted, 4 = ready for listing/extract
@@ -1509,9 +1846,20 @@ def push_extract(
     if not pc:
         raise ValueError("pick_code 不能为空")
 
-    if archive_name or size:
-        cls = classify_cloud_archive(archive_name or "archive.zip", is_dir=False, size=int(size or 0), pick_code=pc)
-        if archive_name and not cls["extractable"]:
+    # 独立校验单文件体积上限：即便调用方省略 archive_name 也必须拦截超过 20GB 的文件
+    try:
+        parsed_size = int(size or 0)
+    except (TypeError, ValueError):
+        parsed_size = 0
+    if parsed_size > MAX_CLOUD_EXTRACT_SIZE_BYTES:
+        raise ExtractArchiveUnsupportedError(
+            f"文件大小 {format_bytes(parsed_size)} 超过 115 云端在线解压 20GB 单文件上限",
+            code="archive_too_large",
+        )
+
+    if archive_name:
+        cls = classify_cloud_archive(archive_name, is_dir=False, size=parsed_size, pick_code=pc)
+        if not cls["extractable"]:
             raise ExtractArchiveUnsupportedError(
                 cls["extract_block_reason"] or "该文件不支持 115 云端在线解压",
                 code="split_archive_unsupported" if cls["is_split_archive"] else "archive_unsupported",
@@ -1576,8 +1924,10 @@ def list_archive_entries(
     except Exception as e:
         raise _translate_upstream_error(str(e), default_msg="获取压缩包目录清单失败")
 
-    if not isinstance(resp, dict) or not resp.get("state"):
-        raise _translate_upstream_error(resp, default_msg="获取压缩包目录清单失败（请先完成云端解析预检）")
+    _require_strict_upstream_state(
+        resp,
+        default_msg="获取压缩包目录清单失败（请先完成云端解析预检）",
+    )
 
     data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
     raw_items = data.get("list") or []
@@ -1658,29 +2008,115 @@ def _resolve_target_pid_via_openapi(to_pid: str = "", to_path: str = "") -> Tupl
     raise ValueError("请指定目标目录路径（to_path）或目标目录 ID（to_pid）")
 
 
+_PROGRESS_FAILED_STATUSES = frozenset({"-1", "3", "failed", "error"})
+_PROGRESS_DONE_STATUSES = frozenset({"2", "done", "completed", "success"})
+_PROGRESS_RUNNING_STATUSES = frozenset({"0", "1", "pending", "running", "processing", "extracting", "in_progress"})
+
+
+def _parse_single_progress_status_alias(raw_status: Any, *, field_name: str) -> str:
+    if raw_status is None or raw_status == "":
+        return ""
+    if isinstance(raw_status, (bool, float)):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解压进度响应 {field_name} 类型非法 ({redact_cookie_text(raw_status)!r})，状态暂不可用"
+        )
+    if type(raw_status) is int:
+        status_norm = str(raw_status)
+    elif isinstance(raw_status, str):
+        status_norm = raw_status.strip().lower()
+    else:
+        raise ExtractStatusUnavailableError(
+            f"115 云端解压进度响应 {field_name} 类型非法 ({type(raw_status).__name__})，状态暂不可用"
+        )
+    if status_norm not in (_PROGRESS_FAILED_STATUSES | _PROGRESS_DONE_STATUSES | _PROGRESS_RUNNING_STATUSES):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解压进度响应 {field_name} 包含未知状态枚举 ({redact_cookie_text(raw_status)!r})，状态暂不可用"
+        )
+    return status_norm
+
+
+def _status_bucket(status_norm: str) -> str:
+    if status_norm in _PROGRESS_FAILED_STATUSES:
+        return "failed"
+    if status_norm in _PROGRESS_DONE_STATUSES:
+        return "completed"
+    if status_norm in _PROGRESS_RUNNING_STATUSES:
+        return "running"
+    return ""
+
+
 def _normalize_extract_progress(extract_id: str, resp: Any) -> Dict[str, Any]:
-    if not isinstance(resp, dict):
-        raise _translate_upstream_error(resp, default_msg="查询解压进度响应异常")
-    if not resp.get("state"):
-        raise _translate_upstream_error(resp, default_msg="查询解压进度失败")
+    _require_strict_upstream_state(resp, default_msg="查询解压进度失败")
 
-    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-    try:
-        percent = int(data.get("percent") or data.get("progress") or 0)
-    except (TypeError, ValueError):
-        percent = 0
-    percent = max(0, min(100, percent))
+    data = resp.get("data")
+    if not isinstance(data, dict) or not data:
+        raise ExtractStatusUnavailableError(
+            "115 云端解压进度响应缺少可识别的数据字段（状态暂不可用），请稍后重试"
+        )
 
-    raw_status = data.get("status")
+    ext_st = data.get("extract_status") if isinstance(data.get("extract_status"), dict) else {}
+
+    # 校验所有同时存在的进度别名（外层与嵌套），保留精确 Decimal 以供状态交叉一致性校验！
+    parsed_dec = _validate_all_present_percents_decimal([
+        ("data.percent", data.get("percent")),
+        ("data.progress", data.get("progress")),
+        ("extract_status.percent", ext_st.get("percent")),
+        ("extract_status.progress", ext_st.get("progress")),
+    ])
+    has_valid_percent = parsed_dec is not None
+    percent = int(parsed_dec) if parsed_dec is not None else 0
+
+    # 校验所有同时存在的状态别名（外层与嵌套），任一非法或语义桶冲突一律抛 503！
+    seen_statuses: List[Tuple[str, str]] = []
+    for fname, raw_st in (
+        ("data.status", data.get("status")),
+        ("extract_status.status", ext_st.get("status")),
+    ):
+        st_norm = _parse_single_progress_status_alias(raw_st, field_name=fname)
+        if st_norm:
+            seen_statuses.append((fname, st_norm))
+    status_norm = ""
+    if seen_statuses:
+        first_fname, first_st = seen_statuses[0]
+        first_bucket = _status_bucket(first_st)
+        for other_fname, other_st in seen_statuses[1:]:
+            if _status_bucket(other_st) != first_bucket:
+                raise ExtractStatusUnavailableError(
+                    f"115 云端解压进度响应状态字段互相冲突 ({first_fname}={first_st}, {other_fname}={other_st})，状态暂不可用"
+                )
+        status_norm = first_st
+    has_known_status = bool(status_norm)
+
+    # 关键护栏：进度查询返回 state=True 但 data 中既无合法数字进度也无可识别状态（如 data={}）时，
+    # 严禁伪造 running=0%（否则会导致 start_extract 误报 409 extract_in_progress）！必须抛出 503 状态不可用！
+    if not has_valid_percent and not has_known_status:
+        raise ExtractStatusUnavailableError(
+            "115 云端解压进度响应不含可识别的状态或进度百分比（状态暂不可用），请稍后重试"
+        )
+
+    # 强制状态与进度交叉一致性校验：
+    # - running (0/1/pending/running/...) 却 percent == 100 -> 冲突抛 503（严禁提前完成或解锁）；
+    # - completed (2/done/completed/success) 却 percent != 100（如 14 或 99.9）-> 冲突抛 503（严禁伪造 100% 完成）；
+    # - failed (-1/3/failed/error) 却 percent == 100 -> 冲突抛 503！
+    if status_norm in _PROGRESS_RUNNING_STATUSES and parsed_dec is not None and parsed_dec >= Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解压进度响应状态与进度冲突 (status={status_norm!r}, percent={parsed_dec})，状态暂不可用"
+        )
+    if status_norm in _PROGRESS_DONE_STATUSES and parsed_dec is not None and parsed_dec != Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解压进度响应状态与进度冲突 (status={status_norm!r}, percent={parsed_dec})，状态暂不可用"
+        )
+    if status_norm in _PROGRESS_FAILED_STATUSES and parsed_dec is not None and parsed_dec >= Decimal("100"):
+        raise ExtractStatusUnavailableError(
+            f"115 云端解压进度响应状态与进度冲突 (status={status_norm!r}, percent={parsed_dec})，状态暂不可用"
+        )
+
     err_msg = str(data.get("error") or data.get("msg") or "").strip()
 
-    # 115 extract progress conventions:
-    # percent == 100 or status in (2, "done", "completed") -> done;
-    # status in (-1, 3, "failed", "error") -> failed; otherwise running.
-    if str(raw_status).lower() in ("-1", "3", "failed", "error"):
+    if status_norm in _PROGRESS_FAILED_STATUSES:
         status = "failed"
         message = redact_cookie_text(err_msg) or "云端解压执行失败"
-    elif percent >= 100 or str(raw_status).lower() in ("2", "done", "completed", "success"):
+    elif (has_valid_percent and parsed_dec == Decimal("100")) or (status_norm in _PROGRESS_DONE_STATUSES):
         status = "completed"
         percent = 100
         message = "云端解压已完成！"
@@ -1699,7 +2135,11 @@ def _normalize_extract_progress(extract_id: str, resp: Any) -> Dict[str, Any]:
     }
 
 
-def _refresh_active_task_unlocked(client: Optional[P115Client] = None) -> Optional[Dict[str, Any]]:
+def _refresh_active_task_unlocked(
+    client: Optional[P115Client] = None,
+    *,
+    raise_on_error: bool = False,
+) -> Optional[Dict[str, Any]]:
     global _active_extract
     with _extract_lock:
         current = copy.deepcopy(_active_extract)
@@ -1729,11 +2169,46 @@ def _refresh_active_task_unlocked(client: Optional[P115Client] = None) -> Option
                 _active_extract["percent"] = prog["percent"]
                 _active_extract["message"] = prog["message"]
                 _active_extract["updated_at"] = now_ts
+                _active_extract.pop("refresh_error", None)
+                _active_extract.pop("refresh_error_code", None)
                 if prog["status"] in ("completed", "failed"):
                     _active_extract["finished_at"] = now_ts
                 return copy.deepcopy(_active_extract)
-    except Exception:
-        pass
+    except (CookieExpiredError, CloudExtractDisabledError, CookieNotConfiguredError, RateLimitAPIError) as auth_err:
+        if raise_on_error:
+            raise
+        current["refresh_error"] = str(auth_err)
+        current["refresh_error_code"] = getattr(auth_err, "code", "auth_error")
+        return current
+    except ExtractStatusUnavailableError as unavail_err:
+        if raise_on_error:
+            raise ExtractStatusUnavailableError(
+                f"无法向 115 核实已有解压任务（{current.get('archive_name') or current.get('extract_id')}）的最新状态"
+                f"（{redact_cookie_text(unavail_err.message)}），暂保留防并发保护，请稍后重试",
+                active_task=current,
+            ) from None
+        current["refresh_error"] = redact_cookie_text(unavail_err.message)
+        current["refresh_error_code"] = "extract_status_unavailable"
+        return current
+    except Exception as err:
+        translated = err if isinstance(err, CloudExtractError) else _translate_upstream_error(
+            str(err), default_msg="查询已有云端解压任务进度失败"
+        )
+        if isinstance(translated, CookieExpiredError):
+            if raise_on_error:
+                raise translated
+            current["refresh_error"] = str(translated)
+            current["refresh_error_code"] = translated.code
+            return current
+        if raise_on_error:
+            raise ExtractStatusUnavailableError(
+                f"无法向 115 核实已有解压任务（{current.get('archive_name') or current.get('extract_id')}）的最新状态"
+                f"（上游暂时不可达：{redact_cookie_text(translated.message)}），暂保留防并发保护，请稍后重试",
+                active_task=current,
+            ) from None
+        current["refresh_error"] = redact_cookie_text(translated.message)
+        current["refresh_error_code"] = "extract_status_unavailable"
+        return current
     return current
 
 
@@ -1760,11 +2235,12 @@ def start_extract(
 
     client = _require_extract_client()
 
-    # Check global single-task concurrency lock (refresh upstream once if an active task exists)
+    # Check global single-task concurrency lock:
+    # Refresh upstream with raise_on_error=True so CookieExpiredError / network errors are NEVER disguised as ExtractConflictError
     with _extract_lock:
         existing = copy.deepcopy(_active_extract)
     if existing and existing.get("status") in ("pending", "running"):
-        refreshed = _refresh_active_task_unlocked(client=client)
+        refreshed = _refresh_active_task_unlocked(client=client, raise_on_error=True)
         if refreshed and refreshed.get("status") in ("pending", "running"):
             raise ExtractConflictError(
                 f"已有云端解压任务正在执行（{refreshed.get('archive_name') or refreshed.get('extract_id')}，"
@@ -1811,8 +2287,7 @@ def start_extract(
             dirname=str(dirname or "").strip("/"),
             to_pid=resolved_pid,
         )
-        if not isinstance(resp, dict) or not resp.get("state"):
-            raise _translate_upstream_error(resp, default_msg="提交云端解压任务失败")
+        _require_strict_upstream_state(resp, default_msg="提交云端解压任务失败")
 
         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
         extract_id = str(data.get("extract_id") or data.get("id") or "").strip()

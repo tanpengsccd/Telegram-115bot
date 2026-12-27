@@ -253,8 +253,26 @@ export interface TaskDetailItem {
   attempt?: number
 }
 
-export interface TaskDetailResponse {
-  kind: 'live' | 'group' | string
+export interface LiveTaskDetailResponse {
+  kind: 'live'
+  task_id: string
+  batch_group_id?: string | null
+  display_name?: string
+  title?: string
+  status?: string
+  stage?: string
+  total?: number
+  completed?: number
+  failed?: number
+  save_path?: string
+  started_at?: number
+  updated_at?: number
+  finished_at?: number | null
+  items: TaskDetailItem[]
+}
+
+export interface GroupTaskDetailResponse {
+  kind: 'group'
   group_id: string
   display_name?: string
   title?: string
@@ -271,6 +289,8 @@ export interface TaskDetailResponse {
   }
   items: TaskDetailItem[]
 }
+
+export type TaskDetailResponse = LiveTaskDetailResponse | GroupTaskDetailResponse
 
 export interface CloudTaskItem {
   info_hash?: string
@@ -535,6 +555,7 @@ export interface CloudExtractStartPayload {
   dirs?: string[]
   dirname?: string
   archive_name?: string
+  extract_all?: boolean
 }
 
 export interface CloudExtractStartResponse extends CloudExtractTaskState {
@@ -591,29 +612,139 @@ export interface FullConfigPayload {
 export class ApiError extends Error {
   status: number
   code?: string
-  constructor(message: string, status: number, code?: string) {
+  retryAfter?: number
+  constructor(message: string, status: number, code?: string, retryAfter?: number) {
     super(message)
     this.status = status
     this.code = code
+    this.retryAfter = retryAfter
   }
 }
 
 let unauthorizedHandler: (() => void) | null = null
+let authSessionGen = 0
 
 export function setUnauthorizedHandler(fn: () => void) {
   unauthorizedHandler = fn
 }
 
-// In-memory client cache for instant 0ms tab transitions
+export function markAuthSessionActive(): number {
+  authSessionGen += 1
+  return authSessionGen
+}
+
+export function getAuthSessionGen(): number {
+  return authSessionGen
+}
+
+export function triggerUnauthorized() {
+  authSessionGen += 1
+  clearAllClientCache()
+  if (unauthorizedHandler) {
+    unauthorizedHandler()
+  }
+}
+
+export async function verifySessionAfterAuthExpired(): Promise<'valid' | 'expired' | 'error'> {
+  // P2-05: Capture current auth session generation and verify without firing global 401 side effects mid-flight,
+  // preventing a stale 401 verification response from kicking out a freshly completed re-login.
+  const startAuthGen = authSessionGen
+  try {
+    const me = await apiRequest<AuthMeResponse>('/api/v1/auth/me', {
+      skipUnauthorizedSideEffects: true,
+    })
+    if (authSessionGen !== startAuthGen) {
+      return 'valid'
+    }
+    if (me?.authenticated) {
+      return 'valid'
+    }
+    if (authSessionGen === startAuthGen) {
+      triggerUnauthorized()
+      return 'expired'
+    }
+    return 'valid'
+  } catch (err: any) {
+    if (authSessionGen !== startAuthGen) {
+      return 'valid'
+    }
+    if (err instanceof ApiError && err.status === 401) {
+      if (authSessionGen === startAuthGen) {
+        triggerUnauthorized()
+        return 'expired'
+      }
+      return 'valid'
+    }
+    return 'error'
+  }
+}
+
+export function resolveAccountScope(status: StatusResponse | null | undefined): string {
+  if (!status) return ''
+  if (!status.authorized) return 'unauth'
+  const uid = String(status.account?.user_id ?? '').trim()
+  if (uid) return `uid:${uid}`
+  // P1-03B: Authorized without stable user_id (e.g. rate-limited response without account profile):
+  // NEVER fall back to mutable display name as a primary account cache key.
+  return ''
+}
+
+export function isKnownAccountScope(scope: string | null | undefined): boolean {
+  if (!scope) return false
+  return scope.startsWith('uid:')
+}
+
+export function sanitizeFullConfigForCache(data: FullConfigPayload): FullConfigPayload {
+  const clone: FullConfigPayload = { ...data }
+  // Strip independently managed secret credentials from full-config cache
+  delete clone.access_token
+  delete clone.refresh_token
+  delete clone.expires_at
+  delete clone.p115
+  delete clone.token_115
+  delete clone.oauth_token
+  if (clone.mcp && typeof clone.mcp === 'object') {
+    const nextMcp = { ...clone.mcp }
+    delete nextMcp.token
+    delete nextMcp.effective_token
+    delete nextMcp.custom_token
+    clone.mcp = nextMcp
+  }
+  if (clone.web && typeof clone.web === 'object') {
+    const nextWeb = { ...clone.web }
+    delete nextWeb.api_key
+    delete nextWeb.password_hash
+    delete nextWeb.secret_key
+    clone.web = nextWeb
+  }
+  return clone
+}
+
+// In-memory client cache for instant 0ms tab transitions (account-scoped, epoch-guarded & write-versioned)
 const clientCache: {
+  cacheEpoch: number
+  configWriteVersion: number
+  configFullWriteVersion: number
+  configFieldWriteVersions: Map<string, number>
+  themeOptionsWriteVersion: number
+  accountScope: string
+  lastKnownAccountScope: string
   status: StatusResponse | null
-  cloudByPage: Map<number, CloudTasksResponse>
+  cloudByPage: Map<string, CloudTasksResponse>
   cloudLastPage: number
   tasks: TasksListResponse | null
   themes: ThemeListResponse | null
   settings: SettingsPayload | null
   fullConfig: FullConfigPayload | null
+  extractCooldowns: Map<string, number>
 } = {
+  cacheEpoch: 0,
+  configWriteVersion: 0,
+  configFullWriteVersion: 0,
+  configFieldWriteVersions: new Map(),
+  themeOptionsWriteVersion: 0,
+  accountScope: '',
+  lastKnownAccountScope: '',
   status: null,
   cloudByPage: new Map(),
   cloudLastPage: 1,
@@ -621,23 +752,239 @@ const clientCache: {
   themes: null,
   settings: null,
   fullConfig: null,
+  extractCooldowns: new Map(),
+}
+
+type CacheEpochListener = (info: { epoch: number; accountScope: string }) => void
+const cacheEpochListeners = new Set<CacheEpochListener>()
+
+function notifyClientCacheEpochChanged() {
+  const snapshot = {
+    epoch: clientCache.cacheEpoch,
+    accountScope: clientCache.accountScope,
+  }
+  cacheEpochListeners.forEach((fn) => {
+    try {
+      fn(snapshot)
+    } catch {}
+  })
+}
+
+export function subscribeClientCacheEpoch(listener: CacheEpochListener): () => void {
+  cacheEpochListeners.add(listener)
+  return () => {
+    cacheEpochListeners.delete(listener)
+  }
+}
+
+export function getClientCacheEpoch(): number {
+  return clientCache.cacheEpoch
+}
+
+export function getConfigWriteVersion(): number {
+  return clientCache.configWriteVersion
+}
+
+export function getConfigFieldWriteVersion(field: string): number {
+  const perField = clientCache.configFieldWriteVersions.get(field) ?? 0
+  return Math.max(clientCache.configFullWriteVersion, perField)
+}
+
+export function bumpConfigWriteVersion(fields?: string[]): number {
+  clientCache.configWriteVersion += 1
+  if (fields && fields.length > 0) {
+    for (const f of fields) {
+      clientCache.configFieldWriteVersions.set(f, clientCache.configWriteVersion)
+    }
+  } else {
+    clientCache.configFullWriteVersion = clientCache.configWriteVersion
+  }
+  return clientCache.configWriteVersion
+}
+
+export function getThemeOptionsWriteVersion(): number {
+  return clientCache.themeOptionsWriteVersion
+}
+
+export function bumpThemeOptionsWriteVersion(): number {
+  clientCache.themeOptionsWriteVersion += 1
+  return clientCache.themeOptionsWriteVersion
+}
+
+export function getCurrentAccountScope(): string {
+  return clientCache.accountScope
+}
+
+function resolveExtractCooldownScope(scopeOverride?: string): string | null {
+  if (scopeOverride !== undefined) {
+    // P2-01: Explicitly distinguish caller-supplied empty/unknown scope "" from omitted scopeOverride.
+    // NEVER fall back "" to clientCache.accountScope so a late 429 from unknown identity cannot pollute a known account!
+    if (isKnownAccountScope(scopeOverride)) {
+      if (isKnownAccountScope(clientCache.accountScope) && scopeOverride !== clientCache.accountScope) {
+        return null
+      }
+      return scopeOverride
+    }
+    // Request started under unknown/unauth scope: reject if any known account is now active
+    if (isKnownAccountScope(clientCache.accountScope)) {
+      return null
+    }
+    return 'anon'
+  }
+  return isKnownAccountScope(clientCache.accountScope) ? clientCache.accountScope : 'anon'
+}
+
+/**
+ * P2-01: Persist 429 cooldown absolute deadline per 115 account & extract endpoint across drawer close/reopen.
+ * Explicitly distinguishes scopeOverride === undefined vs scopeOverride === '' so late 429 responses
+ * from unknown identity or a previous account NEVER pollute a newly confirmed or switched account.
+ */
+export function setExtractCooldown(
+  endpoint: string,
+  retryAfterSeconds: number,
+  scopeOverride?: string,
+  expectedEpoch?: number,
+): number {
+  if (expectedEpoch !== undefined && expectedEpoch !== clientCache.cacheEpoch) {
+    return 0
+  }
+  const scope = resolveExtractCooldownScope(scopeOverride)
+  if (!scope) {
+    return 0
+  }
+  const secs = Math.max(1, Math.ceil(retryAfterSeconds))
+  const key = `${scope}::${endpoint}`
+  const nextUntil = Date.now() + secs * 1000
+  const prevUntil = clientCache.extractCooldowns.get(key) ?? 0
+  const effectiveUntil = Math.max(prevUntil, nextUntil)
+  clientCache.extractCooldowns.set(key, effectiveUntil)
+  return effectiveUntil
+}
+
+export function getExtractCooldownUntil(endpoint: string): number {
+  const scope = isKnownAccountScope(clientCache.accountScope) ? clientCache.accountScope : 'anon'
+  const key = `${scope}::${endpoint}`
+  const until = clientCache.extractCooldowns.get(key) ?? 0
+  if (until > 0 && until <= Date.now()) {
+    clientCache.extractCooldowns.delete(key)
+    return 0
+  }
+  return until
+}
+
+export function getExtractCooldownRemaining(endpoints?: string[]): number {
+  const now = Date.now()
+  const scope = isKnownAccountScope(clientCache.accountScope) ? clientCache.accountScope : 'anon'
+  const scopePrefix = `${scope}::`
+  let maxUntil = 0
+  if (endpoints && endpoints.length > 0) {
+    for (const ep of endpoints) {
+      const until = getExtractCooldownUntil(ep)
+      if (until > maxUntil) maxUntil = until
+    }
+  } else {
+    for (const [k, until] of clientCache.extractCooldowns.entries()) {
+      if (!k.startsWith(scopePrefix)) continue
+      if (until <= now) {
+        clientCache.extractCooldowns.delete(k)
+      } else if (until > maxUntil) {
+        maxUntil = until
+      }
+    }
+  }
+  return maxUntil > now ? Math.max(1, Math.ceil((maxUntil - now) / 1000)) : 0
 }
 
 export function getCachedStatus(): StatusResponse | null {
   return clientCache.status
 }
 
-export function setCachedStatus(data: StatusResponse) {
+function wipeAccountScopedCacheEntries() {
+  clientCache.cloudByPage.clear()
+  clientCache.cloudLastPage = 1
+  clientCache.tasks = null
+  clientCache.fullConfig = null
+  clientCache.extractCooldowns.clear()
+}
+
+export function setCachedStatus(data: StatusResponse, expectedEpoch: number): number {
+  if (typeof expectedEpoch !== 'number' || expectedEpoch !== clientCache.cacheEpoch) {
+    return -1
+  }
+  const nextScope = resolveAccountScope(data)
+  const prevScope = clientCache.accountScope
+  const prevKnown = isKnownAccountScope(prevScope)
+  const nextKnown = isKnownAccountScope(nextScope)
+
+  if (!nextKnown) {
+    // P1-03A/B/C: Transitioning from known -> unknown (or known -> unauth, or scope change):
+    // immediately wipe ALL account-scoped caches (tasks, cloud pages, fullConfig, cooldowns),
+    // clear active accountScope, bump cacheEpoch, and broadcast to mounted pages!
+    if (prevKnown || prevScope !== nextScope) {
+      wipeAccountScopedCacheEntries()
+      clientCache.accountScope = nextScope
+      if (nextScope === 'unauth') {
+        clientCache.lastKnownAccountScope = ''
+      }
+      clientCache.cacheEpoch += 1
+      clientCache.status = data
+      notifyClientCacheEpochChanged()
+      return clientCache.cacheEpoch
+    }
+    clientCache.status = data
+    return clientCache.cacheEpoch
+  }
+
+  // Known UID resolved: bump epoch & wipe account-scoped caches on ANY identity transition:
+  // unknown -> first known UID, A -> B, or A -> unknown -> B!
+  const identityChanged =
+    !prevKnown ||
+    prevScope !== nextScope ||
+    (Boolean(clientCache.lastKnownAccountScope) && clientCache.lastKnownAccountScope !== nextScope)
+  if (identityChanged) {
+    wipeAccountScopedCacheEntries()
+    clientCache.accountScope = nextScope
+    clientCache.lastKnownAccountScope = nextScope
+    clientCache.cacheEpoch += 1
+    clientCache.status = data
+    notifyClientCacheEpochChanged()
+    return clientCache.cacheEpoch
+  }
+
+  clientCache.accountScope = nextScope
+  clientCache.lastKnownAccountScope = nextScope
   clientCache.status = data
+  return clientCache.cacheEpoch
 }
 
-export function getCachedCloudPage(page: number): CloudTasksResponse | null {
-  return clientCache.cloudByPage.get(page) || null
+function makeCloudCacheKey(page: number, accountScope?: string): string | null {
+  const currentScope = clientCache.accountScope
+  // P1-03A: Cloud page cache reads & writes are STRICTLY forbidden when current account identity is unknown,
+  // and any caller-supplied scope MUST strictly match currentScope (never allow explicit stale UID reads/writes).
+  if (!isKnownAccountScope(currentScope)) return null
+  if (accountScope !== undefined && accountScope !== currentScope) return null
+  return `${currentScope}::${page}`
 }
 
-export function setCachedCloudPage(page: number, data: CloudTasksResponse) {
+export function getCachedCloudPage(page: number, accountScope?: string): CloudTasksResponse | null {
+  const key = makeCloudCacheKey(page, accountScope)
+  if (!key) return null
+  return clientCache.cloudByPage.get(key) || null
+}
+
+export function setCachedCloudPage(
+  page: number,
+  data: CloudTasksResponse,
+  expectedEpoch: number,
+  accountScope?: string,
+) {
+  if (typeof expectedEpoch !== 'number' || expectedEpoch !== clientCache.cacheEpoch) {
+    return
+  }
+  const key = makeCloudCacheKey(page, accountScope)
+  if (!key) return
   clientCache.cloudLastPage = page
-  clientCache.cloudByPage.set(page, data)
+  clientCache.cloudByPage.set(key, data)
 }
 
 export function getLastCloudPage(): number {
@@ -646,13 +993,37 @@ export function getLastCloudPage(): number {
 
 export function clearCloudClientCache() {
   clientCache.cloudByPage.clear()
+  clientCache.cloudLastPage = 1
+}
+
+/**
+ * Invalidate all 115 account-scoped caches (status, cloud tasks/files, tasks, fullConfig, extract cooldowns)
+ * and bump cacheEpoch so in-flight requests from the previous account cannot repopulate stale entries.
+ */
+export function clearAccountScopedCaches() {
+  clientCache.cacheEpoch += 1
+  clientCache.accountScope = ''
+  clientCache.lastKnownAccountScope = ''
+  clientCache.status = null
+  wipeAccountScopedCacheEntries()
+  notifyClientCacheEpochChanged()
 }
 
 export function getCachedTasks(): TasksListResponse | null {
+  // P1-03A: Never serve cached tasks when status is known to be unverified/unauthorized
+  if (clientCache.status !== null && !isKnownAccountScope(clientCache.accountScope)) {
+    return null
+  }
   return clientCache.tasks
 }
 
-export function setCachedTasks(data: TasksListResponse) {
+export function setCachedTasks(data: TasksListResponse, expectedEpoch: number) {
+  if (typeof expectedEpoch !== 'number' || expectedEpoch !== clientCache.cacheEpoch) {
+    return
+  }
+  if (clientCache.status !== null && !isKnownAccountScope(clientCache.accountScope)) {
+    return
+  }
   clientCache.tasks = data
 }
 
@@ -660,7 +1031,10 @@ export function getCachedThemes(): ThemeListResponse | null {
   return clientCache.themes
 }
 
-export function setCachedThemes(data: ThemeListResponse) {
+export function setCachedThemes(data: ThemeListResponse, expectedEpoch: number) {
+  if (typeof expectedEpoch !== 'number' || expectedEpoch !== clientCache.cacheEpoch) {
+    return
+  }
   clientCache.themes = data
 }
 
@@ -668,7 +1042,10 @@ export function getCachedSettings(): SettingsPayload | null {
   return clientCache.settings
 }
 
-export function setCachedSettings(data: SettingsPayload) {
+export function setCachedSettings(data: SettingsPayload, expectedEpoch: number) {
+  if (typeof expectedEpoch !== 'number' || expectedEpoch !== clientCache.cacheEpoch) {
+    return
+  }
   clientCache.settings = data
 }
 
@@ -676,26 +1053,65 @@ export function getCachedFullConfig(): FullConfigPayload | null {
   return clientCache.fullConfig
 }
 
-export function setCachedFullConfig(data: FullConfigPayload) {
-  clientCache.fullConfig = data
+export function setCachedFullConfig(data: FullConfigPayload, expectedEpoch: number) {
+  if (typeof expectedEpoch !== 'number' || expectedEpoch !== clientCache.cacheEpoch) {
+    return
+  }
+  clientCache.fullConfig = sanitizeFullConfigForCache(data)
 }
 
 export function clearAllClientCache() {
+  clientCache.cacheEpoch += 1
+  clientCache.configWriteVersion += 1
+  clientCache.themeOptionsWriteVersion += 1
+  clientCache.accountScope = ''
+  clientCache.lastKnownAccountScope = ''
   clientCache.status = null
-  clientCache.cloudByPage.clear()
-  clientCache.cloudLastPage = 1
-  clientCache.tasks = null
+  wipeAccountScopedCacheEntries()
   clientCache.themes = null
   clientCache.settings = null
-  clientCache.fullConfig = null
+  notifyClientCacheEpochChanged()
+}
+
+function parseRetryAfter(bodyRetryAfter: unknown, headerVal: string | null): number | undefined {
+  if (typeof bodyRetryAfter === 'number' && Number.isFinite(bodyRetryAfter) && bodyRetryAfter > 0) {
+    return Math.ceil(bodyRetryAfter)
+  }
+  if (typeof bodyRetryAfter === 'string' && bodyRetryAfter.trim()) {
+    const num = Number(bodyRetryAfter.trim())
+    if (Number.isFinite(num) && num > 0) return Math.ceil(num)
+  }
+  if (headerVal && headerVal.trim()) {
+    const trimmed = headerVal.trim()
+    const asNum = Number(trimmed)
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return Math.ceil(asNum)
+    }
+    const parsedDate = Date.parse(trimmed)
+    if (Number.isFinite(parsedDate)) {
+      const diffSec = Math.ceil((parsedDate - Date.now()) / 1000)
+      if (diffSec > 0) return diffSec
+    }
+  }
+  return undefined
 }
 
 export interface ApiRequestOptions extends RequestInit {
   timeoutMs?: number
+  /** Internal flag: skip global logout / cache-wipe side effects on 401 (used by session verification). */
+  skipUnauthorizedSideEffects?: boolean
 }
 
 export async function apiRequest<T = any>(path: string, options: ApiRequestOptions = {}): Promise<T> {
-  const { timeoutMs = 30000, signal: externalSignal, ...restOptions } = options
+  const {
+    timeoutMs = 30000,
+    signal: externalSignal,
+    skipUnauthorizedSideEffects = false,
+    ...restOptions
+  } = options
+  // P2-R02: Capture auth session generation at request start so a late 401 from an expired session
+  // never clears caches or logs out a freshly completed re-login.
+  const startAuthGen = authSessionGen
   const isFormData = restOptions.body instanceof FormData
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
@@ -703,8 +1119,53 @@ export async function apiRequest<T = any>(path: string, options: ApiRequestOptio
     ...(restOptions.headers as Record<string, string> | undefined),
   }
 
+  const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
+  const deadline = timeoutMs > 0 ? nowMs() + timeoutMs : Number.POSITIVE_INFINITY
+
   const controller = new AbortController()
   let timedOut = false
+  let externallyAborted = false
+  let retryAfterFromHeader: number | undefined
+
+  const assertWithinDeadline = () => {
+    if (timeoutMs > 0 && nowMs() > deadline) {
+      timedOut = true
+      throw new ApiError(
+        '请求超时，请检查网络或服务运行状态后重试',
+        408,
+        'TIMEOUT',
+        retryAfterFromHeader,
+      )
+    }
+  }
+
+  // P1-11: Unified response body reader & JSON parser across 2xx, 401, and non-2xx branches.
+  // Guarantees deadline verification even when synchronous JSON.parse throws SyntaxError on malformed bodies.
+  const readJsonBodyWithinDeadline = async (
+    resp: Response,
+    requireValidJson: boolean,
+  ): Promise<any> => {
+    const rawText = await resp.text()
+    assertWithinDeadline()
+    if (!rawText) {
+      return undefined
+    }
+    try {
+      const parsed = JSON.parse(rawText)
+      assertWithinDeadline()
+      return parsed
+    } catch (parseErr: any) {
+      if (parseErr instanceof ApiError) {
+        throw parseErr
+      }
+      assertWithinDeadline()
+      if (requireValidJson) {
+        throw new ApiError('控制台返回了无法解析的响应数据', resp.status, 'INVALID_JSON')
+      }
+      return undefined
+    }
+  }
+
   const timer =
     timeoutMs > 0
       ? window.setTimeout(() => {
@@ -713,28 +1174,93 @@ export async function apiRequest<T = any>(path: string, options: ApiRequestOptio
         }, timeoutMs)
       : null
 
-  const onExternalAbort = () => controller.abort()
+  const onExternalAbort = () => {
+    externallyAborted = true
+    controller.abort()
+  }
   if (externalSignal) {
     if (externalSignal.aborted) {
+      externallyAborted = true
       controller.abort()
     } else {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true })
     }
   }
 
-  let resp: Response
   try {
-    resp = await fetch(path, {
+    const resp = await fetch(path, {
       credentials: 'include',
       ...restOptions,
       headers,
       signal: controller.signal,
     })
-  } catch (err: any) {
-    if (timedOut) {
-      throw new ApiError('请求超时，请检查网络或服务运行状态后重试', 408, 'TIMEOUT')
+
+    const retryAfterHeader = resp.headers.get('Retry-After')
+    retryAfterFromHeader = parseRetryAfter(undefined, retryAfterHeader)
+    assertWithinDeadline()
+
+    if (resp.status === 401) {
+      let detail = '请先登录'
+      let code: string | undefined
+      let retryAfter: number | undefined = retryAfterFromHeader
+      const data = await readJsonBodyWithinDeadline(resp, false)
+      assertWithinDeadline()
+      if (data && typeof data === 'object') {
+        if (data.code) code = String(data.code)
+        else if (data.error) code = String(data.error)
+        if (data.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)
+        retryAfter = parseRetryAfter(data.retry_after, retryAfterHeader)
+      }
+      // P1-11, P2-05 & P2-R02: Never trigger logout side effects if deadline already elapsed, if upstream 115 cookie expired,
+      // if caller opted out (e.g. SSE session re-verification), or if a newer login/logout already advanced authSessionGen.
+      assertWithinDeadline()
+      if (
+        code !== 'cookie_expired' &&
+        !skipUnauthorizedSideEffects &&
+        startAuthGen === authSessionGen
+      ) {
+        authSessionGen += 1
+        clearAllClientCache()
+        if (unauthorizedHandler && !path.includes('/auth/login')) {
+          unauthorizedHandler()
+        }
+      }
+      throw new ApiError(detail, 401, code, retryAfter)
     }
-    if (err?.name === 'AbortError') {
+
+    if (!resp.ok) {
+      let detail = `请求失败 (HTTP ${resp.status})`
+      let code: string | undefined
+      let retryAfter: number | undefined = retryAfterFromHeader
+      const data = await readJsonBodyWithinDeadline(resp, false)
+      assertWithinDeadline()
+      if (data && typeof data === 'object') {
+        if (data.code) code = String(data.code)
+        else if (data.error && typeof data.error === 'string') code = data.error
+        if (data.detail) {
+          detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)
+        }
+        retryAfter = parseRetryAfter(data.retry_after, retryAfterHeader)
+      }
+      throw new ApiError(detail, resp.status, code, retryAfter)
+    }
+
+    const parsed = await readJsonBodyWithinDeadline(resp, true)
+    assertWithinDeadline()
+    return (parsed === undefined ? {} : parsed) as T
+  } catch (err: any) {
+    if (err instanceof ApiError) {
+      throw err
+    }
+    if (timedOut) {
+      throw new ApiError(
+        '请求超时，请检查网络或服务运行状态后重试',
+        408,
+        'TIMEOUT',
+        retryAfterFromHeader,
+      )
+    }
+    if (externallyAborted || err?.name === 'AbortError') {
       throw err
     }
     throw new ApiError('无法连接控制台服务，请检查网络或服务状态', 0, 'NETWORK_ERROR')
@@ -742,40 +1268,6 @@ export async function apiRequest<T = any>(path: string, options: ApiRequestOptio
     if (timer !== null) window.clearTimeout(timer)
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
   }
-
-  if (resp.status === 401) {
-    let detail = '请先登录'
-    let code: string | undefined
-    try {
-      const data = await resp.json()
-      if (data?.code) code = String(data.code)
-      else if (data?.error) code = String(data.error)
-      if (data?.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)
-    } catch {}
-    // Upstream 115 Cookie expiration must NEVER log out the local Web admin session
-    if (code !== 'cookie_expired') {
-      clearAllClientCache()
-      if (unauthorizedHandler && !path.includes('/auth/login')) {
-        unauthorizedHandler()
-      }
-    }
-    throw new ApiError(detail, 401, code)
-  }
-
-  if (!resp.ok) {
-    let detail = `请求失败 (HTTP ${resp.status})`
-    let code: string | undefined
-    try {
-      const data = await resp.json()
-      if (data?.code) code = String(data.code)
-      if (data?.detail) {
-        detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)
-      }
-    } catch {}
-    throw new ApiError(detail, resp.status, code)
-  }
-
-  return resp.json() as Promise<T>
 }
 
 export const api = {
@@ -788,7 +1280,7 @@ export const api = {
     }),
   setupQrStatus: (sessionId: string) =>
     apiRequest<QrSession>(`/api/v1/setup/qr/${encodeURIComponent(sessionId)}`),
-  setupComplete: (payload: {
+  setupComplete: async (payload: {
     username: string
     password: string
     app_id_115?: string
@@ -797,19 +1289,31 @@ export const api = {
     allowed_users?: string | number[]
     default_save_path?: string
     category_folder?: CategoryFolder[]
-  }) =>
-    apiRequest<{ ok: boolean; username: string }>('/api/v1/setup/complete', {
+  }) => {
+    const res = await apiRequest<{ ok: boolean; username: string }>('/api/v1/setup/complete', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    })
+    markAuthSessionActive()
+    return res
+  },
 
   me: () => apiRequest<AuthMeResponse>('/api/v1/auth/me'),
-  login: (username: string, password: string) =>
-    apiRequest<{ ok: boolean; username: string }>('/api/v1/auth/login', {
+  login: async (username: string, password: string) => {
+    const res = await apiRequest<{ ok: boolean; username: string }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
-    }),
-  logout: () => apiRequest<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+    })
+    markAuthSessionActive()
+    return res
+  },
+  logout: async () => {
+    try {
+      return await apiRequest<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' })
+    } finally {
+      markAuthSessionActive()
+    }
+  },
 
   // Dashboard & 115 QR
   status: (force = false) =>
@@ -858,9 +1362,9 @@ export const api = {
   listTasks: (filter = 'all', limit = 100) =>
     apiRequest<TasksListResponse>(`/api/v1/tasks?filter=${encodeURIComponent(filter)}&limit=${limit}`),
   getLiveTask: (taskId: string) =>
-    apiRequest<TaskDetailResponse>(`/api/v1/tasks/live/${encodeURIComponent(taskId)}`),
+    apiRequest<LiveTaskDetailResponse>(`/api/v1/tasks/live/${encodeURIComponent(taskId)}`),
   getGroupDetail: (groupId: string, page = 1, mode: 'all' | 'failed' = 'all') =>
-    apiRequest<TaskDetailResponse>(
+    apiRequest<GroupTaskDetailResponse>(
       `/api/v1/tasks/groups/${encodeURIComponent(groupId)}?page=${page}&mode=${mode}`,
     ),
   retryGroup: (groupId: string) =>
@@ -964,18 +1468,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ theme_id: themeId }),
     }),
-  patchThemeOptions: (payload: {
+  patchThemeOptions: async (payload: {
     theme_id?: string
     options?: Record<string, any>
     theme_mode?: ThemeMode
-  }) =>
-    apiRequest<{ ok: boolean; theme_id: string; theme_mode: ThemeMode; options: Record<string, any> }>(
-      '/api/v1/themes/options',
-      {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      },
-    ),
+  }) => {
+    const res = await apiRequest<{
+      ok: boolean
+      theme_id: string
+      theme_mode: ThemeMode
+      options: Record<string, any>
+    }>('/api/v1/themes/options', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    })
+    // P1-01B: Theme UI preferences live in their own write-version domain so toggling light/dark
+    // never invalidates an in-flight initial core settings/config GET.
+    bumpThemeOptionsWriteVersion()
+    return res
+  },
   installThemeFromGithub: (url: string, theme_id?: string) =>
     apiRequest<{ ok: boolean; theme: ThemeItem; message: string }>('/api/v1/themes/install/github', {
       method: 'POST',
@@ -1011,10 +1522,10 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
-  rotateMcpToken: (useWebApiKey = false) =>
+  rotateMcpToken: () =>
     apiRequest<McpSettingsPayload>('/api/v1/mcp/token/rotate', {
       method: 'POST',
-      body: JSON.stringify({ use_web_api_key: useWebApiKey }),
+      body: JSON.stringify({}),
     }),
 
   // 115 Cloud Files (OpenAPI) & Cloud Online Extract (p115client)

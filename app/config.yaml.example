@@ -95,13 +95,13 @@ web:
 mcp:
   # 是否启用零依赖原生无状态 Streamable HTTP MCP 服务端（端点 POST /mcp）
   enabled: true
-  # 权限模式: "read_only"（仅暴露 11 个只读工具） | "full"（暴露全部 18 个读写工具）
-  mode: "full"
+  # 权限模式: "read_only"（仅暴露 14 个只读工具） | "full"（暴露全部 25 个读写工具）
+  mode: "read_only"
   # 是否允许通过 MCP 单条删除云端任务时同时删除 115 网盘源文件（默认关闭）
   allow_destructive: false
   # 个人隐私脱敏开关（开启后自动脱敏 115 用户名/UID、路径、文件名、磁力链接与操作详情；运行日志密钥始终强制脱敏）
   mask_sensitive: false
-  # 独立 MCP Token；留空则自动复用 web.api_key
+  # 独立 MCP Token（必须与 web.api_key 隔离，留空将拒绝 MCP 鉴权；初始化或控制台轮换时自动生成）
   token: ""
 
 #############################################115 云端在线解压设置（非敏感项）###################################

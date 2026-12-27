@@ -10,9 +10,12 @@ interface Props {
   title: string
   summary?: string
   icon?: React.ReactNode
+  badge?: React.ReactNode
+  headerRight?: React.ReactNode
   defaultOpen?: boolean
   settingId?: string
   scrollMarginClassName?: string
+  className?: string
   children: React.ReactNode
 }
 
@@ -25,9 +28,12 @@ export function CollapsiblePanel({
   title,
   summary,
   icon,
+  badge,
+  headerRight,
   defaultOpen = false,
   settingId,
   scrollMarginClassName = 'scroll-mt-24',
+  className = '',
   children,
 }: Props) {
   const [open, setOpen] = useState(defaultOpen)
@@ -70,42 +76,48 @@ export function CollapsiblePanel({
     <div
       ref={rootRef}
       data-setting-id={settingId}
-      className={`rounded-2xl overflow-hidden ${settingId ? scrollMarginClassName : ''}`.trim()}
+      className={`rounded-2xl overflow-hidden ${settingId ? scrollMarginClassName : ''} ${className}`.trim()}
       style={{
         backgroundColor: 'var(--bg-surface)',
         border: '1px solid var(--border-subtle)',
       }}
     >
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="w-full min-h-[48px] px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 text-left transition-colors hover:bg-[var(--bg-subtle)] active:scale-[0.995]"
-        style={{ color: 'var(--text-primary)' }}
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          {icon && (
-            <span className="shrink-0" style={{ color: 'var(--accent)' }}>
-              {icon}
-            </span>
-          )}
-          <div className="min-w-0">
-            <div className="text-sm font-semibold truncate">{title}</div>
-            {summary && (
-              <div className="text-xs truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                {summary}
-              </div>
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex-1 min-w-0 min-h-[48px] px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 text-left transition-colors hover:bg-[var(--bg-subtle)] active:scale-[0.995]"
+          style={{ color: 'var(--text-primary)' }}
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            {icon && (
+              <span className="shrink-0" style={{ color: 'var(--accent)' }}>
+                {icon}
+              </span>
             )}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="text-sm font-semibold truncate">{title}</span>
+                {badge}
+              </div>
+              {summary && (
+                <div className="text-xs truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  {summary}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-        <ChevronDown
-          className="w-4 h-4 shrink-0 transition-transform duration-200"
-          style={{
-            color: 'var(--text-secondary)',
-            transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
-          }}
-        />
-      </button>
+          <ChevronDown
+            className="w-4 h-4 shrink-0 transition-transform duration-200"
+            style={{
+              color: 'var(--text-secondary)',
+              transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
+            }}
+          />
+        </button>
+        {headerRight && <div className="pr-4 sm:pr-5 shrink-0 flex items-center gap-2">{headerRight}</div>}
+      </div>
 
       <div
         ref={bodyRef}

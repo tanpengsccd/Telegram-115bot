@@ -17,8 +17,55 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional
+
+
+def _normalized_origin(url: str):
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return scheme, host, port
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """默认拒绝所有重定向；即使显式放行也严格禁止跨源或 HTTPS 降级，避免 Bearer 凭据泄露。"""
+
+    def __init__(self, *, allow_same_origin: bool = False):
+        self.allow_same_origin = bool(allow_same_origin)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_new = urllib.parse.urljoin(req.full_url, newurl)
+        if not self.allow_same_origin:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Redirect blocked by MCP bridge ({code} -> {resolved_new})",
+                headers,
+                fp,
+            )
+
+        old_scheme, old_host, old_port = _normalized_origin(req.full_url)
+        new_scheme, new_host, new_port = _normalized_origin(resolved_new)
+        if (old_scheme == "https" and new_scheme != "https") or (
+            (old_scheme, old_host, old_port) != (new_scheme, new_host, new_port)
+        ):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Cross-origin or downgrade redirect blocked ({code} -> {resolved_new})",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved_new)
+
+
+def _build_safe_opener(*, allow_same_origin: bool = False) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_SafeRedirectHandler(allow_same_origin=allow_same_origin))
 
 
 def _has_request_id(parsed: Any) -> bool:
@@ -49,8 +96,6 @@ def forward_message(raw_line: str, url: str, token: str, timeout: float) -> Opti
         "Content-Type": "application/json; charset=utf-8",
         "Accept": "application/json",
     }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
 
     req = urllib.request.Request(
         url,
@@ -58,9 +103,14 @@ def forward_message(raw_line: str, url: str, token: str, timeout: float) -> Opti
         headers=headers,
         method="POST",
     )
+    if token:
+        # 纵深防御：标记为不可随重定向转发的请求头，同时由 _SafeRedirectHandler 默认阻断重定向
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+
+    opener = _build_safe_opener(allow_same_origin=False)
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             status_code = getattr(resp, "status", None) or resp.getcode()
             body = resp.read()
             if status_code in (202, 204) or not body or not body.strip():

@@ -21,6 +21,7 @@ import { motion } from 'motion/react'
 import {
   api,
   getCachedThemes,
+  getClientCacheEpoch,
   setCachedThemes,
   type ThemeItem,
   type ThemeListResponse,
@@ -29,7 +30,15 @@ import {
 import { SegmentedControl } from '@shared/components/SegmentedControl'
 import { CollapsiblePanel } from '@shared/components/CollapsiblePanel'
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
-import { maskPath, maskResourceName, maskText, usePrivacyMode } from '@shared/hooks/usePrivacyMode'
+import {
+  getPrivacySafeErrorMessage,
+  maskPath,
+  maskResourceName,
+  maskText,
+  toastPrivacyError,
+  toastPrivacyMessage,
+  usePrivacyMode,
+} from '@shared/hooks/usePrivacyMode'
 import { PrismSwitch } from '../components/PrismSwitch'
 
 export interface ObsidianThemeOptions {
@@ -48,6 +57,30 @@ function getSourceMeta(source: string) {
     return { label: '官方', dot: '#22D3EE' }
   }
   return { label: '已安装', dot: '#34D399' }
+}
+
+function isOfficialTheme(t: { id?: string; source?: string } | null | undefined): boolean {
+  if (!t) return false
+  // P1-R07: Trust ONLY server-verified official source, never an untrusted external/store theme reusing an official ID
+  return t.source === 'official'
+}
+
+function getSafeThemeTitle(
+  t: { id?: string; title?: string; name?: string; source?: string },
+  privacyMode: boolean,
+  fallback = '第三方皮肤',
+): string {
+  if (privacyMode && !isOfficialTheme(t)) return fallback
+  return t.title || t.name || t.id || fallback
+}
+
+function getSafeThemeDesc(
+  t: { id?: string; description?: string; source?: string },
+  privacyMode: boolean,
+  fallback = '已安装的第三方前端主题插件',
+): string {
+  if (privacyMode && !isOfficialTheme(t)) return fallback
+  return t.description || 'Telegram-115Bot 官方或社区前端主题插件'
 }
 
 export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props) {
@@ -79,20 +112,28 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
   const [storeLoading, setStoreLoading] = useState(false)
   const [installingStoreUrl, setInstallingStoreUrl] = useState<string | null>(null)
 
+  const loadSeqRef = useRef(0)
+
   const loadThemes = async () => {
+    const seq = ++loadSeqRef.current
+    const startEpoch = getClientCacheEpoch()
     setLoading(true)
     setLoadError(null)
     try {
       const res = await api.listThemes()
-      setCachedThemes(res)
+      if (seq !== loadSeqRef.current || startEpoch !== getClientCacheEpoch()) return
+      setCachedThemes(res, startEpoch)
       setListData(res)
       setStoreUrlInput(res.store_url || '')
     } catch (err: any) {
+      if (seq !== loadSeqRef.current || startEpoch !== getClientCacheEpoch()) return
       const msg = err?.message || '读取皮肤列表失败'
       setLoadError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '读取皮肤列表失败')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) {
+        setLoading(false)
+      }
     }
   }
 
@@ -105,12 +146,12 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
     setActivatingId(themeId)
     try {
       await api.activateTheme(themeId)
-      toast.success(`已切换为「${themeId}」，正在加载界面…`)
+      toastPrivacyMessage('success', '已切换皮肤，正在加载界面…', `已切换为「${themeId}」，正在加载界面…`)
       window.setTimeout(() => {
         window.location.href = '/'
       }, 260)
     } catch (err: any) {
-      toast.error(err?.message || '切换皮肤失败')
+      toastPrivacyError(err, '切换皮肤失败')
       setActivatingId(null)
     }
   }
@@ -127,7 +168,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
         toast.info('已开启皮肤预览会话，若浏览器拦截了新标签页请手动打开首页 /')
       }
     } catch (err: any) {
-      toast.error(err?.message || '启动皮肤预览失败')
+      toastPrivacyError(err, '启动皮肤预览失败')
     } finally {
       setPreviewingId(null)
     }
@@ -138,11 +179,15 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
     setDeletingBusy(true)
     try {
       await api.deleteTheme(deletingTarget.id)
-      toast.success(`已卸载皮肤「${deletingTarget.title || deletingTarget.id}」`)
+      toastPrivacyMessage(
+        'success',
+        '已卸载所选皮肤',
+        `已卸载皮肤「${deletingTarget.title || deletingTarget.id}」`,
+      )
       setDeletingTarget(null)
       await loadThemes()
     } catch (err: any) {
-      toast.error(err?.message || '卸载皮肤失败')
+      toastPrivacyError(err, '卸载皮肤失败')
     } finally {
       setDeletingBusy(false)
     }
@@ -162,12 +207,16 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
     setInstallingGh(true)
     try {
       const res = await api.installThemeFromGithub(ghUrl.trim(), ghThemeId.trim() || undefined)
-      toast.success(res.message || `已安装皮肤「${res.theme?.title || res.theme?.id}」`)
+      toastPrivacyMessage(
+        'success',
+        '皮肤安装成功',
+        res.message || `已安装皮肤「${res.theme?.title || res.theme?.id}」`,
+      )
       setGhUrl('')
       setGhThemeId('')
       await loadThemes()
     } catch (err: any) {
-      toast.error(err?.message || '从 GitHub 安装皮肤失败')
+      toastPrivacyError(err, '从 GitHub 安装皮肤失败')
     } finally {
       setInstallingGh(false)
     }
@@ -178,10 +227,14 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
     setInstallingZip(true)
     try {
       const res = await api.installThemeFromZip(file)
-      toast.success(res.message || `已安装皮肤「${res.theme?.title || res.theme?.id}」`)
+      toastPrivacyMessage(
+        'success',
+        '皮肤包安装成功',
+        res.message || `已安装皮肤「${res.theme?.title || res.theme?.id}」`,
+      )
       await loadThemes()
     } catch (err: any) {
-      toast.error(err?.message || '上传安装皮肤包失败')
+      toastPrivacyError(err, '上传安装皮肤包失败')
     } finally {
       setInstallingZip(false)
     }
@@ -202,7 +255,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
         await fetchStore(true)
       }
     } catch (err: any) {
-      toast.error(err?.message || '保存商店地址失败')
+      toastPrivacyError(err, '保存商店地址失败')
     } finally {
       setSavingStoreUrl(false)
     }
@@ -215,10 +268,10 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
       const res = await api.getThemeStore(force)
       setStoreData(res)
       if (!res.ok && res.error) {
-        toast.error(privacyMode ? maskText(res.error) : res.error)
+        toastPrivacyError(new Error(res.error), '拉取远程皮肤商店失败')
       }
     } catch (err: any) {
-      toast.error(err?.message || '拉取远程皮肤商店失败')
+      toastPrivacyError(err, '拉取远程皮肤商店失败')
     } finally {
       setStoreLoading(false)
     }
@@ -229,10 +282,14 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
     setInstallingStoreUrl(url)
     try {
       const res = await api.installThemeFromGithub(url, themeId)
-      toast.success(res.message || `已安装皮肤「${res.theme?.title || themeId || '新皮肤'}」`)
+      toastPrivacyMessage(
+        'success',
+        '商店皮肤安装成功',
+        res.message || `已安装皮肤「${res.theme?.title || themeId || '新皮肤'}」`,
+      )
       await loadThemes()
     } catch (err: any) {
-      toast.error(err?.message || '从商店安装失败')
+      toastPrivacyError(err, '从商店安装失败')
     } finally {
       setInstallingStoreUrl(null)
     }
@@ -279,7 +336,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
           type="button"
           onClick={() => void loadThemes()}
           disabled={loading}
-          className="prism-btn-secondary h-9 min-w-[96px] px-3.5 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+          className="prism-btn-secondary h-9 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] min-w-[96px] px-3.5 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
         >
           <RefreshCw
             data-loading-spinner={loading ? 'true' : undefined}
@@ -307,7 +364,14 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
             <div className="min-w-0 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                  当前激活：{activeThemeItem?.title || listData?.active_theme || 'Obsidian Prism'}
+                  当前激活：
+                  {activeThemeItem
+                    ? getSafeThemeTitle(activeThemeItem, privacyMode)
+                    : privacyMode &&
+                      listData?.active_theme &&
+                      !isOfficialTheme({ id: listData.active_theme })
+                    ? '第三方皮肤'
+                    : listData?.active_theme || 'Obsidian Prism'}
                 </span>
                 {activeThemeItem?.version && (
                   <span
@@ -356,65 +420,69 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
         </div>
 
         {/* Instant Theme-Specific Options */}
-        <div
-          data-setting-id="theme-density"
-          className="scroll-mt-24 pt-4 grid grid-cols-1 md:grid-cols-3 gap-4"
-          style={{ borderTop: '1px solid var(--border-subtle)' }}
+        <CollapsiblePanel
+          settingId="theme-density"
+          title="当前皮肤视觉参数"
+          summary="即时调节卡片密度、减弱动效与侧栏折叠"
+          icon={<Sliders className="w-4 h-4" />}
+          defaultOpen={true}
         >
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-medium flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
-                <Sliders className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                界面布局密度
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium flex items-center gap-1.5" style={{ color: 'var(--text-primary)' }}>
+                  <Sliders className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                  界面布局密度
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  即时调节卡片与内边距节奏
+                </div>
               </div>
-              <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                即时调节卡片与内边距节奏
-              </div>
+              <SegmentedControl<'compact' | 'comfortable'>
+                ariaLabel="界面布局密度"
+                size="sm"
+                value={themeOptions.density}
+                onChange={(density) => onThemeOptionsChange({ density })}
+                options={[
+                  { value: 'compact', label: '紧凑' },
+                  { value: 'comfortable', label: '舒适' },
+                ]}
+              />
             </div>
-            <SegmentedControl<'compact' | 'comfortable'>
-              ariaLabel="界面布局密度"
-              size="sm"
-              value={themeOptions.density}
-              onChange={(density) => onThemeOptionsChange({ density })}
-              options={[
-                { value: 'compact', label: '紧凑' },
-                { value: 'comfortable', label: '舒适' },
-              ]}
-            />
-          </div>
 
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
-                减弱动效
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                  减弱动效
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  停用页面过渡与微动画
+                </div>
               </div>
-              <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                停用页面过渡与微动画
-              </div>
+              <PrismSwitch
+                checked={themeOptions.reduce_motion}
+                onChange={(reduce_motion) => onThemeOptionsChange({ reduce_motion })}
+                ariaLabel="减弱动效"
+              />
             </div>
-            <PrismSwitch
-              checked={themeOptions.reduce_motion}
-              onChange={(reduce_motion) => onThemeOptionsChange({ reduce_motion })}
-              ariaLabel="减弱动效"
-            />
-          </div>
 
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
-                侧栏默认折叠
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                  侧栏默认折叠
+                </div>
+                <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  收起为 68px 窄图标指挥轨
+                </div>
               </div>
-              <div className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                收起为 68px 窄图标指挥轨
-              </div>
+              <PrismSwitch
+                checked={themeOptions.sidebar_collapsed}
+                onChange={(sidebar_collapsed) => onThemeOptionsChange({ sidebar_collapsed })}
+                ariaLabel="侧栏默认折叠"
+              />
             </div>
-            <PrismSwitch
-              checked={themeOptions.sidebar_collapsed}
-              onChange={(sidebar_collapsed) => onThemeOptionsChange({ sidebar_collapsed })}
-              ariaLabel="侧栏默认折叠"
-            />
           </div>
-        </div>
+        </CollapsiblePanel>
       </section>
 
       {/* Installed & Official Themes Grid: Skeleton / Error / Cards */}
@@ -454,7 +522,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                 加载皮肤列表失败
               </h2>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                {loadError}
+                {getPrivacySafeErrorMessage(loadError, '读取皮肤列表失败，请稍后重试', privacyMode)}
               </p>
             </div>
           </div>
@@ -500,14 +568,18 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                   {t.has_preview && t.preview_url ? (
                     <img
                       src={t.preview_url}
-                      alt={t.title || t.name}
+                      alt={
+                        privacyMode && !isOfficialTheme(t)
+                          ? '第三方皮肤预览'
+                          : `${getSafeThemeTitle(t, privacyMode)} 预览`
+                      }
                       className="w-full h-full object-cover"
                     />
                   ) : (
                     <div className="w-full h-full flex flex-col items-center justify-center gap-2">
                       <Palette className="w-8 h-8" style={{ color: 'var(--accent)', opacity: 0.6 }} />
                       <span className="text-xs font-mono" style={{ color: 'var(--text-secondary)' }}>
-                        {t.id}
+                        {privacyMode && !isOfficialTheme(t) ? 'custom-theme' : t.id}
                       </span>
                     </div>
                   )}
@@ -544,16 +616,16 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                   <div className="space-y-1.5">
                     <div className="space-y-0.5">
                       <h2 className="text-base font-semibold leading-snug" style={{ color: 'var(--text-primary)' }}>
-                        {t.title || t.name}
+                        {getSafeThemeTitle(t, privacyMode)}
                       </h2>
-                      {t.author && (
+                      {t.author && (!privacyMode || isOfficialTheme(t)) && (
                         <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                           作者：{t.author}
                         </div>
                       )}
                     </div>
                     <p className="text-xs leading-relaxed line-clamp-2" style={{ color: 'var(--text-secondary)' }}>
-                      {t.description || 'Telegram-115Bot 官方或社区前端主题插件'}
+                      {getSafeThemeDesc(t, privacyMode)}
                     </p>
                     {t.repo_url && (
                       <div className="text-xs font-mono truncate" style={{ color: 'var(--text-muted)' }}>
@@ -574,7 +646,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                         )}
                       </div>
                     )}
-                    {t.tags && t.tags.length > 0 && (
+                    {t.tags && t.tags.length > 0 && (!privacyMode || isOfficialTheme(t)) && (
                       <div className="flex flex-wrap gap-1.5 pt-1">
                         {t.tags.slice(0, 5).map((tag) => (
                           <span
@@ -602,7 +674,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                       type="button"
                       disabled={isActive || activatingId !== null}
                       onClick={() => void handleActivate(t.id)}
-                      className="prism-btn-secondary h-8 min-w-[96px] px-3.5 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      className="prism-btn-secondary h-8 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] min-w-[96px] px-3.5 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                       style={
                         !isActive
                           ? {
@@ -623,7 +695,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                       type="button"
                       disabled={previewingId !== null}
                       onClick={() => void handlePreview(t.id)}
-                      className="prism-btn-secondary h-8 min-w-[84px] px-3 rounded-xl text-xs inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                      className="prism-btn-secondary h-8 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] min-w-[84px] px-3 rounded-xl text-xs inline-flex items-center justify-center gap-1 disabled:opacity-50"
                     >
                       {isPreviewing && (
                         <Loader2
@@ -640,7 +712,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                       <button
                         type="button"
                         onClick={() => setDeletingTarget(t)}
-                        className="ml-auto h-8 px-2.5 rounded-xl text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-transform active:scale-[0.97]"
+                        className="ml-auto h-8 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] px-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-[0.97]"
                         style={{
                           backgroundColor: 'var(--danger-soft)',
                           color: 'var(--danger)',
@@ -865,7 +937,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                     >
                       <div className="min-w-0 space-y-0.5">
                         <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                          {st.title || st.name || st.id}
+                          {getSafeThemeTitle({ ...st, source: 'store' }, privacyMode, '商店皮肤插件')}
                           {st.version && (
                             <span className="ml-2 font-mono text-xs font-normal" style={{ color: 'var(--text-secondary)' }}>
                               v{st.version}
@@ -874,7 +946,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                         </div>
                         {st.description && (
                           <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                            {st.description}
+                            {getSafeThemeDesc({ ...st, source: 'store' }, privacyMode, '远程商店第三方皮肤插件')}
                           </div>
                         )}
                         {st.repo_url && (
@@ -888,7 +960,7 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
                           type="button"
                           disabled={anyStoreInstalling || installingGh || installingZip}
                           onClick={() => void handleInstallFromStore(dlUrl, st.id)}
-                          className="prism-btn-secondary h-8 min-w-[92px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
+                          className="prism-btn-secondary h-8 max-sm:min-h-[44px] [@media(pointer:coarse)]:min-h-[44px] min-w-[92px] px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
                           style={{
                             borderColor: 'var(--accent-border)',
                             color: 'var(--accent)',
@@ -914,7 +986,13 @@ export default function ThemesPage({ themeOptions, onThemeOptionsChange }: Props
         open={Boolean(deletingTarget)}
         title="确认卸载皮肤插件"
         description="即将永久删除该已安装的外部皮肤插件目录；若当前正在激活该皮肤，系统将自动回退至官方默认皮肤 Obsidian Prism。"
-        targetLabel={deletingTarget ? `${deletingTarget.title || deletingTarget.name} (${deletingTarget.id})` : undefined}
+        targetLabel={
+          deletingTarget
+            ? privacyMode && !isOfficialTheme(deletingTarget)
+              ? '第三方皮肤插件'
+              : `${deletingTarget.title || deletingTarget.name} (${deletingTarget.id})`
+            : undefined
+        }
         confirmLabel="确认卸载皮肤"
         tone="danger"
         loading={deletingBusy}

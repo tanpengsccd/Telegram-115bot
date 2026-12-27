@@ -446,7 +446,15 @@ html[data-reduce-motion="true"] .prism-thin-progress::after {
   padding-bottom: calc(5.75rem + env(safe-area-inset-bottom));
 }
 
-/* Short-height landscape viewport compression (e.g. 844x390, 667x375) */
+/* Short-landscape guards (<= 500px height): unstick floating pagination docks to prevent overlap */
+@media (max-height: 500px) {
+  .prism-sticky-dock {
+    position: static !important;
+  }
+}
+
+/* Short-height landscape viewport compression (e.g. 844x390, 667x375)
+   P1-UI01: Preserve >= 44px outer clickable button hitboxes; compress only inner visual pills/icons */
 @media (max-height: 450px) {
   :root,
   html[data-theme="dark"],
@@ -454,11 +462,15 @@ html[data-reduce-motion="true"] .prism-thin-progress::after {
     --prism-mobile-sticky-bottom: calc(50px + env(safe-area-inset-bottom));
   }
 
-  .prism-mobile-header,
+  .prism-mobile-header {
+    height: 52px;
+    min-height: 52px;
+  }
+
   .prism-desktop-header,
   .prism-sidebar-header {
-    height: 44px;
-    min-height: 44px;
+    height: 52px;
+    min-height: 52px;
   }
 
   .prism-desktop-header {
@@ -467,22 +479,42 @@ html[data-reduce-motion="true"] .prism-thin-progress::after {
   }
 
   .prism-mobile-header-actions > button {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 
-  .prism-mobile-header-actions [role="radiogroup"],
-  .prism-desktop-header [role="radiogroup"] {
-    height: 36px;
+  .prism-mobile-header-actions > button > span {
+    width: 34px;
+    height: 34px;
+  }
+
+  .prism-mobile-header-actions [role="radiogroup"] {
+    min-height: 44px;
     padding: 2px;
   }
 
-  .prism-mobile-header-actions [role="radio"],
+  .prism-mobile-header-actions [role="radio"] {
+    min-width: 44px;
+    min-height: 44px;
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+
+  /* P1-UI01: On 844x390 landscape desktop breakpoint, preserve >= 44x44px clickable outer buttons */
+  .prism-desktop-header button,
   .prism-desktop-header [role="radio"] {
-    height: 30px;
-    min-height: 30px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .prism-desktop-header [role="radiogroup"] {
+    min-height: 44px;
+    padding: 2px;
+  }
+
+  .prism-desktop-header [role="radio"] {
     padding-left: 0.5rem;
     padding-right: 0.5rem;
   }
@@ -562,5 +594,16 @@ html[data-reduce-motion="true"] .prism-thin-progress::after {
 @media (min-width: 640px) {
   .prism-mobile-sheet {
     height: 100%;
+  }
+}
+
+/* P1-UI04: Unlayered coarse-pointer >= 44x44px hit-area floor (overrides Tailwind v4 @layer utilities) */
+@media (pointer: coarse) {
+  button:not([role="switch"]):not([role="checkbox"]),
+  [role="radio"],
+  [role="tab"],
+  .prism-coarse-target {
+    min-height: 44px;
+    min-width: 44px;
   }
 }

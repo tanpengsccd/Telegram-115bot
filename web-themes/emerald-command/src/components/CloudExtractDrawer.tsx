@@ -23,6 +23,11 @@ import { toast } from 'sonner'
 import {
   ApiError,
   api,
+  getClientCacheEpoch,
+  getCurrentAccountScope,
+  getExtractCooldownRemaining,
+  getExtractCooldownUntil,
+  setExtractCooldown,
   type CloudArchiveEntry,
   type CloudExtractProgressResponse,
   type CloudExtractTaskState,
@@ -31,10 +36,12 @@ import {
 import { ThemedCheckbox } from '@shared/components/ThemedCheckbox'
 import { OVERLAY_PRIORITY, useOverlayLayer } from '@shared/hooks/useOverlayLayer'
 import {
+  getPrivacySafeErrorMessage,
+  getPrivacySafeMessage,
   maskLink,
   maskPath,
   maskResourceName,
-  maskText,
+  toastPrivacyError,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 
@@ -52,6 +59,7 @@ export interface CloudExtractDrawerProps {
   onTaskStarted?: (task: CloudExtractTaskState) => void
   onTaskFinished?: (task: CloudExtractTaskState | null, completed: boolean) => void
   onInspectActiveTask?: () => void
+  onInvalidateInspectActiveTask?: () => void
 }
 
 function stripArchiveExtension(filename: string): string {
@@ -104,6 +112,7 @@ export function CloudExtractDrawer({
   onTaskStarted,
   onTaskFinished,
   onInspectActiveTask,
+  onInvalidateInspectActiveTask,
 }: CloudExtractDrawerProps) {
   const { privacyMode } = usePrivacyMode()
   const drawerRef = useRef<HTMLDivElement | null>(null)
@@ -122,6 +131,9 @@ export function CloudExtractDrawer({
 
   // Step 2: inner archive tree + destination path
   const [innerPath, setInnerPath] = useState('')
+  const [selectionPath, setSelectionPath] = useState('')
+  const [entriesLoadedOk, setEntriesLoadedOk] = useState(false)
+  const [extractAllMode, setExtractAllMode] = useState(false)
   const [entries, setEntries] = useState<CloudArchiveEntry[]>([])
   const [entriesLoading, setEntriesLoading] = useState(false)
   const [entriesLoadingMore, setEntriesLoadingMore] = useState(false)
@@ -131,6 +143,9 @@ export function CloudExtractDrawer({
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set())
   const [targetPath, setTargetPath] = useState('')
   const [startingExtract, setStartingExtract] = useState(false)
+  const [cooldownSecondsLeft, setCooldownSecondsLeft] = useState(() =>
+    getExtractCooldownRemaining(),
+  )
   const [step2Error, setStep2Error] = useState<string | null>(null)
   const [step2Conflict, setStep2Conflict] = useState(false)
   const [step2CookieIssue, setStep2CookieIssue] = useState(false)
@@ -139,8 +154,15 @@ export function CloudExtractDrawer({
   const [activeTask, setActiveTask] = useState<CloudExtractTaskState | null>(null)
   const [progress, setProgress] = useState<CloudExtractProgressResponse | null>(null)
   const [step3Error, setStep3Error] = useState<string | null>(null)
+  const [step3CookieIssue, setStep3CookieIssue] = useState(false)
 
-  // Monotonic poll generation & request sequence guards (prevents stacked timers / stale responses)
+  // Session, operation & monotonic poll generation guards (P1-07: prevents stale async responses/timers polluting new sessions)
+  const sessionSeqRef = useRef(0)
+  const opSeqRef = useRef(0)
+  const openRef = useRef(open)
+  openRef.current = open
+  const activePickCodeRef = useRef('')
+  const lastEntriesPathRef = useRef('')
   const pollGenRef = useRef(0)
   const pollTimerRef = useRef<number | null>(null)
   const entriesSeqRef = useRef(0)
@@ -148,12 +170,43 @@ export function CloudExtractDrawer({
   // Stable refs for callbacks & open-context props so parent re-renders never reset active drawer state
   const onTaskFinishedRef = useRef(onTaskFinished)
   onTaskFinishedRef.current = onTaskFinished
+  const onInvalidateInspectActiveTaskRef = useRef(onInvalidateInspectActiveTask)
+  onInvalidateInspectActiveTaskRef.current = onInvalidateInspectActiveTask
   const archiveRef = useRef(archive)
   archiveRef.current = archive
   const initialActiveTaskRef = useRef(initialActiveTask)
   initialActiveTaskRef.current = initialActiveTask
   const parentCloudPathRef = useRef(parentCloudPath)
   parentCloudPathRef.current = parentCloudPath
+
+  const isSessionValid = useCallback((sessionSeq: number, expectedPickCode?: string) => {
+    if (!openRef.current || sessionSeq !== sessionSeqRef.current) return false
+    if (expectedPickCode !== undefined && activePickCodeRef.current !== expectedPickCode) {
+      return false
+    }
+    return true
+  }, [])
+
+  const applyCooldownFromError = useCallback(
+    (
+      err: unknown,
+      endpoint: 'push' | 'entries' | 'start' | 'progress' = 'entries',
+      reqScope?: string,
+      reqEpoch?: number,
+      updateUi = true,
+    ): number => {
+      if (err instanceof ApiError && (err.status === 429 || err.code === 'extract_cooldown')) {
+        const secs = Math.max(1, Math.ceil(err.retryAfter ?? 3))
+        setExtractCooldown(endpoint, secs, reqScope, reqEpoch)
+        if (updateUi) {
+          setCooldownSecondsLeft(Math.max(secs, getExtractCooldownRemaining()))
+        }
+        return secs
+      }
+      return 0
+    },
+    [],
+  )
 
   const stopPolling = useCallback(() => {
     pollGenRef.current += 1
@@ -164,7 +217,17 @@ export function CloudExtractDrawer({
   }, [])
 
   const handleClose = useCallback(() => {
+    sessionSeqRef.current += 1
+    opSeqRef.current += 1
+    activePickCodeRef.current = ''
+    entriesSeqRef.current += 1
     stopPolling()
+    onInvalidateInspectActiveTaskRef.current?.()
+    // P2-01: Do NOT clear persistent account/endpoint cooldown deadlines when closing the drawer
+    setPassword('')
+    setShowPassword(false)
+    setPushing(false)
+    setStartingExtract(false)
     onClose()
   }, [stopPolling, onClose])
 
@@ -174,28 +237,67 @@ export function CloudExtractDrawer({
   })
 
   useEffect(() => {
-    return () => stopPolling()
+    return () => {
+      sessionSeqRef.current += 1
+      opSeqRef.current += 1
+      activePickCodeRef.current = ''
+      stopPolling()
+    }
   }, [stopPolling])
 
+  // P1-10: Immediately clear password & conceal toggle when entering privacy mode
   useEffect(() => {
     if (privacyMode) {
+      setPassword('')
       setShowPassword(false)
     }
   }, [privacyMode])
 
+  // P2-01 & P2-08: Live 1s countdown backed by persistent per-account endpoint cooldown deadlines
+  useEffect(() => {
+    if (cooldownSecondsLeft <= 0) return
+    const timer = window.setInterval(() => {
+      setCooldownSecondsLeft(getExtractCooldownRemaining())
+    }, 300)
+    return () => window.clearInterval(timer)
+  }, [cooldownSecondsLeft > 0])
+
   const loadArchiveEntries = useCallback(
-    async (pickCode: string, path: string, appendMarker = '') => {
+    async (
+      pickCode: string,
+      path: string,
+      appendMarker = '',
+      expectedSessionSeq?: number,
+    ) => {
+      const sessionSeq = expectedSessionSeq ?? sessionSeqRef.current
+      if (!isSessionValid(sessionSeq, pickCode)) return
+      const entriesCooldownUntil = getExtractCooldownUntil('entries')
+      if (entriesCooldownUntil > Date.now()) {
+        const left = Math.max(1, Math.ceil((entriesCooldownUntil - Date.now()) / 1000))
+        setCooldownSecondsLeft((prev) => Math.max(prev, left))
+        toast.warning(`请求冷却保护中，请等待 ${left}s 后再重试`)
+        return
+      }
       const seq = ++entriesSeqRef.current
       if (appendMarker) {
         setEntriesLoadingMore(true)
       } else {
+        lastEntriesPathRef.current = path
         setEntriesLoading(true)
+        setEntriesLoadedOk(false)
+        setSelectionPath('')
+        setEntries([])
+        setSelectedNames(new Set())
+        setNextMarker('')
+        setHasMoreEntries(false)
         setEntriesError(null)
         setStep2Error(null)
         setStep2Conflict(false)
         setStep2CookieIssue(false)
       }
 
+      const reqScope = getCurrentAccountScope()
+      const reqEpoch = getClientCacheEpoch()
       try {
         const res = await api.listCloudArchiveEntries({
           pick_code: pickCode,
@@ -203,10 +305,12 @@ export function CloudExtractDrawer({
           next_marker: appendMarker || undefined,
           page_count: 200,
         })
-        if (seq !== entriesSeqRef.current) return
+        if (!isSessionValid(sessionSeq, pickCode) || seq !== entriesSeqRef.current) return
 
         const incoming = res.entries || []
+        const resolvedPath = res.path || ''
         if (appendMarker) {
+          // P3-04: Appending next page preserves user's current selection without silently auto-selecting new items
           setEntries((prev) => {
             const seen = new Set(prev.map((e) => e.name))
             const merged = [...prev]
@@ -215,46 +319,65 @@ export function CloudExtractDrawer({
             }
             return merged
           })
-          setSelectedNames((prev) => {
-            const next = new Set(prev)
-            for (const item of incoming) next.add(item.name)
-            return next
-          })
         } else {
-          setInnerPath(res.path || '')
+          setInnerPath(resolvedPath)
+          setSelectionPath(resolvedPath)
+          setEntriesLoadedOk(true)
           setEntries(incoming)
-          // Pre-select all entries in current layer for 1-click full extract + easy unchecking
+          // Pre-select all entries in current layer for quick partial extract + easy unchecking
           setSelectedNames(new Set(incoming.map((e) => e.name)))
         }
         setNextMarker(res.next_marker || '')
         setHasMoreEntries(Boolean(res.has_more && res.next_marker))
       } catch (err: any) {
-        if (seq !== entriesSeqRef.current) return
+        const stillValid = isSessionValid(sessionSeq, pickCode) && seq === entriesSeqRef.current
+        // P2-01: Record persistent 429 cooldown under original request scope/epoch BEFORE discarding closed/stale UI updates
+        applyCooldownFromError(err, 'entries', reqScope, reqEpoch, stillValid)
+        if (!stillValid) return
         const msg = err?.message || '获取压缩包目录清单失败'
-        setEntriesError(msg)
-        setStep2CookieIssue(isCookieAuthFailure(err))
+        if (appendMarker) {
+          toastPrivacyError(err, '获取压缩包目录清单失败')
+        } else {
+          setEntriesLoadedOk(false)
+          setSelectionPath('')
+          setEntries([])
+          setSelectedNames(new Set())
+          setEntriesError(msg)
+          setStep2CookieIssue(isCookieAuthFailure(err))
+        }
       } finally {
-        if (seq === entriesSeqRef.current) {
+        if (isSessionValid(sessionSeq, pickCode) && seq === entriesSeqRef.current) {
           setEntriesLoading(false)
           setEntriesLoadingMore(false)
         }
       }
     },
-    [],
+    [applyCooldownFromError, isSessionValid],
   )
 
   const startExtractProgressPolling = useCallback(
-    (extractId: string) => {
+    (extractId: string, sessionSeq: number, targetPickCode: string) => {
+      if (!isSessionValid(sessionSeq, targetPickCode)) return
       stopPolling()
       const gen = pollGenRef.current
 
+      const scheduleNext = (delayMs: number) => {
+        if (!isSessionValid(sessionSeq, targetPickCode) || gen !== pollGenRef.current) return
+        pollTimerRef.current = window.setTimeout(() => {
+          void tick()
+        }, delayMs)
+      }
+
       const tick = async () => {
-        if (gen !== pollGenRef.current) return
+        if (!isSessionValid(sessionSeq, targetPickCode) || gen !== pollGenRef.current) return
+        const reqScope = getCurrentAccountScope()
+        const reqEpoch = getClientCacheEpoch()
         try {
           const res = await api.getCloudExtractProgress(extractId)
-          if (gen !== pollGenRef.current) return
+          if (!isSessionValid(sessionSeq, targetPickCode) || gen !== pollGenRef.current) return
           setProgress(res)
           setStep3Error(null)
+          setStep3CookieIssue(false)
           if (res.active) {
             setActiveTask(res.active)
           }
@@ -270,20 +393,47 @@ export function CloudExtractDrawer({
             return
           }
 
-          pollTimerRef.current = window.setTimeout(() => {
-            void tick()
-          }, 2000)
+          scheduleNext(2000)
         } catch (err: any) {
-          if (gen !== pollGenRef.current) return
-          setStep3Error(err?.message || '查询云端解压进度失败，请稍后重试')
+          const stillValid =
+            isSessionValid(sessionSeq, targetPickCode) && gen === pollGenRef.current
+          const waitSec = applyCooldownFromError(err, 'progress', reqScope, reqEpoch, stillValid)
+          if (!stillValid) return
+          const status = err instanceof ApiError ? err.status : 0
+          const code = err instanceof ApiError ? err.code || '' : ''
+          const isCookieErr =
+            status === 401 ||
+            status === 403 ||
+            status === 422 ||
+            isCookieAuthFailure(err)
+          const isFatalPollErr = isCookieErr || status === 400
+
+          if (isFatalPollErr) {
+            setStep3CookieIssue(isCookieErr)
+            setStep3Error(err?.message || '查询云端解压进度失败，请检查 115 Cookie 凭据状态')
+            stopPolling()
+            return
+          }
+
+          if (status === 429 || code === 'extract_cooldown') {
+            const retrySec = waitSec || 3
+            setStep3CookieIssue(false)
+            setStep3Error(
+              `${err?.message || '触发接口限速保护'}（将在 ${retrySec}s 后自动重试查询进度）`,
+            )
+            scheduleNext(retrySec * 1000)
+            return
+          }
+
+          setStep3CookieIssue(false)
+          setStep3Error(err?.message || '查询云端解压进度失败，稍后将自动重试')
+          scheduleNext(3000)
         }
       }
 
-      pollTimerRef.current = window.setTimeout(() => {
-        void tick()
-      }, 1500)
+      scheduleNext(1500)
     },
-    [stopPolling],
+    [applyCooldownFromError, isSessionValid, stopPolling],
   )
 
   const startExtractProgressPollingRef = useRef(startExtractProgressPolling)
@@ -299,13 +449,26 @@ export function CloudExtractDrawer({
     : ''
 
   useEffect(() => {
+    sessionSeqRef.current += 1
+    opSeqRef.current += 1
+    const curSessionSeq = sessionSeqRef.current
     stopPolling()
     entriesSeqRef.current += 1
-    if (!open || !openKey) return
+    if (!open || !openKey) {
+      activePickCodeRef.current = ''
+      setPassword('')
+      setShowPassword(false)
+      setPushing(false)
+      setStartingExtract(false)
+      return
+    }
 
     const curArchive = archiveRef.current
     const curInitialTask = initialActiveTaskRef.current
     const curParentPath = parentCloudPathRef.current
+    const nextPickCode = curArchive?.pick_code || curInitialTask?.pick_code || ''
+    activePickCodeRef.current = nextPickCode
+    lastEntriesPathRef.current = ''
 
     setPassword('')
     setShowPassword(false)
@@ -316,6 +479,9 @@ export function CloudExtractDrawer({
     setStep1CookieIssue(false)
 
     setInnerPath('')
+    setSelectionPath('')
+    setEntriesLoadedOk(false)
+    setExtractAllMode(false)
     setEntries([])
     setEntriesLoading(false)
     setEntriesLoadingMore(false)
@@ -324,10 +490,13 @@ export function CloudExtractDrawer({
     setHasMoreEntries(false)
     setSelectedNames(new Set())
     setStartingExtract(false)
+    // P2-01: Restore persistent account/endpoint cooldown countdown on drawer reopen
+    setCooldownSecondsLeft(getExtractCooldownRemaining())
     setStep2Error(null)
     setStep2Conflict(false)
     setStep2CookieIssue(false)
     setStep3Error(null)
+    setStep3CookieIssue(false)
 
     if (curInitialTask && !curArchive) {
       setStep(3)
@@ -343,7 +512,11 @@ export function CloudExtractDrawer({
         active: curInitialTask,
       })
       if (curInitialTask.status === 'pending' || curInitialTask.status === 'running') {
-        startExtractProgressPollingRef.current(curInitialTask.extract_id)
+        startExtractProgressPollingRef.current(
+          curInitialTask.extract_id,
+          curSessionSeq,
+          nextPickCode,
+        )
       }
       return
     }
@@ -357,15 +530,43 @@ export function CloudExtractDrawer({
   }, [open, openKey, stopPolling])
 
   const startPushStatusPolling = useCallback(
-    (pickCode: string) => {
+    (pickCode: string, sessionSeq: number, opSeq: number) => {
+      if (!isSessionValid(sessionSeq, pickCode) || opSeq !== opSeqRef.current) return
       stopPolling()
       const gen = pollGenRef.current
 
+      const scheduleNext = (delayMs: number) => {
+        if (
+          !isSessionValid(sessionSeq, pickCode) ||
+          opSeq !== opSeqRef.current ||
+          gen !== pollGenRef.current
+        ) {
+          return
+        }
+        pollTimerRef.current = window.setTimeout(() => {
+          void tick()
+        }, delayMs)
+      }
+
       const tick = async () => {
-        if (gen !== pollGenRef.current) return
+        if (
+          !isSessionValid(sessionSeq, pickCode) ||
+          opSeq !== opSeqRef.current ||
+          gen !== pollGenRef.current
+        ) {
+          return
+        }
+        const reqScope = getCurrentAccountScope()
+        const reqEpoch = getClientCacheEpoch()
         try {
           const res = await api.getCloudExtractPushStatus(pickCode)
-          if (gen !== pollGenRef.current) return
+          if (
+            !isSessionValid(sessionSeq, pickCode) ||
+            opSeq !== opSeqRef.current ||
+            gen !== pollGenRef.current
+          ) {
+            return
+          }
           setPushPercent(res.percent ?? 0)
           setPushStatusText(res.message || '正在云端解析压缩包目录结构…')
 
@@ -373,7 +574,7 @@ export function CloudExtractDrawer({
             setPushing(false)
             setPushPercent(100)
             setStep(2)
-            void loadArchiveEntries(pickCode, '')
+            void loadArchiveEntries(pickCode, '', '', sessionSeq)
             return
           }
 
@@ -392,27 +593,49 @@ export function CloudExtractDrawer({
             return
           }
 
-          pollTimerRef.current = window.setTimeout(() => {
-            void tick()
-          }, 1500)
+          scheduleNext(1500)
         } catch (err: any) {
-          if (gen !== pollGenRef.current) return
+          const stillValid =
+            isSessionValid(sessionSeq, pickCode) &&
+            opSeq === opSeqRef.current &&
+            gen === pollGenRef.current
+          // P2-01: Always persist 429 cooldown for original request scope/epoch even if drawer closed
+          const waitSec = applyCooldownFromError(err, 'push', reqScope, reqEpoch, stillValid)
+          if (!stillValid) return
+          if (waitSec > 0) {
+            setPushStatusText(`触发接口限速保护，${waitSec}s 后继续查询解析进度…`)
+            scheduleNext(waitSec * 1000)
+            return
+          }
           setPushing(false)
           setStep1Error(err?.message || '查询云端解析进度失败')
           setStep1CookieIssue(isCookieAuthFailure(err))
         }
       }
 
-      pollTimerRef.current = window.setTimeout(() => {
-        void tick()
-      }, 1500)
+      scheduleNext(1500)
     },
-    [stopPolling, loadArchiveEntries],
+    [applyCooldownFromError, isSessionValid, stopPolling, loadArchiveEntries],
   )
 
   const handleStartParse = async (e?: React.FormEvent) => {
     e?.preventDefault()
-    if (!archive || pushing || !cookieReady) return
+    if (!archive || pushing || startingExtract || !cookieReady || cooldownSecondsLeft > 0) return
+    const pushCooldownUntil = getExtractCooldownUntil('push')
+    if (pushCooldownUntil > Date.now()) {
+      const left = Math.max(1, Math.ceil((pushCooldownUntil - Date.now()) / 1000))
+      setCooldownSecondsLeft((prev) => Math.max(prev, left))
+      toast.warning(`请求冷却保护中，请等待 ${left}s 后再重试`)
+      return
+    }
+    const sessionSeq = sessionSeqRef.current
+    const targetPickCode = archive.pick_code
+    if (!isSessionValid(sessionSeq, targetPickCode)) return
+    const opSeq = ++opSeqRef.current
+    const reqScope = getCurrentAccountScope()
+    const reqEpoch = getClientCacheEpoch()
+    // P1-07B: Invalidate any in-flight parent conflict inspection when re-parsing inside the drawer
+    onInvalidateInspectActiveTaskRef.current?.()
 
     stopPolling()
     setPushing(true)
@@ -423,11 +646,12 @@ export function CloudExtractDrawer({
 
     try {
       const res = await api.pushCloudExtract({
-        pick_code: archive.pick_code,
+        pick_code: targetPickCode,
         secret: password.trim() || undefined,
         archive_name: archive.name,
         size: archive.size,
       })
+      if (!isSessionValid(sessionSeq, targetPickCode) || opSeq !== opSeqRef.current) return
 
       setPushPercent(res.percent ?? 0)
       setPushStatusText(res.message || '正在云端解析压缩包目录结构…')
@@ -436,7 +660,7 @@ export function CloudExtractDrawer({
         setPushing(false)
         setPushPercent(100)
         setStep(2)
-        void loadArchiveEntries(archive.pick_code, '')
+        void loadArchiveEntries(targetPickCode, '', '', sessionSeq)
         return
       }
 
@@ -453,11 +677,14 @@ export function CloudExtractDrawer({
         return
       }
 
-      startPushStatusPolling(archive.pick_code)
+      startPushStatusPolling(targetPickCode, sessionSeq, opSeq)
     } catch (err: any) {
+      const stillValid = isSessionValid(sessionSeq, targetPickCode) && opSeq === opSeqRef.current
+      const waitSec = applyCooldownFromError(err, 'push', reqScope, reqEpoch, stillValid)
+      if (!stillValid) return
       setPushing(false)
       const msg = err?.message || '发起云端解析失败'
-      setStep1Error(msg)
+      setStep1Error(waitSec > 0 ? `${msg}（请等待 ${waitSec}s 后重试）` : msg)
       setStep1CookieIssue(isCookieAuthFailure(err))
       if (err instanceof ApiError && err.code === 'wrong_password') {
         window.requestAnimationFrame(() => passwordInputRef.current?.focus())
@@ -465,7 +692,11 @@ export function CloudExtractDrawer({
     }
   }
 
+  // P1-07C: Unified editing lock disables ALL Step 2 modification controls & handlers while submitting/parsing
+  const isEditingLocked = startingExtract || pushing
+
   const toggleEntrySelection = (name: string, nextChecked: boolean) => {
+    if (extractAllMode || isEditingLocked) return
     setSelectedNames((prev) => {
       const next = new Set(prev)
       if (nextChecked) next.add(name)
@@ -475,21 +706,37 @@ export function CloudExtractDrawer({
   }
 
   const selectAllCurrentLayer = () => {
+    if (extractAllMode || isEditingLocked || !entriesLoadedOk || selectionPath !== innerPath) return
     setSelectedNames(new Set(entries.map((e) => e.name)))
   }
 
   const clearSelectionCurrentLayer = () => {
+    if (extractAllMode || isEditingLocked) return
     setSelectedNames(new Set())
   }
 
   const goUpInnerDirectory = () => {
-    if (!archive || !innerPath || entriesLoading) return
+    if (!archive || !innerPath || entriesLoading || isEditingLocked || cooldownSecondsLeft > 0) return
     const parts = innerPath.split('/').filter(Boolean)
     parts.pop()
-    void loadArchiveEntries(archive.pick_code, parts.join('/'))
+    void loadArchiveEntries(archive.pick_code, parts.join('/'), '', sessionSeqRef.current)
+  }
+
+  const handleBackToStep1 = () => {
+    if (isEditingLocked) return
+    opSeqRef.current += 1
+    // P1-07B: Invalidate any in-flight parent conflict inspection when stepping back to re-parse
+    onInvalidateInspectActiveTaskRef.current?.()
+    setStep1Error(null)
+    setStep2Error(null)
+    setStep2Conflict(false)
+    setStep(1)
   }
 
   const selectedStats = useMemo(() => {
+    if (!entriesLoadedOk || selectionPath !== innerPath) {
+      return { count: 0, bytes: 0 }
+    }
     let count = 0
     let bytes = 0
     for (const entry of entries) {
@@ -501,42 +748,88 @@ export function CloudExtractDrawer({
       }
     }
     return { count, bytes }
-  }, [entries, selectedNames])
+  }, [entries, entriesLoadedOk, innerPath, selectedNames, selectionPath])
+
+  const canSubmitExtract =
+    !isEditingLocked &&
+    cooldownSecondsLeft === 0 &&
+    Boolean(targetPath.trim()) &&
+    (extractAllMode ||
+      (!entriesLoading &&
+        entriesLoadedOk &&
+        selectionPath === innerPath &&
+        selectedStats.count > 0))
 
   const handleStartExtract = async () => {
-    if (!archive || startingExtract) return
-    const cleanTarget = targetPath.trim()
-    if (!cleanTarget) {
-      setStep2Error('请填写有效的 115 网盘解压目标路径（如 /下载/解压暂存）')
+    if (!archive || isEditingLocked || cooldownSecondsLeft > 0) return
+    const startCooldownUntil = getExtractCooldownUntil('start')
+    if (startCooldownUntil > Date.now()) {
+      const left = Math.max(1, Math.ceil((startCooldownUntil - Date.now()) / 1000))
+      setCooldownSecondsLeft((prev) => Math.max(prev, left))
+      toast.warning(`请求冷却保护中，请等待 ${left}s 后再重试`)
       return
     }
-    if (entries.length > 0 && selectedStats.count === 0) {
-      setStep2Error('请至少勾选 1 个文件或文件夹后再开始云端解压')
+    const sessionSeq = sessionSeqRef.current
+    const targetPickCode = archive.pick_code
+    if (!isSessionValid(sessionSeq, targetPickCode)) return
+
+    const cleanTarget = targetPath.trim()
+    if (!cleanTarget || !cleanTarget.startsWith('/')) {
+      setStep2Error('请填写以 / 开头的有效 115 网盘解压目标路径（如 /下载/解压暂存）')
       return
     }
 
     const chosenFiles: string[] = []
     const chosenDirs: string[] = []
-    for (const entry of entries) {
-      if (!selectedNames.has(entry.name)) continue
-      if (entry.is_dir) chosenDirs.push(entry.name)
-      else chosenFiles.push(entry.name)
+
+    if (!extractAllMode) {
+      if (!entriesLoadedOk || selectionPath !== innerPath) {
+        setStep2Error(
+          '当前包内目录尚未成功加载，已禁止提交旧选择或空选择；请重试加载目录或勾选「解压整个压缩包全部内容」。',
+        )
+        return
+      }
+      for (const entry of entries) {
+        if (!selectedNames.has(entry.name)) continue
+        if (entry.is_dir) chosenDirs.push(entry.name)
+        else chosenFiles.push(entry.name)
+      }
+      if (chosenFiles.length + chosenDirs.length === 0) {
+        setStep2Error('请至少勾选 1 个文件或文件夹后再开始云端解压，或启用全量解压')
+        return
+      }
     }
 
+    const opSeq = ++opSeqRef.current
+    const reqScope = getCurrentAccountScope()
+    const reqEpoch = getClientCacheEpoch()
+    // P1-07B: Invalidate any in-flight parent conflict inspection BEFORE submitting a new extraction
+    onInvalidateInspectActiveTaskRef.current?.()
     setStartingExtract(true)
     setStep2Error(null)
     setStep2Conflict(false)
     setStep2CookieIssue(false)
 
     try {
-      const started = await api.startCloudExtract({
-        pick_code: archive.pick_code,
-        to_path: cleanTarget,
-        files: chosenFiles,
-        dirs: chosenDirs,
-        dirname: innerPath || undefined,
-        archive_name: archive.name,
-      })
+      const payload = extractAllMode
+        ? {
+            pick_code: targetPickCode,
+            to_path: cleanTarget,
+            extract_all: true,
+            archive_name: archive.name,
+          }
+        : {
+            pick_code: targetPickCode,
+            to_path: cleanTarget,
+            files: chosenFiles,
+            dirs: chosenDirs,
+            dirname: innerPath || undefined,
+            extract_all: false,
+            archive_name: archive.name,
+          }
+
+      const started = await api.startCloudExtract(payload)
+      if (!isSessionValid(sessionSeq, targetPickCode) || opSeq !== opSeqRef.current) return
 
       setActiveTask(started)
       setProgress({
@@ -545,31 +838,40 @@ export function CloudExtractDrawer({
         status: started.status,
         percent: started.percent ?? 0,
         extracted_count: 0,
-        total_count: chosenFiles.length + chosenDirs.length,
+        total_count: extractAllMode ? 0 : chosenFiles.length + chosenDirs.length,
         message: started.message || '已提交云端解压任务，正在解压…',
         active: started,
       })
+      setStep3Error(null)
+      setStep3CookieIssue(false)
       setStep(3)
       onTaskStarted?.(started)
       toast.success('已提交 115 云端在线解压任务')
-      startExtractProgressPolling(started.extract_id)
+      startExtractProgressPolling(started.extract_id, sessionSeq, targetPickCode)
     } catch (err: any) {
+      const stillValid = isSessionValid(sessionSeq, targetPickCode) && opSeq === opSeqRef.current
+      // P2-01: Always persist 429 cooldown for original request scope/epoch even if drawer closed
+      const waitSec = applyCooldownFromError(err, 'start', reqScope, reqEpoch, stillValid)
+      if (!stillValid) return
       if (err instanceof ApiError && err.status === 409) {
         setStep2Conflict(true)
         setStep2Error(
           err.message ||
             '已有其他云端解压任务正在运行（全局单任务互斥锁），115 不支持并发解压，请等待当前任务完成。',
         )
-      } else if (err instanceof ApiError && err.status === 429) {
+      } else if (err instanceof ApiError && (err.status === 429 || err.code === 'extract_cooldown')) {
         setStep2Error(
-          err.message || '触发最小冷却间隔保护，请等待冷却结束后再提交解压任务。',
+          err.message ||
+            `触发最小冷却间隔保护，请等待 ${waitSec || 3}s 冷却结束后再提交解压任务。`,
         )
       } else {
         setStep2Error(err?.message || '提交云端解压任务失败')
         setStep2CookieIssue(isCookieAuthFailure(err))
       }
     } finally {
-      setStartingExtract(false)
+      if (isSessionValid(sessionSeq, targetPickCode) && opSeq === opSeqRef.current) {
+        setStartingExtract(false)
+      }
     }
   }
 
@@ -797,19 +1099,32 @@ export function CloudExtractDrawer({
                   <input
                     ref={passwordInputRef}
                     id="em-extract-password"
-                    type={showPassword && !privacyMode ? 'text' : 'password'}
+                    type={!privacyMode && showPassword ? 'text' : 'password'}
                     value={password}
                     disabled={pushing || !cookieReady}
                     onChange={(e) => setPassword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+                        e.preventDefault()
+                      }
+                    }}
                     placeholder="若压缩包已加密，请输入解压密码…"
                     autoComplete="new-password"
                     className="em-input min-h-[44px] sm:min-h-[40px] px-3 pr-12 sm:pr-11 text-base sm:text-sm"
                   />
                   <button
                     type="button"
-                    disabled={privacyMode || pushing}
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? '隐藏解压密码' : '显示解压密码'}
+                    disabled={privacyMode || pushing || !cookieReady}
+                    onClick={() => {
+                      if (!privacyMode) setShowPassword((v) => !v)
+                    }}
+                    aria-label={
+                      privacyMode
+                        ? '隐私模式下禁止显示明文密码'
+                        : showPassword
+                        ? '隐藏解压密码'
+                        : '显示解压密码'
+                    }
                     title={privacyMode ? '隐私模式下禁止明文显示密码' : showPassword ? '隐藏密码' : '显示密码'}
                     className="em-btn-ghost absolute right-0 sm:right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] sm:min-w-[36px] sm:min-h-[36px] rounded-lg inline-flex items-center justify-center disabled:opacity-45"
                   >
@@ -842,7 +1157,9 @@ export function CloudExtractDrawer({
                         className="w-4 h-4 animate-spin shrink-0"
                         style={{ color: 'var(--accent)' }}
                       />
-                      <span>{pushStatusText || '正在云端解析压缩包结构…'}</span>
+                      <span>
+                        {getPrivacySafeMessage('正在云端解析压缩包结构…', pushStatusText, privacyMode)}
+                      </span>
                     </span>
                     <span className="font-mono font-semibold tabular-nums" style={{ color: 'var(--accent-ink)' }}>
                       {pushPercent}%
@@ -876,7 +1193,9 @@ export function CloudExtractDrawer({
                 >
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{privacyMode ? maskText(step1Error) : step1Error}</span>
+                    <span>
+                      {getPrivacySafeErrorMessage(step1Error, '云端解析压缩包失败，请检查密码或 Cookie 后重试', privacyMode)}
+                    </span>
                   </div>
                   {step1CookieIssue && (
                     <button
@@ -914,14 +1233,54 @@ export function CloudExtractDrawer({
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setStep(1)
-                    setStep1Error(null)
-                  }}
-                  className="min-h-[44px] sm:min-h-[28px] px-2 -my-1.5 sm:my-0 inline-flex items-center font-medium underline underline-offset-2 shrink-0"
+                  disabled={isEditingLocked}
+                  onClick={handleBackToStep1}
+                  className="min-h-[44px] sm:min-h-[28px] px-2 -my-1.5 sm:my-0 inline-flex items-center font-medium underline underline-offset-2 shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   重新输入密码
                 </button>
+              </div>
+
+              {/* P1-08: Explicit Full-Archive Extraction Toggle */}
+              <div
+                className="rounded-xl px-3.5 py-3 flex items-start gap-2.5 text-xs leading-relaxed"
+                style={{
+                  backgroundColor: extractAllMode ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                  border: `1px solid ${extractAllMode ? 'var(--accent-border)' : 'var(--border-subtle)'}`,
+                }}
+              >
+                <div className="pt-0.5 shrink-0">
+                  <ThemedCheckbox
+                    checked={extractAllMode}
+                    disabled={isEditingLocked}
+                    onChange={(next) => {
+                      if (isEditingLocked) return
+                      setExtractAllMode(next)
+                      setStep2Error(null)
+                    }}
+                    ariaLabel="解压整个压缩包全部内容"
+                  />
+                </div>
+                <div className="min-w-0 space-y-0.5">
+                  <button
+                    type="button"
+                    disabled={isEditingLocked}
+                    onClick={() => {
+                      if (isEditingLocked) return
+                      setExtractAllMode((prev) => !prev)
+                      setStep2Error(null)
+                    }}
+                    className="font-semibold text-left cursor-pointer disabled:opacity-50"
+                    style={{ color: extractAllMode ? 'var(--accent-ink)' : 'var(--text-primary)' }}
+                  >
+                    解压整个压缩包全部内容（忽略下方逐项勾选）
+                  </button>
+                  <p style={{ color: 'var(--text-secondary)' }}>
+                    {extractAllMode
+                      ? '已启用显式全量解压：将直接解压压缩包内全部文件与子目录（含未分页加载的条目）。'
+                      : '默认按当前目录已成功加载且勾选的条目精确解压；如需完整解压整个压缩包，请勾选此项。'}
+                  </p>
+                </div>
               </div>
 
               {/* Inner Directory Tree Shell */}
@@ -943,14 +1302,14 @@ export function CloudExtractDrawer({
                   <div
                     className="font-mono truncate min-w-0 flex-1"
                     style={{ color: 'var(--text-primary)' }}
-                    title={`/${innerPath}`}
+                    title={privacyMode ? undefined : `/${innerPath}`}
                   >
                     包内目录：{privacyMode && innerPath ? maskPath(`/${innerPath}`) : `/${innerPath}`}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      disabled={!innerPath || entriesLoading}
+                      disabled={!innerPath || entriesLoading || isEditingLocked || cooldownSecondsLeft > 0}
                       onClick={goUpInnerDirectory}
                       className="em-btn-secondary min-h-[44px] sm:min-h-[28px] px-3 sm:px-2.5 rounded-lg text-xs inline-flex items-center gap-1 disabled:opacity-45"
                     >
@@ -959,7 +1318,13 @@ export function CloudExtractDrawer({
                     </button>
                     <button
                       type="button"
-                      disabled={entries.length === 0 || entriesLoading}
+                      disabled={
+                        extractAllMode ||
+                        isEditingLocked ||
+                        !entriesLoadedOk ||
+                        entries.length === 0 ||
+                        entriesLoading
+                      }
                       onClick={selectAllCurrentLayer}
                       className="em-btn-secondary min-h-[44px] sm:min-h-[28px] px-3 sm:px-2.5 rounded-lg text-xs disabled:opacity-45"
                     >
@@ -967,7 +1332,7 @@ export function CloudExtractDrawer({
                     </button>
                     <button
                       type="button"
-                      disabled={selectedNames.size === 0 || entriesLoading}
+                      disabled={extractAllMode || isEditingLocked || selectedNames.size === 0 || entriesLoading}
                       onClick={clearSelectionCurrentLayer}
                       className="em-btn-ghost min-h-[44px] sm:min-h-[28px] px-3 sm:px-2 rounded-lg text-xs disabled:opacity-45"
                     >
@@ -990,16 +1355,52 @@ export function CloudExtractDrawer({
                 ) : entriesError ? (
                   <div role="alert" className="p-5 text-center space-y-2.5 text-xs">
                     <div className="font-medium" style={{ color: 'var(--danger)' }}>
-                      {privacyMode ? maskText(entriesError) : entriesError}
+                      {getPrivacySafeErrorMessage(entriesError, '加载压缩包内目录失败，请稍后重试', privacyMode)}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => archive && void loadArchiveEntries(archive.pick_code, innerPath)}
-                      className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs inline-flex items-center gap-1.5"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                      <span>重新加载目录</span>
-                    </button>
+                    <p style={{ color: 'var(--text-secondary)' }}>
+                      目录未加载成功时已清空旧选择；请重试加载，或勾选上方「解压整个压缩包全部内容」。
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        disabled={cooldownSecondsLeft > 0 || isEditingLocked}
+                        onClick={() =>
+                          archive &&
+                          void loadArchiveEntries(
+                            archive.pick_code,
+                            lastEntriesPathRef.current,
+                            '',
+                            sessionSeqRef.current,
+                          )
+                        }
+                        className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-45"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                        <span>
+                          {cooldownSecondsLeft > 0
+                            ? `冷却中 (${cooldownSecondsLeft}s)`
+                            : '重新加载目录'}
+                        </span>
+                      </button>
+                      {lastEntriesPathRef.current && (
+                        <button
+                          type="button"
+                          disabled={cooldownSecondsLeft > 0 || isEditingLocked}
+                          onClick={() =>
+                            archive &&
+                            void loadArchiveEntries(
+                              archive.pick_code,
+                              '',
+                              '',
+                              sessionSeqRef.current,
+                            )
+                          }
+                          className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs disabled:opacity-45"
+                        >
+                          返回压缩包根目录
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : entries.length === 0 ? (
                   <div className="p-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -1008,7 +1409,7 @@ export function CloudExtractDrawer({
                 ) : (
                   <div className="max-h-[260px] overflow-y-auto divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                     {entries.map((entry) => {
-                      const checked = selectedNames.has(entry.name)
+                      const checked = !extractAllMode && selectedNames.has(entry.name)
                       const displayEntryName = privacyMode
                         ? maskResourceName(entry.name)
                         : entry.name
@@ -1016,21 +1417,33 @@ export function CloudExtractDrawer({
                         <div
                           key={entry.path || entry.name}
                           className={`em-row ${checked ? 'em-row-selected' : ''} px-3 py-1 sm:py-2 min-h-[48px] sm:min-h-[44px] flex items-center justify-between gap-2.5 text-xs`}
-                          style={{ borderColor: 'var(--border-subtle)' }}
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            opacity: extractAllMode ? 0.65 : 1,
+                          }}
                         >
                           <div className="flex items-center gap-2.5 min-w-0 flex-1">
                             <ThemedCheckbox
-                              checked={checked}
+                              checked={extractAllMode ? true : checked}
+                              disabled={extractAllMode || isEditingLocked}
                               onChange={(next) => toggleEntrySelection(entry.name, next)}
                               ariaLabel={`勾选 ${displayEntryName}`}
                             />
                             {entry.is_dir ? (
                               <button
                                 type="button"
+                                disabled={entriesLoading || isEditingLocked || cooldownSecondsLeft > 0}
                                 onClick={() =>
-                                  archive && void loadArchiveEntries(archive.pick_code, entry.path)
+                                  archive &&
+                                  !isEditingLocked &&
+                                  void loadArchiveEntries(
+                                    archive.pick_code,
+                                    entry.path,
+                                    '',
+                                    sessionSeqRef.current,
+                                  )
                                 }
-                                className="flex items-center gap-2 min-w-0 flex-1 min-h-[44px] sm:min-h-[32px] text-left rounded-md py-1 hover:underline"
+                                className="flex items-center gap-2 min-w-0 flex-1 min-h-[44px] sm:min-h-[32px] text-left rounded-md py-1 hover:underline disabled:opacity-45 disabled:cursor-not-allowed"
                                 style={{ color: 'var(--text-primary)' }}
                                 title={`进入目录 ${displayEntryName}`}
                               >
@@ -1061,10 +1474,18 @@ export function CloudExtractDrawer({
                             {entry.is_dir ? (
                               <button
                                 type="button"
+                                disabled={entriesLoading || isEditingLocked || cooldownSecondsLeft > 0}
                                 onClick={() =>
-                                  archive && void loadArchiveEntries(archive.pick_code, entry.path)
+                                  archive &&
+                                  !isEditingLocked &&
+                                  void loadArchiveEntries(
+                                    archive.pick_code,
+                                    entry.path,
+                                    '',
+                                    sessionSeqRef.current,
+                                  )
                                 }
-                                className="em-btn-ghost min-h-[44px] sm:min-h-[28px] px-2.5 sm:px-2 rounded-md text-xs inline-flex items-center gap-0.5"
+                                className="em-btn-ghost min-h-[44px] sm:min-h-[28px] px-2.5 sm:px-2 rounded-md text-xs inline-flex items-center gap-0.5 disabled:opacity-45 disabled:cursor-not-allowed"
                                 aria-label={`查看目录 ${displayEntryName}`}
                               >
                                 <span>进入</span>
@@ -1087,10 +1508,21 @@ export function CloudExtractDrawer({
                       <div className="p-2.5 text-center" style={{ backgroundColor: 'var(--bg-subtle)' }}>
                         <button
                           type="button"
-                          disabled={entriesLoadingMore}
+                          disabled={
+                            entriesLoadingMore ||
+                            entriesLoading ||
+                            isEditingLocked ||
+                            cooldownSecondsLeft > 0
+                          }
                           onClick={() =>
                             archive &&
-                            void loadArchiveEntries(archive.pick_code, innerPath, nextMarker)
+                            !isEditingLocked &&
+                            void loadArchiveEntries(
+                              archive.pick_code,
+                              innerPath,
+                              nextMarker,
+                              sessionSeqRef.current,
+                            )
                           }
                           className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
                         >
@@ -1100,7 +1532,13 @@ export function CloudExtractDrawer({
                               className="w-3.5 h-3.5 animate-spin shrink-0"
                             />
                           )}
-                          <span>{entriesLoadingMore ? '加载中…' : '加载更多条目'}</span>
+                          <span>
+                            {entriesLoadingMore
+                              ? '加载中…'
+                              : cooldownSecondsLeft > 0
+                              ? `冷却中 (${cooldownSecondsLeft}s)`
+                              : '加载更多条目'}
+                          </span>
                         </button>
                       </div>
                     )}
@@ -1122,8 +1560,11 @@ export function CloudExtractDrawer({
                     {sameDirPreset && (
                       <button
                         type="button"
-                        onClick={() => setTargetPath(sameDirPreset)}
-                        className="min-h-[44px] sm:min-h-[28px] px-3 sm:px-2.5 rounded-lg text-xs font-medium transition-[background-color,border-color,transform] active:scale-[0.97]"
+                        disabled={privacyMode || isEditingLocked}
+                        onClick={() => {
+                          if (!privacyMode && !isEditingLocked) setTargetPath(sameDirPreset)
+                        }}
+                        className="min-h-[44px] sm:min-h-[28px] px-3 sm:px-2.5 rounded-lg text-xs font-medium transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
                         style={{
                           backgroundColor:
                             targetPath === sameDirPreset ? 'var(--accent-soft)' : 'var(--bg-subtle)',
@@ -1139,8 +1580,11 @@ export function CloudExtractDrawer({
                     )}
                     <button
                       type="button"
-                      onClick={() => setTargetPath('/下载/解压暂存')}
-                      className="min-h-[44px] sm:min-h-[28px] px-3 sm:px-2.5 rounded-lg text-xs font-mono transition-[background-color,border-color,transform] active:scale-[0.97]"
+                      disabled={privacyMode || isEditingLocked}
+                      onClick={() => {
+                        if (!privacyMode && !isEditingLocked) setTargetPath('/下载/解压暂存')
+                      }}
+                      className="min-h-[44px] sm:min-h-[28px] px-3 sm:px-2.5 rounded-lg text-xs font-mono transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed"
                       style={{
                         backgroundColor:
                           targetPath === '/下载/解压暂存' ? 'var(--accent-soft)' : 'var(--bg-subtle)',
@@ -1162,13 +1606,14 @@ export function CloudExtractDrawer({
                 <input
                   id="em-extract-target-path"
                   type="text"
+                  disabled={privacyMode || isEditingLocked}
                   value={privacyMode ? maskPath(targetPath) : targetPath}
-                  readOnly={privacyMode}
+                  readOnly={privacyMode || isEditingLocked}
                   onChange={(e) => {
-                    if (!privacyMode) setTargetPath(e.target.value)
+                    if (!privacyMode && !isEditingLocked) setTargetPath(e.target.value)
                   }}
                   placeholder="/下载/解压暂存"
-                  className="em-input min-h-[44px] sm:min-h-[40px] px-3 text-base sm:text-sm font-mono"
+                  className="em-input min-h-[44px] sm:min-h-[40px] px-3 text-base sm:text-sm font-mono disabled:opacity-60"
                 />
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                   {privacyMode
@@ -1205,13 +1650,18 @@ export function CloudExtractDrawer({
                 >
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{privacyMode ? maskText(step2Error) : step2Error}</span>
+                    <span>
+                      {getPrivacySafeErrorMessage(step2Error, '发起云端解压失败，请稍后重试', privacyMode)}
+                    </span>
                   </div>
                   {step2Conflict && onInspectActiveTask && (
                     <button
                       type="button"
-                      onClick={() => onInspectActiveTask()}
-                      className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs inline-flex items-center gap-1.5"
+                      disabled={isEditingLocked}
+                      onClick={() => {
+                        if (!isEditingLocked) onInspectActiveTask()
+                      }}
+                      className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
                       <span>查看运行中的解压任务</span>
@@ -1391,23 +1841,49 @@ export function CloudExtractDrawer({
                 >
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{privacyMode ? maskText(step3Error) : step3Error}</span>
+                    <span>
+                      {getPrivacySafeErrorMessage(step3Error, '云端解压进度异常或任务失败，请稍后重试', privacyMode)}
+                    </span>
                   </div>
-                  {isExtractRunning && (progress?.extract_id || activeTask?.extract_id) && (
+                  {step3CookieIssue ? (
                     <button
                       type="button"
                       onClick={() => {
-                        const eid = progress?.extract_id || activeTask?.extract_id
-                        if (eid) {
-                          setStep3Error(null)
-                          startExtractProgressPolling(eid)
-                        }
+                        handleClose()
+                        onOpenSettings()
                       }}
                       className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs inline-flex items-center gap-1.5"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                      <span>重试查询进度</span>
+                      <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                      <span>前往修复 115 Cookie</span>
                     </button>
+                  ) : (
+                    isExtractRunning &&
+                    (progress?.extract_id || activeTask?.extract_id) && (
+                      <button
+                        type="button"
+                        disabled={cooldownSecondsLeft > 0}
+                        onClick={() => {
+                          const eid = progress?.extract_id || activeTask?.extract_id
+                          if (eid) {
+                            setStep3Error(null)
+                            startExtractProgressPolling(
+                              eid,
+                              sessionSeqRef.current,
+                              activePickCodeRef.current,
+                            )
+                          }
+                        }}
+                        className="em-btn-secondary min-h-[44px] sm:min-h-[32px] px-3 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-45"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                        <span>
+                          {cooldownSecondsLeft > 0
+                            ? `冷却中 (${cooldownSecondsLeft}s)`
+                            : '立即重试查询进度'}
+                        </span>
+                      </button>
+                    )
                   )}
                 </div>
               )}
@@ -1426,7 +1902,9 @@ export function CloudExtractDrawer({
           {step === 1 && (
             <>
               <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                预检阶段仅读取目录结构
+                {cooldownSecondsLeft > 0
+                  ? `冷却保护中，请等待 ${cooldownSecondsLeft}s`
+                  : '预检阶段仅读取目录结构'}
               </span>
               <div className="flex items-center justify-end gap-2 w-full sm:w-auto">
                 <button
@@ -1439,7 +1917,7 @@ export function CloudExtractDrawer({
                 <button
                   type="submit"
                   form="em-cloud-extract-step1-form"
-                  disabled={pushing || !cookieReady}
+                  disabled={pushing || !cookieReady || cooldownSecondsLeft > 0}
                   className="em-btn-primary min-h-[44px] sm:min-h-[40px] flex-1 sm:flex-none sm:min-w-[144px] px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
                 >
                   {pushing && (
@@ -1448,7 +1926,13 @@ export function CloudExtractDrawer({
                       className="w-3.5 h-3.5 animate-spin shrink-0"
                     />
                   )}
-                  <span>{pushing ? '云端解析中…' : '解析压缩包目录'}</span>
+                  <span>
+                    {pushing
+                      ? '云端解析中…'
+                      : cooldownSecondsLeft > 0
+                      ? `冷却中 (${cooldownSecondsLeft}s)`
+                      : '解析压缩包目录'}
+                  </span>
                 </button>
               </div>
             </>
@@ -1457,36 +1941,32 @@ export function CloudExtractDrawer({
           {step === 2 && (
             <>
               <div className="text-xs tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                {entries.length > 0 ? (
+                {extractAllMode ? (
+                  <strong style={{ color: 'var(--accent-ink)' }}>
+                    模式：解压整个压缩包全部内容
+                  </strong>
+                ) : entriesLoadedOk && selectionPath === innerPath ? (
                   <>
                     已勾选 <strong style={{ color: 'var(--text-primary)' }}>{selectedStats.count}</strong> /{' '}
                     {entries.length} 项
                     {selectedStats.bytes > 0 ? ` · 约 ${formatBytesClient(selectedStats.bytes)}` : ''}
                   </>
                 ) : (
-                  <span>等待加载包内条目</span>
+                  <span>请等待目录加载完成，或启用全量解压</span>
                 )}
               </div>
               <div className="flex items-center justify-end gap-2 w-full sm:w-auto">
                 <button
                   type="button"
                   disabled={startingExtract}
-                  onClick={() => {
-                    setStep(1)
-                    setStep2Error(null)
-                  }}
+                  onClick={handleBackToStep1}
                   className="em-btn-secondary min-h-[44px] sm:min-h-[40px] px-3.5 rounded-xl text-xs shrink-0 disabled:opacity-45"
                 >
                   返回重选
                 </button>
                 <button
                   type="button"
-                  disabled={
-                    startingExtract ||
-                    entriesLoading ||
-                    !targetPath.trim() ||
-                    (entries.length > 0 && selectedStats.count === 0)
-                  }
+                  disabled={!canSubmitExtract}
                   onClick={() => void handleStartExtract()}
                   className="em-btn-primary min-h-[44px] sm:min-h-[40px] flex-1 sm:flex-none sm:min-w-[164px] px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
                 >
@@ -1496,7 +1976,15 @@ export function CloudExtractDrawer({
                       className="w-3.5 h-3.5 animate-spin shrink-0"
                     />
                   )}
-                  <span>{startingExtract ? '提交解压中…' : '开始云端解压所选项'}</span>
+                  <span>
+                    {startingExtract
+                      ? '提交解压中…'
+                      : cooldownSecondsLeft > 0
+                      ? `冷却中 (${cooldownSecondsLeft}s)`
+                      : extractAllMode
+                      ? '开始云端全量解压'
+                      : '开始云端解压所选项'}
+                  </span>
                 </button>
               </div>
             </>

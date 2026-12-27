@@ -1,5 +1,6 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
+import { usePrivacyMode } from '../hooks/usePrivacyMode'
 
 interface Props {
   values: string[]
@@ -22,12 +23,22 @@ export function TagChipInput({
   readOnly = false,
   disabled = false,
 }: Props) {
+  const { privacyMode } = usePrivacyMode()
   const [draft, setDraft] = useState('')
   const [error, setError] = useState<string | null>(null)
   const isComposingRef = useRef(false)
   const locked = readOnly || disabled
 
+  // P1-R06: Immediately clear unsaved draft & validation error when locked or entering privacy mode
+  useEffect(() => {
+    if (locked || privacyMode) {
+      setError(null)
+      setDraft('')
+    }
+  }, [locked, privacyMode])
+
   const commitTokens = (raw: string) => {
+    if (locked) return
     const parts = raw
       .split(/[\s,;，；\n]+/)
       .map((s) => s.trim())
@@ -41,7 +52,8 @@ export function TagChipInput({
       if (validate) {
         const msg = validate(part)
         if (msg) {
-          if (!firstErr) firstErr = `${part}: ${msg}`
+          // P1-R06: NEVER echo raw user input (e.g. mistakenly pasted token) into validation alert
+          if (!firstErr) firstErr = `输入格式无效：${msg}`
           continue
         }
       }
@@ -164,7 +176,7 @@ export function TagChipInput({
           )
         )}
       </div>
-      {error && (
+      {error && !locked && !privacyMode && (
         <div role="alert" className="text-xs font-medium" style={{ color: 'var(--danger)' }}>
           {error}
         </div>

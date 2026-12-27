@@ -127,6 +127,7 @@ def sec_env(tmp_path, monkeypatch):
     monkeypatch.setattr(themes_mod, "OFFICIAL_THEMES_DIR", str(official_dir))
 
     api_key = "t115_sec_suite_key_0123456789abcdef"
+    mcp_token = "t115_mcp_sec_suite_token_0123456789ab"
     cfg = build_default_config()
     cfg["web"].update({
         "enabled": True,
@@ -137,6 +138,13 @@ def sec_env(tmp_path, monkeypatch):
         "api_key": api_key,
         "initialized": True,
         "active_theme": "obsidian-prism",
+    })
+    cfg["mcp"].update({
+        "enabled": True,
+        "mode": "full",
+        "allow_destructive": False,
+        "mask_sensitive": False,
+        "token": mcp_token,
     })
     save_config_atomic(cfg, config_file=init.CONFIG_FILE)
     init.init_db()
@@ -150,6 +158,7 @@ def sec_env(tmp_path, monkeypatch):
         yield {
             "client": client,
             "api_key": api_key,
+            "mcp_token": mcp_token,
             "headers": headers,
             "cfg_dir": str(cfg_dir),
             "tmp_dir": str(tmp_dir),
@@ -666,7 +675,7 @@ def test_p1_03_and_p1_04_mcp_redaction_errors_origin_and_strict_bool(sec_env):
     # 3. _mask_tool_payload covers tg115_list_themes, tg115_activate_theme, tg115_list_task_groups.stage, tg115_get_overview.error
     client = sec_env["client"]
     hdr = sec_env["headers"]
-    tok = sec_env["api_key"]
+    tok = sec_env["mcp_token"]
 
     # Configure store_url, theme options, and enable mask_sensitive=True
     assert client.patch(
@@ -1034,7 +1043,8 @@ def test_p2_02_upload_413_import_hash_redacted_logs_mcp_token_and_export(sec_env
     assert disk_after_imp["web"]["password"] == ""
     assert disk_after_imp["web"]["password_hash"].startswith("pbkdf2_sha256$")
 
-    # 3. ensure_web_credentials auto-generated password MUST NOT be logged to init.logger (stderr only)
+    # 3. ensure_web_credentials auto-generated password MUST be written to 0o600 file ONLY (never logger or stderr!)
+    import stat
     from app.utils.bot_settings import set_setting
     sec_env["logger"].warnings.clear()
     init.bot_config["web"]["password"] = ""
@@ -1042,10 +1052,19 @@ def test_p2_02_upload_413_import_hash_redacted_logs_mcp_token_and_export(sec_env
     set_setting(auth_mod.WEB_PASSWORD_HASH_KEY, "")
     res_gen = auth_mod.ensure_web_credentials(allow_auto_generate_password=True)
     gen_pwd = res_gen["generated_password"]
+    pwd_file = res_gen["bootstrap_password_file"]
     assert gen_pwd
+    assert pwd_file and os.path.isfile(pwd_file)
+    assert os.path.basename(pwd_file) == ".web_initial_password"
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(pwd_file).st_mode) == 0o600
+    with open(pwd_file, "r", encoding="utf-8") as pf:
+        assert gen_pwd in pf.read()
     assert all(gen_pwd not in w for w in sec_env["logger"].warnings)
     captured = capsys.readouterr()
-    assert gen_pwd in captured.err
+    assert gen_pwd not in captured.err
+    assert gen_pwd not in captured.out
+    assert ".web_initial_password" in captured.err
 
     # 4. Web /api/v1/logs, /logs/download, /logs/stream ALL redact secrets
     with open(init.LOG_FILE, "w", encoding="utf-8") as lf:
@@ -1072,10 +1091,10 @@ def test_p2_02_upload_413_import_hash_redacted_logs_mcp_token_and_export(sec_env
     for sec in secrets_to_hide:
         assert sec not in r_sse.text
 
-    # 5. Custom non-empty mcp.token must be >= 24 chars
+    # 5. Custom non-empty mcp.token must be >= 24 chars (strict validation returns 422)
     with patch("app.core.tg_bot_manager.tg_bot_manager.sync_with_config", return_value={"state": "disabled", "running": False}):
         r_short = client.put("/api/v1/config", json={"mcp": {"token": "too_short_123"}}, headers=hdr)
-        assert r_short.status_code == 400
+        assert r_short.status_code == 422
         assert "24" in r_short.json()["detail"]
 
         valid_custom_tok = "t115_mcp_custom_token_length_ok_1234"
@@ -1086,12 +1105,16 @@ def test_p2_02_upload_413_import_hash_redacted_logs_mcp_token_and_export(sec_env
         assert client.get("/api/v1/mcp/settings", headers=hdr).json()["effective_token"] == valid_custom_tok
         assert client.get("/api/v1/settings", headers=hdr).json()["api_key"] == sec_env["api_key"]
 
-    # 6. /api/v1/config/export strips web.session_secret by default
+    # 6. /api/v1/config/export strips all plaintext credentials by default (session_secret, api_key, password_hash, mcp.token)
     r_exp = client.get("/api/v1/config/export", headers=hdr)
     assert r_exp.status_code == 200
     exported = yaml.safe_load(r_exp.text)
     assert "session_secret" not in (exported.get("web") or {})
-    assert exported["web"]["api_key"] == sec_env["api_key"]
+    assert "api_key" not in (exported.get("web") or {})
+    assert "password_hash" not in (exported.get("web") or {})
+    assert "token" not in (exported.get("mcp") or {})
+    assert sec_env["api_key"] not in r_exp.text
+    assert valid_custom_tok not in r_exp.text
 
 
 # ── [P2-03] MCP Batch Cap, Per-IP Auth Rate Limit & CORS Whitelist ───────────
@@ -1100,7 +1123,7 @@ def test_p2_03_mcp_batch_limit_auth_rate_limit_and_cors_whitelist(sec_env):
     from app.web import mcp as mcp_mod
 
     client = sec_env["client"]
-    tok = sec_env["api_key"]
+    tok = sec_env["mcp_token"]
     mcp_mod.reset_mcp_auth_rate_limiter()
 
     # 1. Batch > MAX_MCP_BATCH_SIZE (20) rejected with 400 / -32600; 20 succeeds

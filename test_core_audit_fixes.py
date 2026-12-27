@@ -218,48 +218,67 @@ def test_p0_04_auto_clean_no_dir_delete_missing_fs_and_root_guard():
         client.get_file_list.assert_not_called()
         client._batch_delete_files.assert_not_called()
 
-        # 4. auto_clean / auto_clean_by_id NEVER delete directories (fc=='0'), NEVER delete missing/None/bool/negative fs,
+        # 4. auto_clean / auto_clean_by_id require positive integer expected_dir_cid & verified_new_file_ids,
+        #    NEVER delete directories (fc=='0'), NEVER delete missing/None/bool/negative/str fs,
         #    and handle file_list=None gracefully
-        client.get_file_info = MagicMock(return_value={"file_id": "cid_safe"})
+        client.get_file_info = MagicMock(return_value={"file_id": "9000"})
         client.get_file_list = MagicMock(return_value=None)
-        client.auto_clean("/Movies/Sub")
-        client.auto_clean_by_id("cid_safe")
+        client.auto_clean("/Movies/Sub", expected_dir_cid="9000", verified_new_file_ids={"9000"})
+        client.auto_clean_by_id("9000", expected_dir_cid="9000", verified_new_file_ids={"9000"})
         client._batch_delete_files.assert_not_called()
 
         mixed_items = [
-            {"fid": "dir_keep", "fn": "ImportantSubdir", "fc": "0"},
-            {"fid": "missing_fs", "fn": "NoSize.mkv", "fc": "1"},
-            {"fid": "none_fs", "fn": "NoneSize.mkv", "fc": "1", "fs": None},
-            {"fid": "bool_fs", "fn": "BoolSize.mkv", "fc": "1", "fs": False},
-            {"fid": "neg_fs", "fn": "NegSize.mkv", "fc": "1", "fs": -1},
-            {"fid": "str_fs", "fn": "StrSize.mkv", "fc": "1", "fs": "100"},
-            {"fid": "zero_junk", "fn": "empty.txt", "fc": "1", "fs": 0},
-            {"fid": "small_junk", "fn": "ad.jpg", "fc": "1", "fs": 1024},
-            {"fid": "big_movie", "fn": "movie.mp4", "fc": "1", "fs": 2 * 1024 * 1024 * 1024},
+            {"fid": "9001", "fn": "ImportantSubdir", "fc": "0"},
+            {"fid": "9002", "fn": "NoSize.mkv", "fc": "1"},
+            {"fid": "9003", "fn": "NoneSize.mkv", "fc": "1", "fs": None},
+            {"fid": "9004", "fn": "BoolSize.mkv", "fc": "1", "fs": False},
+            {"fid": "9005", "fn": "NegSize.mkv", "fc": "1", "fs": -1},
+            {"fid": "9006", "fn": "StrSize.mkv", "fc": "1", "fs": "100"},
+            {"fid": "9007", "fn": "empty.txt", "fc": "1", "fs": 0},
+            {"fid": "9008", "fn": "ad.jpg", "fc": "1", "fs": 1024},
+            {"fid": "9009", "fn": "movie.mp4", "fc": "1", "fs": 2 * 1024 * 1024 * 1024},
         ]
-        client.get_file_list = MagicMock(return_value=mixed_items)
+        client.get_file_list = MagicMock(return_value={"count": len(mixed_items), "data": mixed_items})
         init.bot_config = {"clean_policy": {"switch": "on", "less_than": "1.5G"}}
 
+        # Missing expected_dir_cid or verified_new_file_ids MUST be rejected (fail-closed)
         client.auto_clean("/Movies/Sub")
-        client._batch_delete_files.assert_called_once_with(["zero_junk", "small_junk"])
+        client.auto_clean_by_id("9000")
+        client._batch_delete_files.assert_not_called()
+
+        client.auto_clean("/Movies/Sub", expected_dir_cid="9000", verified_new_file_ids={"9000"})
+        client._batch_delete_files.assert_called_once_with(["9007", "9008"])
 
         client._batch_delete_files.reset_mock()
-        client.auto_clean_by_id("cid_safe")
-        client._batch_delete_files.assert_called_once_with(["zero_junk", "small_junk"])
+        client.auto_clean_by_id("9000", expected_dir_cid="9000", verified_new_file_ids={"9000"})
+        client._batch_delete_files.assert_called_once_with(["9007", "9008"])
 
-        # 5. find_all_junk_files & batch_auto_clean NEVER delete missing/None fs entries
-        junk = client.find_all_junk_files("cid_safe", 0, 1024 * 1024)
-        assert [f["fid"] for f in junk] == ["zero_junk", "small_junk"]
+        # 5. find_all_junk_files & batch_auto_clean NEVER delete missing/None fs entries (strict positive IDs + count)
+        junk = client.find_all_junk_files("9000", 0, 1024 * 1024)
+        assert [f["fid"] for f in junk] == ["9007", "9008"]
 
         client._batch_delete_files.reset_mock()
         client.get_file_list = MagicMock(
             side_effect=[
-                [{"fid": "sub_1", "fn": "MovieFolder", "fc": "0"}],
-                mixed_items,
+                {"count": 1, "data": [{"fid": "9100", "fn": "MovieFolder", "fc": "0"}]},
+                {"count": len(mixed_items), "data": mixed_items},
+                {"count": 0, "data": []},  # recursive strict check of ImportantSubdir (9001)
             ]
         )
+        # Shared directory without expected_dir_cid / verified_new_file_ids MUST skip cleanup safely
         client.batch_auto_clean("/Movies/Shared", ["MovieFolder"], is_dedicated_folder=False)
-        client._batch_delete_files.assert_called_once_with(["zero_junk", "small_junk"], batch_size=100)
+        client.get_file_list.assert_not_called()
+        client._batch_delete_files.assert_not_called()
+
+        # Shared directory WITH positive integer expected_dir_cid + verified_new_file_ids deletes ONLY verified junk
+        client.batch_auto_clean(
+            "/Movies/Shared",
+            ["MovieFolder"],
+            is_dedicated_folder=False,
+            expected_dir_cid="9000",
+            verified_new_file_ids={"9100"},
+        )
+        client._batch_delete_files.assert_called_once_with(["9007", "9008"], batch_size=100)
     finally:
         init.bot_config = old_cfg
 
@@ -279,36 +298,75 @@ def test_p0_05_del_faild_default_safe_and_retry_running_toctou(tmp_path):
         sent_data = client._make_api_request.call_args.kwargs["data"]
         assert sent_data == {"info_hash": "ih_safe_default", "del_source_file": 0}
 
-        # 2. Safe int() status conversion in _is_offline_task_completed / _is_offline_task_active
-        assert OpenAPI_115._is_offline_task_completed({"status": "2", "percentDone": 0}) is True
-        assert OpenAPI_115._is_offline_task_completed({"status": "1", "percentDone": "100"}) is True
+        # 2. Strict terminal state & conflict checking in _is_offline_task_completed / _is_offline_task_active / _is_offline_task_conflicted
+        assert OpenAPI_115._is_offline_task_completed({"status": "2", "percentDone": 100}) is True
+        assert OpenAPI_115._is_offline_task_completed({"status": "2"}) is True
+        # Conflicted states (status=2 with percentDone=0, status=1 with percentDone=100, status=-1 with percentDone=100) MUST NOT be treated as completed/active/failed!
+        assert OpenAPI_115._is_offline_task_completed({"status": "2", "percentDone": 0}) is False
+        assert OpenAPI_115._is_offline_task_conflicted({"status": "2", "percentDone": 0}) is True
+        assert OpenAPI_115._is_offline_task_completed({"status": "1", "percentDone": "100"}) is False
+        assert OpenAPI_115._is_offline_task_active({"status": "1", "percentDone": "100"}) is False
+        assert OpenAPI_115._is_offline_task_conflicted({"status": "1", "percentDone": "100"}) is True
         assert OpenAPI_115._is_offline_task_active({"status": "1", "percentDone": 40}) is True
         assert OpenAPI_115._is_offline_task_active({"status": "0", "percentDone": 0}) is True
         assert OpenAPI_115._is_offline_task_active({"status": "-1", "percentDone": 0}) is False
         assert OpenAPI_115._is_offline_task_active({"status": "2", "percentDone": 100}) is False
 
-        # 3. _safe_del_cloud defaults to delete_source=False and blocks delete_source=True unless status == -1 and not completed
+        # 3. _safe_del_cloud (R4-P0-01):
+        #    - Requires explicit owned_by_current_submit=True AND matching expected_wp_path_id;
+        #    - Refuses active (0/1), unknown (None), conflicted (status=1/percent=100 or status=-1/percent=100), or cross-dir tasks;
+        #    - NEVER passes delete_source_file=True on automatic cleanup (ALWAYS forces delete_source_file=False)!
         fake_115 = MagicMock()
         init.openapi_115 = fake_115
-        btr._safe_del_cloud({"info_hash": "ih_0", "status": -1, "percentDone": 0})
-        fake_115.del_faild_offline_task.assert_called_with("ih_0", delete_source_file=False)
+        # Missing ownership or wp_path_id -> blocked!
+        assert btr._safe_del_cloud({"info_hash": "ih_0", "status": -1, "percentDone": 0, "wp_path_id": "555"}) is False
+        assert btr._safe_del_cloud(
+            {"info_hash": "ih_0", "status": -1, "percentDone": 0, "wp_path_id": "999"},
+            expected_wp_path_id="555",
+            owned_by_current_submit=True,
+        ) is False
+        fake_115.del_faild_offline_task.assert_not_called()
 
-        for non_failed_task in (
-            {"info_hash": "ih_done_str", "status": "2", "percentDone": 100},
-            {"info_hash": "ih_run_str", "status": "1", "percentDone": 50},
-            {"info_hash": "ih_pend", "status": 0, "percentDone": 0},
-            {"info_hash": "ih_unknown", "status": None, "percentDone": 0},
-            {"info_hash": "ih_pct100", "status": -1, "percentDone": 100},
+        assert btr._safe_del_cloud(
+            {"info_hash": "ih_0", "status": -1, "percentDone": 0, "wp_path_id": "555"},
+            expected_wp_path_id="555",
+            owned_by_current_submit=True,
+        ) is True
+        fake_115.del_faild_offline_task.assert_called_once_with("ih_0", delete_source_file=False)
+
+        # Active (status=0/1), unknown (status=None), and conflicted (status=-1 & percentDone=100, status=1 & percentDone=100)
+        # MUST NOT invoke del_faild_offline_task at all!
+        for protected_task in (
+            {"info_hash": "ih_run_str", "status": "1", "percentDone": 50, "wp_path_id": "555"},
+            {"info_hash": "ih_run_100", "status": "1", "percentDone": "100", "wp_path_id": "555"},
+            {"info_hash": "ih_pend", "status": 0, "percentDone": 0, "wp_path_id": "555"},
+            {"info_hash": "ih_unknown", "status": None, "percentDone": 0, "wp_path_id": "555"},
+            {"info_hash": "ih_pct100", "status": -1, "percentDone": 100, "wp_path_id": "555"},
         ):
             fake_115.del_faild_offline_task.reset_mock()
-            btr._safe_del_cloud(non_failed_task, delete_source=True)
-            fake_115.del_faild_offline_task.assert_called_once_with(
-                non_failed_task["info_hash"], delete_source_file=False
-            )
+            assert btr._safe_del_cloud(
+                protected_task,
+                delete_source=True,
+                expected_wp_path_id="555",
+                owned_by_current_submit=True,
+            ) is False
+            fake_115.del_faild_offline_task.assert_not_called()
 
-        fake_115.del_faild_offline_task.reset_mock()
-        btr._safe_del_cloud({"info_hash": "ih_real_fail", "status": "-1", "percentDone": 0}, delete_source=True)
-        fake_115.del_faild_offline_task.assert_called_once_with("ih_real_fail", delete_source_file=True)
+        # Both completed (status=2) AND confirmed failed (status=-1) ALWAYS force delete_source_file=False on auto path!
+        for terminal_task in (
+            {"info_hash": "ih_done_str", "status": "2", "percentDone": 100, "wp_path_id": "555"},
+            {"info_hash": "ih_real_fail", "status": "-1", "percentDone": 0, "wp_path_id": "555"},
+        ):
+            fake_115.del_faild_offline_task.reset_mock()
+            assert btr._safe_del_cloud(
+                terminal_task,
+                delete_source=True,
+                expected_wp_path_id="555",
+                owned_by_current_submit=True,
+            ) is True
+            fake_115.del_faild_offline_task.assert_called_once_with(
+                terminal_task["info_hash"], delete_source_file=False
+            )
 
         # 4. batch_task_retry MUST NOT kill/delete or resubmit status==1 ("1") running cloud tasks
         m_run = "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678"
@@ -318,7 +376,7 @@ def test_p0_05_del_faild_default_safe_and_retry_running_toctou(tmp_path):
 
         fake_115.reset_mock()
         fake_115.get_offline_tasks_for_links.return_value = [
-            {"url": m_run, "name": "Downloading.mkv", "status": "1", "percentDone": 42, "info_hash": "ih_running_42"}
+            {"url": m_run, "name": "Downloading.mkv", "status": "1", "percentDone": 42, "info_hash": "1234567890abcdef1234567890abcdef12345678"}
         ]
         with patch("app.core.batch_task_retry.time.sleep"), \
              patch("app.core.batch_task_retry.add_task_to_queue"):
@@ -625,11 +683,15 @@ def test_p1_12_retry_mutex_active_skip_rate_limit_defer_and_open115_http_hardeni
         for m in (m_a, m_b, m_c):
             btm.update_task_item_status(m, gid_rl, "failed", "")
         with SqlLiteLib() as sqlite:
-            sqlite.execute_sql("UPDATE batch_task_item SET next_retry_at = 0 WHERE group_id = ?", (gid_rl,))
+            sqlite.execute_sql("UPDATE batch_task_group SET target_cid = '777' WHERE group_id = ?", (gid_rl,))
+            sqlite.execute_sql(
+                "UPDATE batch_task_item SET next_retry_at = 0, owned_by_current_submit = 1, cloud_wp_path_id = '777' WHERE group_id = ?",
+                (gid_rl,),
+            )
 
         fake_115_rl = MagicMock()
         fake_115_rl.get_offline_tasks_for_links.return_value = [
-            {"url": m_b, "info_hash": "ih_b", "status": -1, "percentDone": 0},
+            {"url": m_b, "info_hash": "2" * 40, "status": -1, "percentDone": 0, "wp_path_id": "777"},
         ]
         # m_a enters to_resubmit (no cloud task); m_b triggers 770004 inside del_faild_offline_task;
         # m_c hasn't even been visited yet -> BOTH m_a, m_b AND m_c must be deferred!
@@ -670,7 +732,7 @@ def test_p1_12_retry_mutex_active_skip_rate_limit_defer_and_open115_http_hardeni
             assert s_get_after.call_count == 1
 
         # 5. offline_download_specify_path* business failures raise NonRetryableAPIError (no retry)
-        client.get_file_info = MagicMock(return_value={"file_id": "cid_1"})
+        client.get_file_info = MagicMock(return_value={"file_id": "101"})
         client._make_api_request = MagicMock(return_value={"state": False, "code": 911, "message": "invalid magnet"})
         with pytest.raises(NonRetryableAPIError) as exc1:
             client.offline_download_specify_path("magnet:?xt=urn:btih:0000", "/dl")
@@ -707,12 +769,13 @@ def test_p1_12_retry_mutex_active_skip_rate_limit_defer_and_open115_http_hardeni
             assert client.access_token == "pkce_acc"
             assert client.refresh_token == "pkce_ref"
 
-        # auth_pkce monotonic deadline timeout returns False
-        mono_vals = iter([100.0, 300.0])  # deadline=280.0, first loop check=300.0 -> exits immediately
+        # auth_pkce wall-clock deadline timeout returns False without polling after deadline
+        time_vals = iter([100.0, 300.0])  # deadline=280.0, first loop check=300.0 -> exits immediately
         with patch.object(client._session, "post", return_value=_make_resp(
             200, {"data": {"uid": "u3", "time": 3, "qrcode": "https://example.com/q3", "sign": "s3"}}
         )), \
-             patch("app.core.open_115.time.monotonic", side_effect=lambda: next(mono_vals, 400.0)), \
+             patch.object(client._session, "get", side_effect=AssertionError("should not poll after deadline")), \
+             patch("app.core.open_115_auth.time.time", side_effect=lambda: next(time_vals, 400.0)), \
              patch("app.core.open_115.add_task_to_queue"), \
              patch("app.core.open_115.time.sleep"):
             assert client.auth_pkce(100, "100199999") is False
@@ -1235,12 +1298,12 @@ def test_p3_02_open_115_five_bugfixes_and_p3_03_modular_split():
             "code": 0,
             "data": {
                 "page_count": 2,
-                "tasks": [{"name": "P1", "url": "magnet:?xt=urn:btih:1", "status": 2, "percentDone": 100, "info_hash": "h1"}],
+                "tasks": [{"name": "P1", "url": "magnet:?xt=urn:btih:1", "status": 2, "percentDone": 100, "info_hash": "1"}],
             },
         })
         client.get_offline_tasks_by_page = MagicMock(return_value={
             "page_count": 2,
-            "tasks": [{"name": "P2", "url": "magnet:?xt=urn:btih:2", "status": 1, "percentDone": 50, "info_hash": "h2"}],
+            "tasks": [{"name": "P2", "url": "magnet:?xt=urn:btih:2", "status": 1, "percentDone": 50, "info_hash": "2"}],
         })
         with patch("app.core.open_115.time.sleep"):
             all_tasks = client.get_offline_tasks()

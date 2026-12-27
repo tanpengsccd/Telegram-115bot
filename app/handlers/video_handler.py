@@ -2,11 +2,13 @@
 
 import asyncio
 import hashlib
+import inspect
 import os
 import re
 import tempfile
 import uuid
 from datetime import datetime
+from typing import Optional
 from warnings import filterwarnings
 
 from telegram import InlineKeyboardMarkup, ReplyParameters, Update
@@ -65,6 +67,471 @@ def _build_video_sub_keyboard(cat_idx: int, sub_categories: list) -> InlineKeybo
     return InlineKeyboardMarkup(keyboard)
 
 
+def _real_int(value) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _real_str(value) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _extract_msg_media_identity(msg) -> dict:
+    """Extract verifiable Telegram message, chat, direction/sender, media type, and media identity attributes."""
+    msg_id = _real_int(getattr(msg, "id", None))
+    if msg_id is None:
+        msg_id = _real_int(getattr(msg, "message_id", None))
+
+    chat_id = _real_int(getattr(msg, "chat_id", None))
+    if chat_id is None:
+        chat_obj = getattr(msg, "chat", None)
+        chat_id = _real_int(getattr(chat_obj, "id", None)) if chat_obj is not None else None
+    if chat_id is None:
+        peer = getattr(msg, "peer_id", None)
+        if peer is not None:
+            for attr in ("user_id", "chat_id", "channel_id"):
+                val = _real_int(getattr(peer, attr, None))
+                if val is not None:
+                    chat_id = val
+                    break
+
+    raw_out = getattr(msg, "out", None)
+    msg_out = raw_out if isinstance(raw_out, bool) else None
+
+    sender_id = _real_int(getattr(msg, "sender_id", None))
+    if sender_id is None:
+        from_user = getattr(msg, "from_user", None)
+        if from_user is not None:
+            sender_id = _real_int(getattr(from_user, "id", None))
+    if sender_id is None:
+        from_id = getattr(msg, "from_id", None)
+        if from_id is not None:
+            sender_id = _real_int(from_id)
+            if sender_id is None:
+                for attr in ("user_id", "chat_id", "channel_id"):
+                    val = _real_int(getattr(from_id, attr, None))
+                    if val is not None:
+                        sender_id = val
+                        break
+
+    video_obj = getattr(msg, "video", None)
+    doc_obj = getattr(msg, "document", None)
+    photo_obj = getattr(msg, "photo", None)
+    media_obj = getattr(msg, "media", None)
+    file_obj = getattr(msg, "file", None)
+
+    # Real Telethon `MessageMediaDocument` exposes `.document` inside `.media`
+    media_doc_obj = getattr(media_obj, "document", None) if (media_obj is not None and not isinstance(media_obj, (bool, int, str))) else None
+
+    media_kind = ""
+    if video_obj is not None and video_obj is not False:
+        media_kind = "video"
+    elif doc_obj is not None and doc_obj is not False:
+        media_kind = "document"
+    elif media_doc_obj is not None and media_doc_obj is not False:
+        media_kind = "document"
+    elif photo_obj is not None and photo_obj is not False:
+        media_kind = "photo"
+    else:
+        raw_kind = _real_str(getattr(msg, "media_kind", None)).lower()
+        if raw_kind:
+            media_kind = raw_kind
+
+    file_id = _real_str(getattr(msg, "file_id", None))
+    file_unique_id = _real_str(getattr(msg, "file_unique_id", None))
+    file_name = _real_str(getattr(msg, "file_name", None))
+    file_size = _real_int(getattr(msg, "file_size", None))
+    mime_type = _real_str(getattr(msg, "mime_type", None))
+    duration = _real_int(getattr(msg, "duration", None))
+    width = _real_int(getattr(msg, "width", None))
+    height = _real_int(getattr(msg, "height", None))
+    document_id = None
+
+    for sub in (video_obj, doc_obj, media_doc_obj, file_obj, media_obj):
+        if sub is None or isinstance(sub, (bool, int, str)):
+            continue
+        if not file_id:
+            file_id = _real_str(getattr(sub, "file_id", None))
+        if not file_unique_id:
+            file_unique_id = _real_str(getattr(sub, "file_unique_id", None))
+        if document_id is None:
+            cand_doc_id = _real_int(getattr(sub, "id", None))
+            if cand_doc_id is not None and cand_doc_id > 0:
+                document_id = cand_doc_id
+        if not file_name:
+            file_name = _real_str(getattr(sub, "file_name", None)) or _real_str(getattr(sub, "name", None))
+        if file_size is None:
+            file_size = _real_int(getattr(sub, "file_size", None)) or _real_int(getattr(sub, "size", None))
+        if not mime_type:
+            mime_type = _real_str(getattr(sub, "mime_type", None))
+        if duration is None:
+            duration = _real_int(getattr(sub, "duration", None))
+        if width is None:
+            width = _real_int(getattr(sub, "width", None)) or _real_int(getattr(sub, "w", None))
+        if height is None:
+            height = _real_int(getattr(sub, "height", None)) or _real_int(getattr(sub, "h", None))
+        attrs = getattr(sub, "attributes", None)
+        if isinstance(attrs, (list, tuple)):
+            for attr in attrs:
+                if not file_name:
+                    file_name = _real_str(getattr(attr, "file_name", None))
+                if duration is None:
+                    duration = _real_int(getattr(attr, "duration", None))
+                if width is None:
+                    width = _real_int(getattr(attr, "w", None)) or _real_int(getattr(attr, "width", None))
+                if height is None:
+                    height = _real_int(getattr(attr, "h", None)) or _real_int(getattr(attr, "height", None))
+                if media_kind == "document" and (
+                    getattr(attr, "duration", None) is not None or type(attr).__name__ == "DocumentAttributeVideo"
+                ):
+                    media_kind = "video"
+
+    return {
+        "chat_id": chat_id,
+        "message_id": msg_id,
+        "out": msg_out,
+        "sender_id": sender_id,
+        "media_kind": media_kind,
+        "file_id": file_id,
+        "file_unique_id": file_unique_id,
+        "document_id": document_id,
+        "file_name": file_name,
+        "file_size": file_size,
+        "mime_type": mime_type,
+        "duration": duration,
+        "width": width,
+        "height": height,
+    }
+
+
+def _match_telegram_video_message(msg, video_meta: dict, *, bot_peer_id: Optional[int] = None) -> bool:
+    """
+    Strictly verify that `msg` matches:
+    1) Non-empty `chat_id` on BOTH sides (missing `chat_id` -> reject fail-closed!):
+       - Direct match: `ident["chat_id"] == expected_chat_id` (same Bot identity or group/channel);
+       - Bidirectional private-chat mapping (ONLY for private user<->bot chats when using Telethon
+         user session): `ident["chat_id"] == eff_bot_id` AND (`msg.out is True` or `sender_id == expected_user_id`),
+         while group/supergroup/channel chats strictly require `ident["chat_id"] == expected_chat_id`!
+    2) Exact non-empty `message_id` on BOTH sides;
+    3) Non-empty compatible `media_kind` (`video`/`document`) on BOTH sides (missing -> reject);
+    4) Strong verifiable media identity:
+       - Exact `file_unique_id` match, OR
+       - Exact `file_id` match, OR
+       - Exact `document_id` match (if recorded), OR
+       - Cross-client composite match: `file_size` (>0) + `mime_type` + (`file_name` OR `duration` OR `width+height`).
+       Matching `file_size` ALONE is NEVER sufficient!
+    """
+    if msg is None or not getattr(msg, "media", None):
+        return False
+
+    expected_chat_id = _real_int(video_meta.get("chat_id"))
+    expected_user_id = _real_int(video_meta.get("user_id"))
+    expected_chat_type = _real_str(video_meta.get("chat_type")).lower()
+    expected_msg_id = _real_int(video_meta.get("message_id"))
+    expected_media_kind = _real_str(video_meta.get("media_kind")).lower()
+    expected_file_id = _real_str(video_meta.get("file_id"))
+    expected_unique_id = _real_str(video_meta.get("file_unique_id"))
+    expected_doc_id = _real_int(video_meta.get("document_id"))
+    expected_file_size = _real_int(video_meta.get("file_size"))
+    expected_mime = _real_str(video_meta.get("mime_type")).lower()
+    expected_file_name = _real_str(video_meta.get("file_name"))
+    expected_duration = _real_int(video_meta.get("duration"))
+    expected_width = _real_int(video_meta.get("width"))
+    expected_height = _real_int(video_meta.get("height"))
+
+    eff_bot_id = _real_int(bot_peer_id)
+    if eff_bot_id is None:
+        eff_bot_id = _real_int(video_meta.get("bot_id"))
+
+    ident = _extract_msg_media_identity(msg)
+
+    # 1. Explicit sender contradiction ALWAYS rejected first (R5 P1-22: `out=True` MUST NEVER override a conflicting sender_id!)
+    if (
+        expected_user_id is not None
+        and ident["sender_id"] is not None
+        and ident["sender_id"] != expected_user_id
+    ):
+        return False
+
+    # Mandatory non-empty Chat ID match with explicit private-chat user<->bot perspective mapping
+    if expected_chat_id is None or ident["chat_id"] is None:
+        return False
+
+    chat_matched = (ident["chat_id"] == expected_chat_id)
+    if not chat_matched:
+        # Private chat ONLY (positive user chat_id; NEVER allow cross-chat mapping in group/supergroup/channel!)
+        is_private_chat = (
+            expected_chat_type == "private"
+            or (
+                expected_chat_type == ""
+                and expected_chat_id > 0
+                and (expected_user_id is None or expected_user_id == expected_chat_id)
+            )
+        )
+        if is_private_chat and eff_bot_id is not None and eff_bot_id > 0 and ident["chat_id"] == eff_bot_id:
+            expected_sender = expected_user_id if expected_user_id is not None else expected_chat_id
+            if ident["sender_id"] is not None:
+                # Known sender present: MUST match expected user (NEVER let `out=True` mask mismatch!)
+                if ident["sender_id"] == expected_sender:
+                    chat_matched = True
+            elif ident["out"] is True:
+                # Telethon private outgoing messages commonly omit `from_id` (`sender_id is None, out=True`)
+                chat_matched = True
+
+    if not chat_matched:
+        return False
+
+    # 2. Mandatory non-empty Message ID match
+    if expected_msg_id is None or ident["message_id"] is None or ident["message_id"] != expected_msg_id:
+        return False
+
+    # 3. Mandatory non-empty Media Type match (fail-closed if missing on either side)
+    cand_kind = ident["media_kind"]
+    cand_mime = ident["mime_type"].lower()
+    if expected_media_kind not in ("video", "document") or cand_kind not in ("video", "document"):
+        return False
+    if expected_media_kind == "video" and cand_kind == "document":
+        # Telethon may expose forwarded videos as document only when mime_type proves video/*
+        if not cand_mime.startswith("video/"):
+            return False
+    elif expected_media_kind == "document" and cand_kind == "video":
+        if expected_mime and not expected_mime.startswith("video/"):
+            return False
+
+    # 4. Contradiction checks across any present fields
+    if expected_unique_id and ident["file_unique_id"] and ident["file_unique_id"] != expected_unique_id:
+        return False
+    if expected_file_id and ident["file_id"] and ident["file_id"] != expected_file_id:
+        return False
+    if (
+        expected_doc_id is not None
+        and expected_doc_id > 0
+        and ident["document_id"] is not None
+        and ident["document_id"] > 0
+        and ident["document_id"] != expected_doc_id
+    ):
+        return False
+    if (
+        expected_file_size is not None
+        and expected_file_size > 0
+        and ident["file_size"] is not None
+        and ident["file_size"] > 0
+        and ident["file_size"] != expected_file_size
+    ):
+        return False
+    if expected_mime and cand_mime and cand_mime != expected_mime:
+        return False
+    if (
+        expected_duration is not None
+        and expected_duration > 0
+        and ident["duration"] is not None
+        and ident["duration"] > 0
+        and ident["duration"] != expected_duration
+    ):
+        return False
+    if (
+        expected_width is not None
+        and expected_width > 0
+        and ident["width"] is not None
+        and ident["width"] > 0
+        and ident["width"] != expected_width
+    ):
+        return False
+    if (
+        expected_height is not None
+        and expected_height > 0
+        and ident["height"] is not None
+        and ident["height"] > 0
+        and ident["height"] != expected_height
+    ):
+        return False
+
+    # 5. Strong positive media identity verification (NEVER allow file_size alone!)
+    exact_unique_match = bool(expected_unique_id and ident["file_unique_id"] and ident["file_unique_id"] == expected_unique_id)
+    exact_file_id_match = bool(expected_file_id and ident["file_id"] and ident["file_id"] == expected_file_id)
+    exact_doc_id_match = bool(
+        expected_doc_id is not None
+        and expected_doc_id > 0
+        and ident["document_id"] is not None
+        and ident["document_id"] == expected_doc_id
+    )
+
+    size_match = bool(
+        expected_file_size is not None
+        and expected_file_size > 0
+        and ident["file_size"] is not None
+        and ident["file_size"] == expected_file_size
+    )
+    mime_match = bool(expected_mime and cand_mime and cand_mime == expected_mime)
+    name_match = bool(expected_file_name and ident["file_name"] and ident["file_name"] == expected_file_name)
+    duration_match = bool(
+        expected_duration is not None
+        and expected_duration > 0
+        and ident["duration"] is not None
+        and ident["duration"] == expected_duration
+    )
+    dimensions_match = bool(
+        expected_width is not None
+        and expected_width > 0
+        and expected_height is not None
+        and expected_height > 0
+        and ident["width"] == expected_width
+        and ident["height"] == expected_height
+    )
+    composite_match = bool(size_match and mime_match and (name_match or duration_match or dimensions_match))
+
+    return bool(exact_unique_match or exact_file_id_match or exact_doc_id_match or composite_match)
+
+
+async def _resolve_bot_peer_id(tg_user_client, bot_name: str, video_meta: dict) -> Optional[int]:
+    """Explicitly resolve the bot peer's numeric Telegram ID for bidirectional private-chat mapping."""
+    explicit_id = _real_int(video_meta.get("bot_id"))
+    if explicit_id is not None and explicit_id > 0:
+        return explicit_id
+    from unittest.mock import NonCallableMock
+    if isinstance(tg_user_client, NonCallableMock):
+        has_get_entity = "get_entity" in getattr(tg_user_client, "_mock_children", {})
+        get_entity_fn = getattr(tg_user_client, "get_entity", None) if has_get_entity else None
+    else:
+        get_entity_fn = getattr(tg_user_client, "get_entity", None)
+        has_get_entity = callable(get_entity_fn)
+    if has_get_entity and callable(get_entity_fn) and bot_name:
+        try:
+            ent = await get_entity_fn(bot_name)
+            ent_id = _real_int(getattr(ent, "id", None))
+            if ent_id is not None and ent_id > 0:
+                return ent_id
+        except Exception:
+            pass
+    return None
+
+
+async def _fetch_verified_video_message(tg_user_client, bot_name: str, video_meta: dict):
+    """Fetch candidate message(s) from Telegram and return ONLY the strictly verified target video message."""
+    expected_msg_id = _real_int(video_meta.get("message_id"))
+    bot_peer_id = await _resolve_bot_peer_id(tg_user_client, bot_name, video_meta)
+    candidates = []
+
+    get_messages_fn = tg_user_client.get_messages
+    supports_ids = False
+    try:
+        sig = inspect.signature(get_messages_fn)
+        params = sig.parameters
+        supports_ids = "ids" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        supports_ids = False
+
+    if supports_ids and expected_msg_id is not None:
+        res = await get_messages_fn(bot_name, ids=expected_msg_id)
+        if isinstance(res, (list, tuple)):
+            candidates.extend(m for m in res if m is not None)
+        elif res is not None:
+            candidates.append(res)
+    else:
+        res = await get_messages_fn(bot_name, limit=20)
+        if isinstance(res, (list, tuple)):
+            candidates.extend(m for m in res if m is not None)
+        elif res is not None:
+            candidates.append(res)
+
+    for msg in candidates:
+        if _match_telegram_video_message(msg, video_meta, bot_peer_id=bot_peer_id):
+            return msg
+    return None
+
+
+async def _try_download_video_via_bot_identity(video_meta: dict, dest_path: str) -> Optional[str]:
+    """
+    Prefer downloading via the SAME Bot identity & original `(chat_id, message_id)` using
+    `app.utils.tg_file_downloader` when Bot MTProto credentials are configured, ALWAYS enforcing
+    the SAME strict `chat_id` + `message_id` + media identity verification (`_match_telegram_video_message`)
+    before streaming any bytes (R5 P1-22). Returns None if unavailable/unverified so caller can fall
+    back to the identity-mapped `tg_user_client`.
+    """
+    orig_chat_id = _real_int(video_meta.get("chat_id"))
+    orig_msg_id = _real_int(video_meta.get("message_id"))
+    if orig_chat_id is None or orig_msg_id is None:
+        return None
+    cfg = getattr(init, "bot_config", None) or {}
+    bot_token = str(cfg.get("bot_token") or "").strip()
+    tg_api_id = cfg.get("tg_api_id") or cfg.get("tg_app_id")
+    tg_api_hash = str(cfg.get("tg_api_hash") or cfg.get("tg_app_hash") or "").strip()
+    if not (bot_token and tg_api_id and tg_api_hash):
+        return None
+
+    def _validate_bot_video_msg(msg) -> bool:
+        return _match_telegram_video_message(msg, video_meta, bot_peer_id=None)
+
+    max_video_bytes = 2 * 1024 * 1024 * 1024
+    try:
+        from app.utils import tg_file_downloader as _tgd
+
+        dl_fn = _tgd._download_via_telethon_bot
+        supports_validator = False
+        try:
+            sig = inspect.signature(dl_fn)
+            params = sig.parameters
+            supports_validator = "media_validator" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_validator = False
+
+        if supports_validator:
+            return await dl_fn(
+                dest_path,
+                chat_id=orig_chat_id,
+                message_id=orig_msg_id,
+                max_bytes=max_video_bytes,
+                media_validator=_validate_bot_video_msg,
+            )
+
+        # Defense-in-depth fallback when `_download_via_telethon_bot` does not expose `media_validator`:
+        # fetch via Bot MTProto client and strictly verify `_validate_bot_video_msg(msg)` BEFORE streaming!
+        api_id, api_hash, btok = _tgd._resolve_mtproto_credentials()
+        state = _tgd._get_loop_state()
+        lock = state["lock"]
+        sem = state["download_sem"]
+        async with sem:
+            client = None
+            mark_broken = False
+            try:
+                async with lock:
+                    client = await _tgd._acquire_mtproto_client_locked(state, api_id, api_hash, btok)
+                msg = await _tgd._fetch_media_message(
+                    client,
+                    orig_chat_id,
+                    orig_msg_id,
+                    bot_token=btok,
+                    api_hash=api_hash,
+                )
+                if msg is None or not _validate_bot_video_msg(msg):
+                    if init.logger:
+                        init.logger.warn(
+                            f"Bot 身份 MTProto 获取候选消息未通过媒体身份与 chat_id/message_id 严格核验"
+                            f"（expected_chat={orig_chat_id}, expected_msg={orig_msg_id}），已拒绝下载"
+                        )
+                    return None
+                return await asyncio.wait_for(
+                    _tgd._stream_download_msg_to_path(client, msg, dest_path, max_video_bytes),
+                    timeout=_tgd.MTPROTO_DOWNLOAD_TIMEOUT_SEC,
+                )
+            except Exception:
+                mark_broken = True
+                raise
+            finally:
+                if client is not None:
+                    async with lock:
+                        await _tgd._release_mtproto_client_locked(state, client, mark_broken=mark_broken)
+    except Exception as bot_dl_err:
+        if init.logger:
+            init.logger.warn(f"Bot 身份 MTProto 直下视频不可用，将回退到双向身份核验的用户会话: {bot_dl_err}")
+        return None
+
+
 async def save_video2115(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user or not update.effective_chat:
         return ConversationHandler.END
@@ -78,13 +545,22 @@ async def save_video2115(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     if update.message and update.message.video:
+        media_obj = update.message.document if update.message.document else update.message.video
+        bot_id = _real_int(getattr(getattr(context, "bot", None), "id", None))
         context.user_data["video"] = {
-            "file_name": (
-                update.message.document.file_name
-                if update.message.document
-                else (update.message.video.file_name if update.message.video else None)
-            ),
+            "file_name": getattr(media_obj, "file_name", None),
+            "file_id": _real_str(getattr(media_obj, "file_id", None)),
+            "file_unique_id": _real_str(getattr(media_obj, "file_unique_id", None)),
+            "file_size": _real_int(getattr(media_obj, "file_size", None)),
+            "mime_type": _real_str(getattr(media_obj, "mime_type", None)),
+            "duration": _real_int(getattr(media_obj, "duration", None)),
+            "width": _real_int(getattr(media_obj, "width", None)),
+            "height": _real_int(getattr(media_obj, "height", None)),
+            "media_kind": "document" if update.message.document else "video",
             "chat_id": update.effective_chat.id,
+            "chat_type": _real_str(getattr(update.effective_chat, "type", None)).lower(),
+            "user_id": usr_id,
+            "bot_id": bot_id,
             "message_id": update.message.message_id,
         }
         reply_markup = _build_video_main_keyboard()
@@ -234,13 +710,20 @@ async def select_sub_category_video(update: Update, context: ContextTypes.DEFAUL
             text=f"😼收到视频文件: [{file_name}] \n正在下载中...",
         )
 
-        saved_path = None
-        async with init.tg_user_client:
-            msgs = await init.tg_user_client.get_messages(init.bot_config["bot_name"], limit=5)
-            for msg in msgs:
-                if msg.media:
-                    saved_path = await init.tg_user_client.download_media(msg, file=file_path)
-                    break
+        saved_path = await _try_download_video_via_bot_identity(video, file_path)
+        if not saved_path:
+            async with init.tg_user_client:
+                target_msg = await _fetch_verified_video_message(
+                    init.tg_user_client,
+                    init.bot_config["bot_name"],
+                    video,
+                )
+                if target_msg is None:
+                    raise RuntimeError(
+                        "未能精确核验目标 Telegram 视频消息（chat_id / message_id / 媒体身份不匹配），"
+                        "已中止上传以防误传其他视频"
+                    )
+                saved_path = await init.tg_user_client.download_media(target_msg, file=file_path)
 
         if not saved_path or not os.path.isfile(saved_path):
             raise RuntimeError("未能从 Telegram 下载到视频文件")

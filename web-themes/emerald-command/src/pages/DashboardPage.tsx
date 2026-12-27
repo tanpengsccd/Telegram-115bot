@@ -26,10 +26,16 @@ import { toast } from 'sonner'
 import { motion } from 'motion/react'
 import {
   api,
+  clearAccountScopedCaches,
+  getAuthSessionGen,
   getCachedStatus,
-  getCachedTasks,
+  getClientCacheEpoch,
+  getCurrentAccountScope,
+  isKnownAccountScope,
+  resolveAccountScope,
   setCachedStatus,
   setCachedTasks,
+  subscribeClientCacheEpoch,
   type OperationRecord,
   type QrSession,
   type StatusResponse,
@@ -43,10 +49,15 @@ import {
   type TaskFilter,
 } from '@shared/hooks/useUrlRouter'
 import {
+  formatSafeTgState,
+  getPrivacySafeErrorMessage,
+  getPrivacySafeMessage,
   maskAccount,
   maskPath,
   maskText,
   maskUid,
+  readStoredPrivacyMode,
+  toastPrivacyError,
   usePrivacyMode,
 } from '@shared/hooks/usePrivacyMode'
 import { DangerConfirmModal } from '@shared/components/DangerConfirmModal'
@@ -62,7 +73,8 @@ interface Props {
     replace?: boolean,
     taskFilter?: TaskFilter,
   ) => void
-  qrTriggerCount?: number
+  autoOpenQr?: boolean
+  onAutoOpenQrConsumed?: () => void
   docsEnabled?: boolean
 }
 
@@ -197,12 +209,12 @@ function DashboardSkeleton() {
 
 export default function DashboardPage({
   onNavigate,
-  qrTriggerCount = 0,
+  autoOpenQr = false,
+  onAutoOpenQrConsumed,
   docsEnabled,
 }: Props) {
   const { privacyMode } = usePrivacyMode()
   const initialCache = getCachedStatus()
-  const initialTasks = getCachedTasks()
 
   const [data, setData] = useState<StatusResponse | null>(initialCache)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -211,23 +223,39 @@ export default function DashboardPage({
   )
   const [tgStatus, setTgStatus] = useState<TgStatus | undefined>(initialCache?.tg_status)
   const [restartingTg, setRestartingTg] = useState(false)
-  const [taskCounts, setTaskCounts] = useState<TaskCounts>(
-    initialTasks?.counts || { all: 0, run: 0, retry: 0, done: 0, fail: 0 },
-  )
+  const [taskCounts, setTaskCounts] = useState<TaskCounts>({
+    all: 0,
+    run: 0,
+    retry: 0,
+    done: 0,
+    fail: 0,
+  })
   const [loading, setLoading] = useState(!initialCache)
-  const [ops, setOps] = useState<OperationRecord[]>(
-    Array.isArray(initialCache?.recent_operations) ? initialCache!.recent_operations! : [],
-  )
+  // P1-03A: Do not expose stale cached audit stream before live UID confirmation on this mount
+  const [ops, setOps] = useState<OperationRecord[]>([])
   const [opsLoading, setOpsLoading] = useState(false)
 
-  // Request sequence guards prevent stale async overwrite
+  // Request sequence & mount guards prevent unmounted/stale responses from mutating global cacheEpoch
+  const mountedRef = useRef(true)
   const statusSeqRef = useRef(0)
+  const statusInFlightRef = useRef(false)
   const opsSeqRef = useRef(0)
+  const clearOpsSeqRef = useRef(0)
+  const quickSubmitSeqRef = useRef(0)
+  const internalCacheWriteRef = useRef(false)
   const userEditedQuickPathRef = useRef(false)
+  const quickDraftVerRef = useRef(0)
+  // P1-03A: Require live api.status() resolution & UID confirmation on this mount before showing account-scoped data
+  const [statusResolvedThisMount, setStatusResolvedThisMount] = useState(false)
+  const [identityConfirmedThisMount, setIdentityConfirmedThisMount] = useState(false)
+  const identityConfirmedThisMountRef = useRef(false)
+  identityConfirmedThisMountRef.current = identityConfirmedThisMount
+  // P1-03B: Persist last verified UID across A -> unknown -> B transitions so quick-submit state never crosses accounts
+  const lastVerifiedScopeRef = useRef<string>('')
 
-  // Inline Quick Dispatch state
+  // Inline Quick Dispatch state (P1-03A: wait for live UID confirmation on mount before hydrating default_save_path)
   const [quickLinks, setQuickLinks] = useState('')
-  const [quickPath, setQuickPath] = useState(initialCache?.default_save_path || '')
+  const [quickPath, setQuickPath] = useState('')
   const [quickSubmitting, setQuickSubmitting] = useState(false)
 
   // QR modal state (recursive setTimeout + monotonic pollGenRef prevents overlapping polls)
@@ -239,38 +267,130 @@ export default function DashboardPage({
   const pollGenRef = useRef(0)
   const qrDialogRef = useRef<HTMLDivElement | null>(null)
 
-  // Structured confirmations
-  const [confirmClearOps, setConfirmClearOps] = useState(false)
+  // Structured confirmations (P1-03A: bind clear-ops confirm dialog to exact live identity snapshot)
+  type ClearOpsConfirmCtx = {
+    statusSeq: number
+    authGen: number
+    epoch: number
+    scope: string
+  }
+  const [confirmClearOpsCtx, setConfirmClearOpsCtx] = useState<ClearOpsConfirmCtx | null>(null)
+  const confirmClearOpsCtxRef = useRef<ClearOpsConfirmCtx | null>(null)
+  confirmClearOpsCtxRef.current = confirmClearOpsCtx
   const [clearingOps, setClearingOps] = useState(false)
   const [confirmReauth, setConfirmReauth] = useState(false)
+
+  const invalidateClearOpsConfirm = () => {
+    clearOpsSeqRef.current += 1
+    confirmClearOpsCtxRef.current = null
+    setConfirmClearOpsCtx(null)
+    setClearingOps(false)
+  }
+
+  const openClearOpsConfirm = () => {
+    const scope = getCurrentAccountScope()
+    if (
+      loading ||
+      !statusResolvedThisMount ||
+      !identityConfirmedThisMountRef.current ||
+      !isKnownAccountScope(scope)
+    ) {
+      return
+    }
+    const ctx: ClearOpsConfirmCtx = {
+      statusSeq: statusSeqRef.current,
+      authGen: getAuthSessionGen(),
+      epoch: getClientCacheEpoch(),
+      scope,
+    }
+    confirmClearOpsCtxRef.current = ctx
+    setConfirmClearOpsCtx(ctx)
+  }
 
   const goConfigureAppId = () => {
     onNavigate('settings', 'core')
     scrollToSettingAnchor('app-id-115')
   }
 
-  const loadTelemetry = async (force = false) => {
+  const loadTelemetry = async (force = false, retryDepth = 0) => {
+    // P2-03: Shared single-flight guard across RefreshControlBar, LockedControlGuard, error & account cards
+    if (retryDepth === 0 && statusInFlightRef.current) {
+      return
+    }
+    statusInFlightRef.current = true
     const seq = ++statusSeqRef.current
+    // P1-03A: Invalidate any in-flight background ops/tasks refresh, clear-ops modal & quick-submit callbacks
+    opsSeqRef.current += 1
+    setOpsLoading(false)
+    invalidateClearOpsConfirm()
+    quickSubmitSeqRef.current += 1
+    setQuickSubmitting(false)
+    const startEpoch = getClientCacheEpoch()
+    // P1-03A: Revoke live status resolution & quick-dispatch authorization immediately while live status refresh is in-flight
+    identityConfirmedThisMountRef.current = false
+    setIdentityConfirmedThisMount(false)
+    setStatusResolvedThisMount(false)
     setLoading(true)
     setLoadError(null)
     try {
-      const [statusRes, tasksRes] = await Promise.all([
-        api.status(force),
-        api.listTasks('all', 50).catch(() => null),
-      ])
-      if (seq !== statusSeqRef.current) return
+      // P1-03A: Always await live api.status() FIRST (never delay account-switch cleanup behind parallel listTasks!)
+      const statusRes = await api.status(force)
+      if (!mountedRef.current || seq !== statusSeqRef.current) return
+      if (startEpoch !== getClientCacheEpoch()) {
+        if (retryDepth < 1) {
+          void loadTelemetry(force, retryDepth + 1)
+        }
+        return
+      }
 
+      const prev = getCachedStatus()
+      const prevScope = resolveAccountScope(prev)
+      const incomingScope = resolveAccountScope(statusRes)
+      const hasVerifiedScope = isKnownAccountScope(incomingScope)
+      const lastVerified = lastVerifiedScopeRef.current
+      const identityLost = !hasVerifiedScope
+      const accountSwitched = Boolean(
+        hasVerifiedScope && lastVerified && incomingScope !== lastVerified,
+      )
+      const firstVerifiedScope = Boolean(hasVerifiedScope && !lastVerified)
+      if (identityLost || accountSwitched || firstVerifiedScope) {
+        // P1-03A/B: Unconditionally wipe unverified/cross-account quick-submit links, path & edit flag
+        // on identity loss, A -> unknown -> B switch, AND unknown -> first verified UID B!
+        userEditedQuickPathRef.current = false
+        quickDraftVerRef.current += 1
+        setQuickLinks('')
+        setQuickPath(hasVerifiedScope ? statusRes.default_save_path || '' : '')
+      }
+      if (hasVerifiedScope) {
+        lastVerifiedScopeRef.current = incomingScope
+        identityConfirmedThisMountRef.current = true
+        setIdentityConfirmedThisMount(true)
+      } else {
+        identityConfirmedThisMountRef.current = false
+        setIdentityConfirmedThisMount(false)
+      }
+
+      let postStatusEpoch = startEpoch
       if (statusRes.rate_limited) {
-        setRateLimitedNotice(
-          statusRes.error || '115 开放平台触发接口限流，当前保留上次缓存快照，建议稍后再手动刷新。',
+        // P1-03B: Reuse cached account/storage/quota ONLY when incoming & cached snapshots carry the SAME verified UID scope
+        const canReusePrev = Boolean(
+          prev &&
+            incomingScope &&
+            isKnownAccountScope(prevScope) &&
+            incomingScope === prevScope,
         )
-        // Preserve previous cached account/storage/quota if rate-limited response omitted them
-        setData((prev) => {
-          const merged: StatusResponse = prev
+        setRateLimitedNotice(
+          statusRes.error ||
+            (canReusePrev
+              ? '115 开放平台触发接口限流，当前保留上次缓存快照，建议稍后再手动刷新。'
+              : '115 开放平台触发接口限流，暂未获取到完整账号资料，建议稍后再手动刷新。'),
+        )
+        const merged: StatusResponse =
+          canReusePrev && prev
             ? {
                 ...prev,
                 ...statusRes,
-                authorized: statusRes.authorized || prev.authorized,
+                authorized: statusRes.account ? statusRes.authorized : prev.authorized,
                 account: statusRes.account ?? prev.account,
                 quota: statusRes.quota ?? prev.quota,
                 storage: statusRes.storage ?? prev.storage,
@@ -284,17 +404,39 @@ export default function DashboardPage({
                     : prev.recent_operations,
                 cached: true,
               }
-            : statusRes
-          setCachedStatus(merged)
-          return merged
-        })
+            : { ...statusRes, cached: false }
+        let nextEp = -1
+        internalCacheWriteRef.current = true
+        try {
+          nextEp = setCachedStatus(merged, startEpoch)
+        } finally {
+          internalCacheWriteRef.current = false
+        }
+        if (nextEp >= 0) postStatusEpoch = nextEp
+        setData(merged)
+        setStatusResolvedThisMount(true)
       } else {
         setRateLimitedNotice(null)
-        setCachedStatus(statusRes)
+        let nextEp = -1
+        internalCacheWriteRef.current = true
+        try {
+          nextEp = setCachedStatus(statusRes, startEpoch)
+        } finally {
+          internalCacheWriteRef.current = false
+        }
+        if (nextEp >= 0) postStatusEpoch = nextEp
         setData(statusRes)
+        setStatusResolvedThisMount(true)
       }
 
-      if (!userEditedQuickPathRef.current && !quickPath && statusRes.default_save_path) {
+      if (
+        hasVerifiedScope &&
+        !accountSwitched &&
+        !firstVerifiedScope &&
+        !userEditedQuickPathRef.current &&
+        !quickPath &&
+        statusRes.default_save_path
+      ) {
         setQuickPath(statusRes.default_save_path)
       }
       if (statusRes.tg_status) {
@@ -303,50 +445,128 @@ export default function DashboardPage({
         api
           .tgStatus()
           .then((t) => {
-            if (seq === statusSeqRef.current) setTgStatus(t)
+            if (
+              mountedRef.current &&
+              seq === statusSeqRef.current &&
+              postStatusEpoch === getClientCacheEpoch()
+            ) {
+              setTgStatus(t)
+            }
           })
           .catch(() => {})
       }
-      if (Array.isArray(statusRes.recent_operations)) {
+      if (hasVerifiedScope && Array.isArray(statusRes.recent_operations)) {
         setOps(statusRes.recent_operations)
+      } else if (identityLost || accountSwitched || firstVerifiedScope) {
+        // P1-03C: Never retain previous account's audit operations when new account omits optional field
+        setOps([])
       }
-      if (tasksRes) {
-        setCachedTasks(tasksRes)
-        setTaskCounts(tasksRes.counts)
+
+      if (identityLost || accountSwitched || firstVerifiedScope) {
+        setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
+      }
+      if (hasVerifiedScope) {
+        // Fetch tasks strictly bound to the newly verified account & postStatusEpoch
+        api
+          .listTasks('all', 200)
+          .then((freshTasks) => {
+            if (
+              !mountedRef.current ||
+              seq !== statusSeqRef.current ||
+              postStatusEpoch !== getClientCacheEpoch() ||
+              getCurrentAccountScope() !== incomingScope
+            ) {
+              return
+            }
+            setCachedTasks(freshTasks, postStatusEpoch)
+            setTaskCounts(freshTasks.counts)
+          })
+          .catch(() => {})
       }
     } catch (err: any) {
-      if (seq !== statusSeqRef.current) return
+      if (!mountedRef.current || seq !== statusSeqRef.current || startEpoch !== getClientCacheEpoch()) {
+        return
+      }
+      // P1-03A: Keep quick-dispatch locked and hide stale cached profile/storage/quota/task counts/audit stream when status refresh fails
+      identityConfirmedThisMountRef.current = false
+      setIdentityConfirmedThisMount(false)
+      setStatusResolvedThisMount(false)
+      invalidateClearOpsConfirm()
+      quickSubmitSeqRef.current += 1
+      setQuickSubmitting(false)
+      setConfirmReauth(false)
+      setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
+      setOps([])
+      if (!getCachedStatus()) {
+        setData(null)
+      }
       const msg = err?.message || '获取控制台状态失败'
       setLoadError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '获取控制台状态失败')
     } finally {
       if (seq === statusSeqRef.current) {
-        setLoading(false)
+        statusInFlightRef.current = false
+        if (mountedRef.current) {
+          setLoading(false)
+        }
       }
     }
   }
 
   const loadOpsOnly = async () => {
+    // P1-03A: Never fetch or write operations / task counts when current account identity is unverified
+    const startScope = getCurrentAccountScope()
+    if (!identityConfirmedThisMountRef.current || !isKnownAccountScope(startScope)) {
+      return
+    }
     const seq = ++opsSeqRef.current
+    const startStatusSeq = statusSeqRef.current
+    const startAuthGen = getAuthSessionGen()
+    const startEpoch = getClientCacheEpoch()
     setOpsLoading(true)
     try {
       const [opsRes, tasksRes] = await Promise.all([
         api.operations(15),
-        api.listTasks('all', 50).catch(() => null),
+        api.listTasks('all', 200).catch(() => null),
       ])
-      if (seq !== opsSeqRef.current) return
+      if (
+        !mountedRef.current ||
+        seq !== opsSeqRef.current ||
+        startStatusSeq !== statusSeqRef.current ||
+        startAuthGen !== getAuthSessionGen() ||
+        !identityConfirmedThisMountRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        getCurrentAccountScope() !== startScope
+      ) {
+        return
+      }
       const items = opsRes.items || []
       setOps(items)
       const cur = getCachedStatus()
-      if (cur) setCachedStatus({ ...cur, recent_operations: items })
+      if (cur && resolveAccountScope(cur) === startScope) {
+        internalCacheWriteRef.current = true
+        try {
+          setCachedStatus({ ...cur, recent_operations: items }, startEpoch)
+        } finally {
+          internalCacheWriteRef.current = false
+        }
+      }
       if (tasksRes) {
-        setCachedTasks(tasksRes)
+        setCachedTasks(tasksRes, startEpoch)
         setTaskCounts(tasksRes.counts)
       }
     } catch {
       // silent background refresh
     } finally {
-      if (seq === opsSeqRef.current) {
+      if (
+        mountedRef.current &&
+        seq === opsSeqRef.current &&
+        startStatusSeq === statusSeqRef.current &&
+        startAuthGen === getAuthSessionGen() &&
+        identityConfirmedThisMountRef.current &&
+        startEpoch === getClientCacheEpoch() &&
+        getCurrentAccountScope() === startScope
+      ) {
         setOpsLoading(false)
       }
     }
@@ -354,47 +574,129 @@ export default function DashboardPage({
 
   const handleRestartTg = async () => {
     if (restartingTg) return
+    const startEpoch = getClientCacheEpoch()
     setRestartingTg(true)
     try {
       const next = await api.tgRestart()
       setTgStatus(next)
       const cur = getCachedStatus()
-      if (cur) setCachedStatus({ ...cur, tg_status: next })
-      toast.success(`Telegram Bot 热重启已提交（当前状态：${next.state}）`)
+      if (cur) {
+        internalCacheWriteRef.current = true
+        try {
+          setCachedStatus({ ...cur, tg_status: next }, startEpoch)
+        } finally {
+          internalCacheWriteRef.current = false
+        }
+      }
+      toast.success(`Telegram Bot 热重启已提交（当前状态：${formatSafeTgState(next.state)}）`)
     } catch (err: any) {
-      toast.error(err?.message || '热重启 Telegram Bot 失败')
+      toastPrivacyError(err, '热重启 Telegram Bot 失败')
     } finally {
       setRestartingTg(false)
     }
   }
 
   const executeClearOps = async () => {
+    // P1-03A: Strictly verify bound confirmation context BEFORE sending DELETE request
+    const ctx = confirmClearOpsCtxRef.current
+    const isCtxStillValid = () =>
+      Boolean(ctx) &&
+      mountedRef.current &&
+      !loading &&
+      identityConfirmedThisMountRef.current &&
+      ctx!.statusSeq === statusSeqRef.current &&
+      ctx!.authGen === getAuthSessionGen() &&
+      ctx!.epoch === getClientCacheEpoch() &&
+      isKnownAccountScope(ctx!.scope) &&
+      ctx!.scope === getCurrentAccountScope()
+
+    if (!isCtxStillValid() || clearingOps) {
+      invalidateClearOpsConfirm()
+      return
+    }
+    const clearSeq = ++clearOpsSeqRef.current
+    // P2-01: Invalidate any in-flight GET /operations so late responses cannot resurrect cleared rows
+    opsSeqRef.current += 1
+    setOpsLoading(false)
+    const isClearResponseValid = () =>
+      isCtxStillValid() && clearSeq === clearOpsSeqRef.current
     setClearingOps(true)
     try {
       await api.clearOperations()
+      if (!isClearResponseValid()) return
+      // Re-invalidate any concurrent ops poll before writing empty list
+      opsSeqRef.current += 1
+      setOpsLoading(false)
       setOps([])
       const cur = getCachedStatus()
-      if (cur) setCachedStatus({ ...cur, recent_operations: [] })
-      setConfirmClearOps(false)
+      if (cur && resolveAccountScope(cur) === ctx!.scope) {
+        internalCacheWriteRef.current = true
+        try {
+          setCachedStatus({ ...cur, recent_operations: [] }, ctx!.epoch)
+        } finally {
+          internalCacheWriteRef.current = false
+        }
+      }
+      confirmClearOpsCtxRef.current = null
+      setConfirmClearOpsCtx(null)
       toast.success('已清空近期操作审计记录')
     } catch (err: any) {
-      toast.error(err?.message || '清空失败')
+      if (!isClearResponseValid()) return
+      toastPrivacyError(err, '清空失败')
     } finally {
-      setClearingOps(false)
+      if (mountedRef.current && clearSeq === clearOpsSeqRef.current) {
+        setClearingOps(false)
+      }
     }
   }
 
+  const identityVerified =
+    !loading &&
+    statusResolvedThisMount &&
+    identityConfirmedThisMount &&
+    isKnownAccountScope(resolveAccountScope(data))
+  // P1-03A: Never render stale cached account profile, auth badge, storage, quota, reset_packages,
+  // task counts, or audit summaries while refreshing, after 503, on remount before live status, or after switch/revoke
+  const resolvedStatus = statusResolvedThisMount && !loading ? data : null
+  const verifiedData = identityVerified ? data : null
+  const verifiedAccount =
+    verifiedData?.authorized && verifiedData.account ? verifiedData.account : null
+  const visibleStorage = verifiedData?.storage ?? null
+  const visibleQuota = verifiedData?.quota ?? null
+  const visibleTaskCounts: TaskCounts = identityVerified
+    ? taskCounts
+    : { all: 0, run: 0, retry: 0, done: 0, fail: 0 }
+  const visibleOps: OperationRecord[] = identityVerified ? ops : []
+
   const handleQuickSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (quickSubmitting) return
-    if (data && !data.authorized) {
+    if (quickSubmitting || loading) return
+    if (resolvedStatus && !resolvedStatus.authorized) {
       toast.error('请先完成 115 开放平台授权后再投递任务')
+      return
+    }
+    if (!identityVerified || !isKnownAccountScope(getCurrentAccountScope())) {
+      toast.error('当前 115 账号身份尚未确认，请先刷新获取最新账号状态后再投递')
       return
     }
     if (!quickLinks.trim()) {
       toast.error('请先粘贴 magnet / ed2k / 迅雷链接')
       return
     }
+    const submitSeq = ++quickSubmitSeqRef.current
+    const startDraftVer = quickDraftVerRef.current
+    const startStatusSeq = statusSeqRef.current
+    const startAuthGen = getAuthSessionGen()
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
+    const isSubmitStillValid = () =>
+      mountedRef.current &&
+      submitSeq === quickSubmitSeqRef.current &&
+      startStatusSeq === statusSeqRef.current &&
+      identityConfirmedThisMountRef.current &&
+      startAuthGen === getAuthSessionGen() &&
+      startEpoch === getClientCacheEpoch() &&
+      startScope === getCurrentAccountScope()
     setQuickSubmitting(true)
     try {
       const res = await api.submitDownload({
@@ -403,13 +705,26 @@ export default function DashboardPage({
         notify_tg: Boolean(data?.notify_tg_on_web_download),
         remember_path: true,
       })
-      toast.success(`已投递 ${res.accepted_count} 条任务至 ${maskPath(res.target_display_path, privacyMode)}`)
-      setQuickLinks('')
+      // P1-03A/B: Discard late submit toast & side effects after unmount, status refresh/503, logout/relogin, or account switch
+      if (!isSubmitStillValid()) {
+        return
+      }
+      const livePrivacy = readStoredPrivacyMode()
+      toast.success(`已投递 ${res.accepted_count} 条任务至 ${maskPath(res.target_display_path, livePrivacy)}`)
+      // P2-R03: Only clear quickLinks if user has not mutated the draft while submission was in flight
+      if (quickDraftVerRef.current === startDraftVer) {
+        setQuickLinks('')
+      }
       void loadOpsOnly()
     } catch (err: any) {
-      toast.error(err?.message || '快速投递失败')
+      if (!isSubmitStillValid()) {
+        return
+      }
+      toastPrivacyError(err, '快速投递失败')
     } finally {
-      setQuickSubmitting(false)
+      if (mountedRef.current && submitSeq === quickSubmitSeqRef.current) {
+        setQuickSubmitting(false)
+      }
     }
   }
 
@@ -430,6 +745,22 @@ export default function DashboardPage({
         setQrSession(st)
         if (st.status === 'authorized') {
           stopQrPolling()
+          clearAccountScopedCaches()
+          // P1-03B: Immediately clear previous 115 account/quota/storage UI, verified UID & quick-submit inputs
+          lastVerifiedScopeRef.current = ''
+          identityConfirmedThisMountRef.current = false
+          setIdentityConfirmedThisMount(false)
+          setStatusResolvedThisMount(false)
+          invalidateClearOpsConfirm()
+          setConfirmReauth(false)
+          userEditedQuickPathRef.current = false
+          quickDraftVerRef.current += 1
+          setQuickPath('')
+          setQuickLinks('')
+          setData(null)
+          setOps([])
+          setRateLimitedNotice(null)
+          setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
           toast.success('115 开放平台扫码授权成功')
           window.setTimeout(() => {
             setQrOpen(false)
@@ -466,7 +797,7 @@ export default function DashboardPage({
       if (gen !== pollGenRef.current) return
       const msg = err?.message || '生成二维码失败，请检查 115 AppID 配置与网络'
       setQrError(msg)
-      toast.error(msg)
+      toastPrivacyError(err, '生成二维码失败，请检查 115 AppID 配置与网络')
     } finally {
       if (gen === pollGenRef.current) {
         setQrLoading(false)
@@ -475,12 +806,27 @@ export default function DashboardPage({
   }
 
   const requestQrAuth = () => {
-    if (data && !data.authorized && data.can_qr_auth === false) {
+    // P2-07 & P1-03A: Do not launch QR while live status is loading; when unconfirmed (e.g. 503 or post-revoke),
+    // allow neutral confirmation recovery without displaying stale cached account identity
+    if (loading) {
+      toast.info('正在确认 115 授权状态，请稍候再试…')
+      return
+    }
+    if (resolvedStatus && !resolvedStatus.authorized && resolvedStatus.can_qr_auth === false) {
       toast.info('尚未配置 115 AppID，正在前往核心凭证设置…')
       goConfigureAppId()
       return
     }
-    if (data?.authorized) {
+    if (!statusResolvedThisMount) {
+      if (data?.can_qr_auth === false) {
+        toast.info('尚未配置 115 AppID，正在前往核心凭证设置…')
+        goConfigureAppId()
+        return
+      }
+      setConfirmReauth(true)
+      return
+    }
+    if (resolvedStatus?.authorized) {
       setConfirmReauth(true)
     } else {
       void beginQrFlow()
@@ -495,13 +841,20 @@ export default function DashboardPage({
     setQrOpen(false)
   }
 
-  const prevQrTrigger = useRef(qrTriggerCount)
+  // P2-07 & P2-02: Wait for first live status snapshot before consuming autoOpenQr; on cold-start failure allow neutral QR recovery
   useEffect(() => {
-    if (qrTriggerCount > prevQrTrigger.current) {
-      prevQrTrigger.current = qrTriggerCount
-      requestQrAuth()
+    if (!autoOpenQr) return
+    if (loading) return
+    if (!statusResolvedThisMount || !data) {
+      if (loadError) {
+        onAutoOpenQrConsumed?.()
+        requestQrAuth()
+      }
+      return
     }
-  }, [qrTriggerCount])
+    onAutoOpenQrConsumed?.()
+    requestQrAuth()
+  }, [autoOpenQr, statusResolvedThisMount, data, loading, loadError, onAutoOpenQrConsumed])
 
   useOverlayLayer(qrOpen, closeQr, {
     priority: OVERLAY_PRIORITY.MODAL,
@@ -509,69 +862,65 @@ export default function DashboardPage({
   })
 
   useEffect(() => {
-    if (getCachedStatus()) {
-      if (!initialCache?.tg_status) {
-        api.tgStatus().then((t) => setTgStatus(t)).catch(() => {})
+    mountedRef.current = true
+    statusInFlightRef.current = false
+    identityConfirmedThisMountRef.current = false
+    setIdentityConfirmedThisMount(false)
+    setStatusResolvedThisMount(false)
+    // P1-03A: Always confirm current 115 account UID via live api.status() on mount
+    // (never blindly trust cached Account A status or run loadOpsOnly() before UID verification!)
+    void loadTelemetry(false)
+    const unsubscribe = subscribeClientCacheEpoch(({ accountScope }) => {
+      if (!mountedRef.current || internalCacheWriteRef.current) return
+      const curKnown = isKnownAccountScope(accountScope)
+      if (!curKnown || !lastVerifiedScopeRef.current || accountScope !== lastVerifiedScopeRef.current) {
+        statusSeqRef.current += 1
+        statusInFlightRef.current = false
+        opsSeqRef.current += 1
+        quickSubmitSeqRef.current += 1
+        lastVerifiedScopeRef.current = ''
+        identityConfirmedThisMountRef.current = false
+        setIdentityConfirmedThisMount(false)
+        setStatusResolvedThisMount(false)
+        invalidateClearOpsConfirm()
+        setLoading(false)
+        setOpsLoading(false)
+        setQuickSubmitting(false)
+        setConfirmReauth(false)
+        setData(null)
+        setLoadError(null)
+        setRateLimitedNotice(null)
+        userEditedQuickPathRef.current = false
+        quickDraftVerRef.current += 1
+        setQuickLinks('')
+        setQuickPath('')
+        setOps([])
+        setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
       }
-      void loadOpsOnly()
-    } else {
-      void loadTelemetry(false)
+    })
+    return () => {
+      mountedRef.current = false
+      statusSeqRef.current += 1
+      statusInFlightRef.current = false
+      opsSeqRef.current += 1
+      clearOpsSeqRef.current += 1
+      quickSubmitSeqRef.current += 1
+      unsubscribe()
+      stopQrPolling()
     }
-    return () => stopQrPolling()
   }, [])
 
-  // First-load equal-structure skeleton (never falsely reports unauthorized!)
-  if (!data && loading) {
-    return <DashboardSkeleton />
-  }
-
-  // First-load failure card with explicit retry
-  if (!data && !loading && loadError) {
-    return (
-      <div
-        role="alert"
-        className="em-panel rounded-2xl max-w-lg mx-auto my-8 space-y-4 text-center"
-        style={{ borderColor: 'var(--danger-border)' }}
-      >
-        <div
-          className="w-11 h-11 rounded-xl mx-auto flex items-center justify-center"
-          style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)' }}
-        >
-          <AlertTriangle className="w-5 h-5" />
-        </div>
-        <div className="space-y-1.5">
-          <h1 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
-            运行总览加载失败
-          </h1>
-          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-            {privacyMode ? maskText(loadError) : loadError}
-          </p>
-        </div>
-        <div className="flex justify-center">
-          <button
-            type="button"
-            onClick={() => void loadTelemetry(true)}
-            className="em-btn-primary h-9 min-w-[116px] px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1.5"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            立即重试
-          </button>
-        </div>
-      </div>
-    )
-  }
-
   const storagePct =
-    data?.storage && data.storage.total_bytes > 0
-      ? Math.min(100, Math.round((data.storage.used_bytes / data.storage.total_bytes) * 100))
+    visibleStorage && visibleStorage.total_bytes > 0
+      ? Math.min(100, Math.round((visibleStorage.used_bytes / visibleStorage.total_bytes) * 100))
       : 0
 
   const quotaPct =
-    data?.quota && data.quota.total > 0
-      ? Math.min(100, Math.round((data.quota.surplus / data.quota.total) * 100))
+    visibleQuota && visibleQuota.total > 0
+      ? Math.min(100, Math.round((visibleQuota.surplus / visibleQuota.total) * 100))
       : 0
 
-  const flatCategories = (data?.categories || []).flatMap((cat) =>
+  const flatCategories = (verifiedData?.categories || []).flatMap((cat) =>
     (cat.path_map || []).map((pm) => {
       const catLabel = privacyMode ? maskAccount(cat.display_name) : cat.display_name
       const subLabel = privacyMode ? maskAccount(pm.name) : pm.name
@@ -586,8 +935,9 @@ export default function DashboardPage({
   const activeTg = tgStatus || data?.tg_status
   const tgMeta = getTgBadge(activeTg, privacyMode)
   const showTgAlert = activeTg?.state === 'error' || activeTg?.state === 'stopped'
-  const isUnauthorized = Boolean(data && !data.authorized)
-  const canQrAuth = data?.can_qr_auth !== false
+  const isUnauthorized = Boolean(resolvedStatus && !resolvedStatus.authorized)
+  const isAuthorizedPendingProfile = Boolean(resolvedStatus?.authorized && !verifiedAccount)
+  const canQrAuth = (resolvedStatus ?? data)?.can_qr_auth !== false
 
   const qrFrameState: 'loading' | 'ready' | 'error' = qrLoading
     ? 'loading'
@@ -597,6 +947,9 @@ export default function DashboardPage({
     ? 'ready'
     : 'loading'
 
+  const isColdStartLoading = !data && loading
+  const isColdStartError = !data && !loading && Boolean(loadError)
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -604,6 +957,51 @@ export default function DashboardPage({
       transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
       className="space-y-4"
     >
+      {isColdStartLoading ? (
+        <DashboardSkeleton />
+      ) : isColdStartError ? (
+        <div
+          role="alert"
+          className="em-panel rounded-2xl max-w-lg mx-auto my-8 space-y-4 text-center"
+          style={{ borderColor: 'var(--danger-border)' }}
+        >
+          <div
+            className="w-11 h-11 rounded-xl mx-auto flex items-center justify-center"
+            style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)' }}
+          >
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+              运行总览加载失败
+            </h1>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              {getPrivacySafeErrorMessage(loadError, '获取控制台状态失败', privacyMode)}
+            </p>
+          </div>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void loadTelemetry(true)}
+              className="em-btn-primary h-9 min-w-[116px] px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              立即重试
+            </button>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={requestQrAuth}
+              className="em-btn-secondary h-9 min-w-[116px] px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
+            >
+              <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              115 扫码授权
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
       {/* Actionable TG Bot Error/Stopped Alert Banner */}
       {showTgAlert && (
         <div
@@ -623,7 +1021,11 @@ export default function DashboardPage({
               </div>
               {activeTg?.last_error && (
                 <div className="break-all leading-relaxed" style={{ color: 'var(--text-primary)' }}>
-                  {privacyMode ? maskText(activeTg.last_error) : activeTg.last_error}
+                  {getPrivacySafeMessage(
+                    'Telegram Bot 运行异常，请前往核心凭证检查配置或点击热重启。',
+                    activeTg.last_error,
+                    privacyMode,
+                  )}
                 </div>
               )}
             </div>
@@ -658,7 +1060,7 @@ export default function DashboardPage({
       )}
 
       {/* 115 Rate-Limited Preservation Banner */}
-      {rateLimitedNotice && (
+      {resolvedStatus && rateLimitedNotice && (
         <div
           role="status"
           className="rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -671,10 +1073,18 @@ export default function DashboardPage({
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span className="leading-relaxed">
-              {privacyMode ? maskText(rateLimitedNotice) : rateLimitedNotice}
+              {getPrivacySafeMessage(
+                resolvedStatus.cached
+                  ? '115 开放平台触发接口限流，当前保留上次缓存快照，建议稍后再手动刷新。'
+                  : '115 开放平台触发接口限流，暂未获取到完整账号资料，建议稍后再手动刷新。',
+                rateLimitedNotice,
+                privacyMode,
+              )}
             </span>
           </div>
-          <span className="text-xs font-medium shrink-0">已沿用上次缓存</span>
+          <span className="text-xs font-medium shrink-0">
+            {resolvedStatus.cached ? '已沿用上次缓存' : '限流待刷新'}
+          </span>
         </div>
       )}
 
@@ -695,14 +1105,14 @@ export default function DashboardPage({
             <span>115 网盘可用空间</span>
             <HardDrive className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
           </div>
-          {data?.storage ? (
+          {visibleStorage ? (
             <>
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-xl font-bold tracking-tight tabular-nums" style={{ color: 'var(--text-primary)' }}>
-                  {data.storage.remain}
+                  {visibleStorage.remain}
                 </span>
                 <span className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                  {data.storage.used} / {data.storage.total}
+                  {visibleStorage.used} / {visibleStorage.total}
                 </span>
               </div>
               <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-subtle)' }}>
@@ -717,7 +1127,7 @@ export default function DashboardPage({
             </>
           ) : (
             <div className="text-sm font-semibold tabular-nums py-1" style={{ color: 'var(--text-muted)' }}>
-              {loading ? '—' : '暂无容量数据'}
+              {loading ? '正在确认…' : identityVerified ? '暂无容量数据' : '待确认'}
             </div>
           )}
         </div>
@@ -728,14 +1138,14 @@ export default function DashboardPage({
             <span>离线下载配额余量</span>
             <Ticket className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--info)' }} />
           </div>
-          {data?.quota ? (
+          {visibleQuota ? (
             <>
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-xl font-bold tracking-tight tabular-nums" style={{ color: 'var(--accent-ink)' }}>
-                  {data.quota.surplus}
+                  {visibleQuota.surplus}
                 </span>
                 <span className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                  已用 {data.quota.used} / 共 {data.quota.total}
+                  已用 {visibleQuota.used} / 共 {visibleQuota.total}
                 </span>
               </div>
               <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-subtle)' }}>
@@ -750,7 +1160,7 @@ export default function DashboardPage({
             </>
           ) : (
             <div className="text-sm font-semibold tabular-nums py-1" style={{ color: 'var(--text-muted)' }}>
-              {loading ? '—' : '暂无配额数据'}
+              {loading ? '正在确认…' : identityVerified ? '暂无配额数据' : '待确认'}
             </div>
           )}
         </div>
@@ -808,8 +1218,8 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--info-soft)', color: 'var(--info)', border: '1px solid var(--info-border)' }}
               title="筛选进行中的任务"
             >
-              <div className="text-xs font-bold">{taskCounts.run ?? 0}</div>
-              <div className="text-[11px]">进行</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.run ?? 0) : '—'}</div>
+              <div className="text-xs">进行</div>
             </button>
             <button
               type="button"
@@ -818,8 +1228,8 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--warning-soft)', color: 'var(--warning)', border: '1px solid var(--warning-border)' }}
               title="筛选待重试的任务"
             >
-              <div className="text-xs font-bold">{taskCounts.retry ?? 0}</div>
-              <div className="text-[11px]">重试</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.retry ?? 0) : '—'}</div>
+              <div className="text-xs">重试</div>
             </button>
             <button
               type="button"
@@ -828,8 +1238,8 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--success-soft)', color: 'var(--success)', border: '1px solid var(--success-border)' }}
               title="筛选已完成的任务"
             >
-              <div className="text-xs font-bold">{taskCounts.done ?? 0}</div>
-              <div className="text-[11px]">完成</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.done ?? 0) : '—'}</div>
+              <div className="text-xs">完成</div>
             </button>
             <button
               type="button"
@@ -838,8 +1248,8 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)', border: '1px solid var(--danger-border)' }}
               title="直达已失败任务列表 (?tab=tasks&filter=fail)"
             >
-              <div className="text-xs font-bold">{taskCounts.fail ?? 0}</div>
-              <div className="text-[11px]">失败</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.fail ?? 0) : '—'}</div>
+              <div className="text-xs">失败</div>
             </button>
           </div>
         </div>
@@ -849,8 +1259,8 @@ export default function DashboardPage({
       <RefreshControlBar
         storageKey="tg115_refresh_dashboard"
         defaultIntervalSec={0}
-        updatedText={data?.updated_text || data?.server_time}
-        cached={data?.cached}
+        updatedText={resolvedStatus?.updated_text || resolvedStatus?.server_time}
+        cached={resolvedStatus?.cached}
         loading={loading}
         onForceRefresh={() => loadTelemetry(true)}
       />
@@ -875,30 +1285,53 @@ export default function DashboardPage({
           </div>
 
           <LockedControlGuard
-            locked={isUnauthorized}
+            locked={isUnauthorized || !identityVerified}
             reason={
-              canQrAuth
-                ? '115 开放平台尚未授权，快速磁力投递暂不可用；请先完成扫码绑定。'
-                : '尚未配置 115 开放平台 AppID 且未授权，请先前往核心凭证填写 AppID。'
+              isUnauthorized
+                ? canQrAuth
+                  ? '115 开放平台尚未授权，快速磁力投递暂不可用；请先完成扫码绑定。'
+                  : '尚未配置 115 开放平台 AppID 且未授权，请先前往核心凭证填写 AppID。'
+                : '当前 115 账号身份尚未确认（可能处于限流或切换加载中），快速投递已暂锁；请刷新获取最新账号状态后再投递。'
             }
-            actionLabel={canQrAuth ? '115 扫码授权' : '配置 115 AppID'}
-            onAction={canQrAuth ? requestQrAuth : goConfigureAppId}
+            actionLabel={
+              isUnauthorized
+                ? canQrAuth
+                  ? '115 扫码授权'
+                  : '配置 115 AppID'
+                : loading
+                ? '正在确认…'
+                : '刷新账号状态'
+            }
+            actionDisabled={!isUnauthorized && loading}
+            onAction={
+              isUnauthorized
+                ? canQrAuth
+                  ? requestQrAuth
+                  : goConfigureAppId
+                : () => void loadTelemetry(true)
+            }
           >
             <form onSubmit={handleQuickSubmit} className="space-y-3">
               <textarea
                 rows={3}
                 aria-label="快速粘贴下载链接"
-                value={privacyMode ? (quickLinks.trim() ? maskText(quickLinks) : '') : quickLinks}
-                readOnly={privacyMode}
+                value={!identityVerified ? '' : privacyMode ? (quickLinks.trim() ? maskText(quickLinks) : '') : quickLinks}
+                readOnly={privacyMode || quickSubmitting || !identityVerified}
+                disabled={quickSubmitting || !identityVerified}
                 onChange={(e) => {
-                  if (!privacyMode) setQuickLinks(e.target.value)
+                  if (!privacyMode && !quickSubmitting && identityVerified) {
+                    quickDraftVerRef.current += 1
+                    setQuickLinks(e.target.value)
+                  }
                 }}
                 placeholder={
                   privacyMode
                     ? '隐私脱敏模式已开启：链接输入已隐藏并锁定编辑（关闭顶栏隐私开关后可输入）'
+                    : !identityVerified
+                    ? '115 账号身份确认后可输入下载链接…'
                     : '直接粘贴 magnet:? / ed2k:// / thunder:// 链接（支持多行），点击右侧立即投递入队…'
                 }
-                className="em-input p-3 text-base sm:text-xs font-mono leading-relaxed resize-y"
+                className="em-input p-3 text-base sm:text-xs font-mono leading-relaxed resize-y disabled:opacity-65"
               />
 
               <div className="flex flex-wrap items-center gap-2">
@@ -907,25 +1340,29 @@ export default function DashboardPage({
                   <input
                     type="text"
                     aria-label="投递目标路径"
-                    value={privacyMode ? maskPath(quickPath) : quickPath}
-                    readOnly={privacyMode}
+                    value={!identityVerified ? '' : privacyMode ? maskPath(quickPath) : quickPath}
+                    readOnly={privacyMode || quickSubmitting || !identityVerified}
+                    disabled={quickSubmitting || !identityVerified}
                     onChange={(e) => {
-                      if (!privacyMode) {
+                      if (!privacyMode && !quickSubmitting && identityVerified) {
                         userEditedQuickPathRef.current = true
+                        quickDraftVerRef.current += 1
                         setQuickPath(e.target.value)
                       }
                     }}
                     placeholder={
                       privacyMode
                         ? '/•••/•••（隐私脱敏模式已锁定）'
-                        : data?.default_save_path || '/115BotDownload'
+                        : !identityVerified
+                        ? '等待确认当前账号默认目录…'
+                        : verifiedData?.default_save_path || '/115BotDownload'
                     }
-                    className="em-input h-8 px-2.5 text-base sm:text-xs font-mono"
+                    className="em-input h-8 px-2.5 text-base sm:text-xs font-mono disabled:opacity-65"
                   />
                 </div>
                 <button
                   type="submit"
-                  disabled={quickSubmitting || !quickLinks.trim() || privacyMode}
+                  disabled={quickSubmitting || !quickLinks.trim() || privacyMode || !identityVerified}
                   className="em-btn-primary h-8 min-w-[100px] px-4 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   {quickSubmitting ? (
@@ -942,7 +1379,7 @@ export default function DashboardPage({
                 </button>
               </div>
 
-              {flatCategories.length > 0 && (
+              {identityVerified && flatCategories.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   <span className="text-xs" style={{ color: 'var(--text-muted)' }}>快捷目录：</span>
                   {flatCategories.slice(0, 6).map((cat) => {
@@ -951,11 +1388,14 @@ export default function DashboardPage({
                       <button
                         key={cat.key}
                         type="button"
+                        disabled={quickSubmitting || privacyMode || !identityVerified}
                         onClick={() => {
+                          if (quickSubmitting || privacyMode || !identityVerified) return
                           userEditedQuickPathRef.current = true
+                          quickDraftVerRef.current += 1
                           setQuickPath(cat.path)
                         }}
-                        className="h-7 px-2.5 rounded-md text-xs font-medium transition-colors active:scale-[0.97]"
+                        className="h-7 px-2.5 rounded-md text-xs font-medium transition-colors active:scale-[0.97] disabled:opacity-55"
                         style={{
                           backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                           color: active ? 'var(--accent-ink)' : 'var(--text-secondary)',
@@ -990,13 +1430,19 @@ export default function DashboardPage({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                  {data?.authorized && data.account
+                  {verifiedAccount
                     ? privacyMode
-                      ? maskAccount(data.account.user_name)
-                      : data.account.user_name
-                    : '115 开放平台未授权'}
+                      ? maskAccount(verifiedAccount.user_name)
+                      : verifiedAccount.user_name
+                    : isAuthorizedPendingProfile
+                    ? '115 已授权 · 账号资料待刷新'
+                    : isUnauthorized
+                    ? '115 开放平台未授权'
+                    : loading
+                    ? '正在确认 115 账号状态…'
+                    : '115 账号状态待确认'}
                 </h2>
-                {data?.authorized ? (
+                {verifiedAccount || isAuthorizedPendingProfile ? (
                   <span
                     className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
                     style={{
@@ -1008,7 +1454,7 @@ export default function DashboardPage({
                     <CheckCircle2 className="w-3 h-3" />
                     已授权
                   </span>
-                ) : (
+                ) : isUnauthorized ? (
                   <span
                     className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
                     style={{
@@ -1020,27 +1466,31 @@ export default function DashboardPage({
                     <AlertTriangle className="w-3 h-3" />
                     需授权
                   </span>
+                ) : (
+                  <span
+                    className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full shrink-0"
+                    style={{
+                      backgroundColor: 'var(--bg-subtle)',
+                      color: 'var(--text-secondary)',
+                      border: '1px solid var(--border-control)',
+                    }}
+                  >
+                    待确认
+                  </span>
                 )}
               </div>
               <p className="text-xs mt-1 font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
                 {data?.version || 'Telegram-115Bot'} · 默认目录{' '}
-                {data?.default_save_path
+                {!identityVerified
+                  ? '待确认'
+                  : verifiedData?.default_save_path
                   ? privacyMode
-                    ? maskPath(data.default_save_path)
-                    : data.default_save_path
+                    ? maskPath(verifiedData.default_save_path)
+                    : verifiedData.default_save_path
                   : '未设置'}
               </p>
             </div>
-            {data?.authorized || canQrAuth ? (
-              <button
-                type="button"
-                onClick={requestQrAuth}
-                className="em-btn-secondary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0"
-              >
-                <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                {data?.authorized ? '重新扫码' : '扫码授权'}
-              </button>
-            ) : (
+            {isUnauthorized && !canQrAuth ? (
               <button
                 type="button"
                 onClick={goConfigureAppId}
@@ -1049,10 +1499,20 @@ export default function DashboardPage({
                 <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
                 配置 AppID
               </button>
+            ) : (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={requestQrAuth}
+                className="em-btn-secondary h-8 px-3 rounded-lg text-xs inline-flex items-center gap-1.5 shrink-0 disabled:opacity-55"
+              >
+                <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                {verifiedAccount || isAuthorizedPendingProfile ? '重新扫码' : '扫码授权'}
+              </button>
             )}
           </div>
 
-          {data?.authorized && data.account ? (
+          {verifiedAccount ? (
             <div
               className="grid grid-cols-3 gap-2 py-2.5 text-xs tabular-nums"
               style={{
@@ -1063,27 +1523,47 @@ export default function DashboardPage({
               <div>
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>用户 UID</div>
                 <div className="font-mono font-medium mt-0.5 truncate" style={{ color: 'var(--text-primary)' }}>
-                  {String(data.account.user_id ?? '').trim()
+                  {String(verifiedAccount.user_id ?? '').trim()
                     ? privacyMode
-                      ? maskUid(data.account.user_id)
-                      : String(data.account.user_id).trim()
+                      ? maskUid(verifiedAccount.user_id)
+                      : String(verifiedAccount.user_id).trim()
                     : '—'}
                 </div>
               </div>
               <div>
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>会员等级</div>
                 <div className="font-semibold mt-0.5 truncate" style={{ color: 'var(--accent-ink)' }}>
-                  {data.account.vip_level}
+                  {verifiedAccount.vip_level}
                 </div>
               </div>
               <div>
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>到期时间</div>
                 <div className="font-mono mt-0.5 truncate" style={{ color: 'var(--text-primary)' }}>
-                  {data.account.vip_expire}
+                  {verifiedAccount.vip_expire}
                 </div>
               </div>
             </div>
-          ) : (
+          ) : isAuthorizedPendingProfile ? (
+            <div
+              className="rounded-lg px-3.5 py-2.5 space-y-2 text-xs leading-relaxed"
+              style={{
+                backgroundColor: 'var(--info-soft)',
+                border: '1px solid var(--info-border)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <div>115 开放平台已授权，但账号资料因接口限流暂未返回，请稍后手动刷新获取完整信息。</div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void loadTelemetry(true)}
+                className="em-btn-secondary h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-55"
+              >
+                <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} style={{ color: 'var(--accent)' }} />
+                <span>立即刷新资料</span>
+              </button>
+            </div>
+          ) : isUnauthorized ? (
             <div
               className="rounded-lg px-3.5 py-2.5 text-xs leading-relaxed"
               style={{
@@ -1096,11 +1576,35 @@ export default function DashboardPage({
                 ? '115 Token 尚未配置或已失效，请点击右上角「扫码授权」通过手机 115 App 完成绑定。'
                 : '尚未配置 115 开放平台 AppID，请先前往「系统设置 → 核心凭证」填写 AppID，再回来扫码授权。'}
             </div>
+          ) : (
+            <div
+              className="rounded-lg px-3.5 py-2.5 space-y-2 text-xs leading-relaxed"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                border: '1px solid var(--border-control)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <div>
+                {loading
+                  ? '正在向服务端确认当前 115 账号身份、容量与配额，期间已隐藏旧快照以避免跨账号混淆。'
+                  : '尚未确认当前 115 账号状态，可刷新获取最新快照，或点击右上角「扫码授权」恢复授权。'}
+              </div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void loadTelemetry(true)}
+                className="em-btn-secondary h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-55"
+              >
+                <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} style={{ color: 'var(--accent)' }} />
+                <span>{loading ? '确认中…' : '刷新账号状态'}</span>
+              </button>
+            </div>
           )}
 
-          {data?.quota?.reset_packages && data.quota.reset_packages.length > 0 && (
+          {visibleQuota?.reset_packages && visibleQuota.reset_packages.length > 0 && (
             <div className="space-y-1 text-xs tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-              {data.quota.reset_packages.slice(0, 2).map((pkg, idx) => (
+              {visibleQuota.reset_packages.slice(0, 2).map((pkg, idx) => (
                 <div key={idx} className="flex items-center justify-between gap-2">
                   <span className="truncate">{pkg.name}</span>
                   <span className="font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
@@ -1153,14 +1657,14 @@ export default function DashboardPage({
             <History className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             近期操作审计流水
             <span className="text-xs font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              ({ops.length} 条 · Web / API / TG)
+              ({visibleOps.length} 条 · Web / API / TG)
             </span>
           </h2>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => void loadOpsOnly()}
-              disabled={opsLoading}
+              disabled={opsLoading || !identityVerified}
               className="em-btn-secondary h-8 min-w-[82px] px-2.5 rounded-lg text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-55"
             >
               <RefreshCw
@@ -1170,10 +1674,10 @@ export default function DashboardPage({
               />
               <span>{opsLoading ? '刷新中…' : '刷新'}</span>
             </button>
-            {ops.length > 0 && (
+            {visibleOps.length > 0 && (
               <button
                 type="button"
-                onClick={() => setConfirmClearOps(true)}
+                onClick={openClearOpsConfirm}
                 className="em-btn-danger h-8 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5"
               >
                 <Trash2 className="w-3.5 h-3.5 shrink-0" />
@@ -1183,9 +1687,13 @@ export default function DashboardPage({
           </div>
         </div>
 
-        {ops.length === 0 ? (
+        {visibleOps.length === 0 ? (
           <div className="py-10 px-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-            暂无操作记录，投递下载、修改系统配置或清理云端任务后会在此实时沉淀
+            {identityVerified
+              ? '暂无操作记录，投递下载、修改系统配置或清理云端任务后会在此实时沉淀'
+              : loading
+              ? '正在确认当前 115 账号身份，确认后将展示本账号近期操作审计流水'
+              : '尚未确认当前 115 账号身份，刷新确认后将展示本账号近期操作审计流水'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -1199,7 +1707,7 @@ export default function DashboardPage({
                 </tr>
               </thead>
               <tbody>
-                {ops.map((op) => {
+                {visibleOps.map((op) => {
                   const st = getSourceStyle(op.source)
                   return (
                     <tr key={op.id} className="em-row">
@@ -1232,6 +1740,8 @@ export default function DashboardPage({
           </div>
         )}
       </section>
+        </>
+      )}
 
       {/* 115 QR Authorization Modal (Fixed 242x242px 3-State QrSafeFrame, Portaled to body) */}
       {qrOpen &&
@@ -1285,7 +1795,11 @@ export default function DashboardPage({
                   size={208}
                   state={qrFrameState}
                   loadingLabel="正在申请 115 登录二维码…"
-                  errorMessage={qrError || qrSession?.message || '二维码已过期或加载失败'}
+                  errorMessage={getPrivacySafeMessage(
+                    '二维码已过期或加载失败，请重新生成',
+                    qrError || qrSession?.message,
+                    privacyMode,
+                  )}
                   onRetry={() => void beginQrFlow()}
                   retrying={qrLoading}
                 />
@@ -1311,7 +1825,23 @@ export default function DashboardPage({
                         : 'var(--text-secondary)',
                   }}
                 >
-                  {qrError || qrSession?.message || '正在生成二维码…'}
+                  {qrLoading
+                    ? '正在生成二维码…'
+                    : qrFrameState === 'error'
+                    ? getPrivacySafeMessage(
+                        '二维码生成失败或已过期，请重新生成',
+                        qrError || qrSession?.message,
+                        privacyMode,
+                      )
+                    : getPrivacySafeMessage(
+                        qrSession?.status === 'authorized'
+                          ? '扫码授权成功'
+                          : qrSession?.status === 'scanned'
+                          ? '已扫码，请在手机 115 App 确认'
+                          : '请使用手机 115 App 扫一扫确认授权',
+                        qrSession?.message,
+                        privacyMode,
+                      )}
                 </div>
               </div>
             </div>
@@ -1320,27 +1850,31 @@ export default function DashboardPage({
         )}
 
       <DangerConfirmModal
-        open={confirmClearOps}
+        open={Boolean(confirmClearOpsCtx) && identityVerified}
         title="清空近期操作审计记录"
         description="将清空本地 SQLite 中保存的 Web / API / TG 操作审计流水，不影响已下载文件或任务队列。"
         confirmLabel="确认清空记录"
         tone="warning"
         loading={clearingOps}
         onConfirm={executeClearOps}
-        onCancel={() => setConfirmClearOps(false)}
+        onCancel={invalidateClearOpsConfirm}
       />
 
       <DangerConfirmModal
         open={confirmReauth}
         title="重新扫码授权 115 账号"
-        description="当前 115 账号已处于有效授权状态。生成新二维码仅用于切换账号或刷新 Token，未扫码直接关闭不会影响当前会话。"
+        description={
+          verifiedAccount || isAuthorizedPendingProfile
+            ? '当前 115 账号已处于有效授权状态。生成新二维码仅用于切换账号或刷新 Token，未扫码直接关闭不会影响当前会话。'
+            : '当前 115 账号身份尚未确认。生成新二维码可用于恢复授权或切换账号，未扫码直接关闭不会影响现有会话。'
+        }
         targetLabel={
-          data?.account
-            ? `${privacyMode ? maskAccount(data.account.user_name) : data.account.user_name} (UID: ${
-                String(data.account.user_id ?? '').trim()
+          verifiedAccount
+            ? `${privacyMode ? maskAccount(verifiedAccount.user_name) : verifiedAccount.user_name} (UID: ${
+                String(verifiedAccount.user_id ?? '').trim()
                   ? privacyMode
-                    ? maskUid(data.account.user_id)
-                    : String(data.account.user_id).trim()
+                    ? maskUid(verifiedAccount.user_id)
+                    : String(verifiedAccount.user_id).trim()
                   : '—'
               })`
             : undefined

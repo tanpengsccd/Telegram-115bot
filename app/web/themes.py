@@ -1249,20 +1249,25 @@ def install_theme_from_zip_bytes(
                 target_dir = os.path.join(installed_root, resolved_id)
                 backup_dir = os.path.join(installed_root, f".backup_{resolved_id}_{token}")
                 moved_backup = False
+                swap_succeeded = False
                 try:
                     if os.path.exists(target_dir):
                         os.rename(target_dir, backup_dir)
                         moved_backup = True
                     os.rename(real_staging, target_dir)
+                    swap_succeeded = True
                 except Exception:
                     if moved_backup and os.path.exists(backup_dir) and not os.path.exists(target_dir):
                         try:
                             os.rename(backup_dir, target_dir)
-                        except Exception:
-                            pass
+                        except Exception as rb_err:
+                            if init.logger:
+                                init.logger.error(
+                                    f"皮肤 {resolved_id} 安装失败且回滚旧版本失败，已保留备份目录供手动恢复 ({backup_dir}): {rb_err}"
+                                )
                     raise
                 finally:
-                    if moved_backup and os.path.exists(backup_dir):
+                    if swap_succeeded and moved_backup and os.path.exists(backup_dir):
                         shutil.rmtree(backup_dir, ignore_errors=True)
 
                 _, effective_id, _, _ = resolve_effective_theme_info()

@@ -2,6 +2,7 @@
 """View builders for the persistent bottom panel, status, task queue, retry settings, and 115 cloud manager."""
 
 import html
+import threading
 import time
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -25,12 +26,17 @@ from app.handlers.menu_state import (
     _fmt_duration,
     _fmt_ts,
     _fmt_wait,
+    _get_tg_cloud_account_scope,
+    _get_tg_cloud_account_snapshot,
+    _issue_cloud_action_nonce,
     _lookup_cloud_cache_entry,
     _make_cloud_hash_prefix,
     _mh_attr,
+    _norm_cloud_task_id,
     _norm_queue_filter,
     _store_cloud_cache_entries,
     get_chat_panel_state,
+    invalidate_all_tg_cloud_caches,
 )
 from app.utils.sqlitelib import SqlLiteLib
 from app.utils.task_tracker import (
@@ -331,22 +337,169 @@ def _get_local_batch_db_stats() -> Dict[str, int]:
     return stats
 
 
+_cloud_page_fetch_tls = threading.local()
+
+
+def _reset_last_cloud_page_account_switched() -> None:
+    _cloud_page_fetch_tls.account_switched = False
+    _cloud_page_fetch_tls.last_error = ""
+
+
+def _was_last_cloud_page_account_switched() -> bool:
+    return bool(getattr(_cloud_page_fetch_tls, "account_switched", False))
+
+
+def _get_last_cloud_page_error() -> str:
+    return str(getattr(_cloud_page_fetch_tls, "last_error", "") or "").strip()
+
+
+def _extract_cloud_page_explicit_error(page_data: Dict) -> Optional[str]:
+    """
+    R8 P1-07: Detect explicit upstream error flags on a single cloud task page payload so an error
+    page (e.g. `ok=False`, `state=False/0`, non-zero `errno`/`errcode`/`code`, non-empty `error`/`err`,
+    or `complete=False`/`truncated=True`) is NEVER rendered or cached as a valid or empty task list!
+    """
+    if page_data.get("ok") is False:
+        return str(page_data.get("error") or page_data.get("message") or page_data.get("errmsg") or "upstream_error").strip()
+    if "state" in page_data and page_data.get("state") is not None:
+        st = page_data.get("state")
+        if st is False or (type(st) is int and st == 0) or (
+            isinstance(st, str) and st.strip().lower() in ("false", "0")
+        ):
+            return str(page_data.get("error") or page_data.get("message") or page_data.get("errmsg") or "upstream_state_false").strip()
+    for code_key in ("errno", "errcode", "code"):
+        if code_key in page_data and page_data.get(code_key) is not None and page_data.get(code_key) != "":
+            raw_c = page_data.get(code_key)
+            if isinstance(raw_c, bool):
+                return f"invalid_{code_key}"
+            if type(raw_c) is int:
+                if raw_c != 0:
+                    msg = str(page_data.get("error") or page_data.get("message") or page_data.get("errmsg") or "").strip()
+                    return msg or f"{code_key}={raw_c}"
+            elif isinstance(raw_c, str):
+                sc = raw_c.strip()
+                if sc != "0":
+                    msg = str(page_data.get("error") or page_data.get("message") or page_data.get("errmsg") or "").strip()
+                    return msg or f"{code_key}={sc}"
+            else:
+                return f"invalid_{code_key}"
+    for err_key in ("error", "err", "errmsg"):
+        if err_key in page_data:
+            ev = page_data.get(err_key)
+            if ev is not None and ev is not False and str(ev).strip() != "":
+                return str(ev).strip()
+    if page_data.get("complete") is False or page_data.get("truncated") is True:
+        return str(page_data.get("error") or "incomplete_cloud_page").strip()
+    return None
+
+
+def _parse_strict_page_int(raw: object, *, min_value: int = 0) -> Tuple[Optional[int], bool]:
+    """Parse strict integer pagination metadata (rejects bool/float/NaN/non-digit/below min_value)."""
+    if raw is None or isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, int):
+        return (raw, True) if raw >= min_value else (None, False)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isdigit():
+            val = int(s)
+            return (val, True) if val >= min_value else (None, False)
+    return None, False
+
+
+def _validate_single_page_cloud_tasks(tasks: object) -> bool:
+    """
+    Validate every element of a single cloud task page (R7 P1-07):
+    - `tasks` must be a list where EVERY element is a `dict` (prevents AttributeError on `null`);
+    - Every task must pass `OpenAPI_115._offline_task_unique_id` (blocks `task_id=0`,
+      `info_hash="-1"`, `info_hash=[]`, or all-empty identity from leaking into display lists).
+    """
+    if not isinstance(tasks, list):
+        return False
+    from app.core.open_115 import OpenAPI_115
+
+    for item in tasks:
+        if not isinstance(item, dict):
+            return False
+        if OpenAPI_115._offline_task_unique_id(item) is None:
+            return False
+    return True
+
+
 def _fetch_cloud_tasks_page(page: int = 1) -> Tuple[Optional[List[Dict]], int, int]:
-    """Fetch a single page of 115 official cloud offline tasks."""
+    """
+    Fetch a single page of 115 official cloud offline tasks with strict account-scope, explicit
+    upstream error, pagination, and per-item identity validation (R8 P1-07 + R4-P1-01):
+    - Captures active `(client, account_fp, token_version, account_scope)` before call and re-verifies after;
+    - Any mid-flight account switch or `account_switched=True` sets TLS flag and returns `None`;
+    - Rejects explicit upstream error flags (`ok=False`, `state=False/0`, non-zero `errno`/`code`,
+      non-empty `error`, `complete=False`, `truncated=True`) BEFORE inspecting `tasks`;
+    - Rejects malformed `tasks`, non-dict (`null`) entries, invalid task identities (`task_id=0`),
+      or invalid pagination metadata (`count="bad"`, `page_count=0`, or missing pagination on non-empty page).
+    """
     from app.core.open_115 import RateLimitAPIError
 
-    if init.openapi_115 is None:
+    _cloud_page_fetch_tls.account_switched = False
+    _cloud_page_fetch_tls.last_error = ""
+    req_client, req_fp, req_ver, req_scope = _get_tg_cloud_account_snapshot()
+    if req_client is None or req_scope is None:
         return None, 0, 1
     try:
-        page_data = init.openapi_115.get_offline_tasks_by_page(page=page)
+        page_data = req_client.get_offline_tasks_by_page(page=page)
+        # Re-verify account & token version BEFORE trusting ANY response bytes!
+        cur_client, cur_fp, cur_ver, cur_scope = _get_tg_cloud_account_snapshot()
+        if (
+            cur_client is not req_client
+            or cur_fp != req_fp
+            or cur_ver != req_ver
+            or cur_scope != req_scope
+        ):
+            _cloud_page_fetch_tls.account_switched = True
+            return None, 0, 1
         if isinstance(page_data, dict):
-            tasks = page_data.get("tasks") or []
-            total = int(page_data.get("count", len(tasks)) or 0)
-            page_count = max(1, int(page_data.get("page_count", 1) or 1))
+            if page_data.get("account_switched") is True:
+                _cloud_page_fetch_tls.account_switched = True
+                return None, 0, 1
+            explicit_err = _extract_cloud_page_explicit_error(page_data)
+            if explicit_err is not None:
+                _cloud_page_fetch_tls.last_error = explicit_err
+                return None, 0, 1
+            tasks = page_data.get("tasks")
+            if not _validate_single_page_cloud_tasks(tasks):
+                _cloud_page_fetch_tls.last_error = "invalid_task_item"
+                return None, 0, 1
+            has_count = "count" in page_data
+            has_page_count = "page_count" in page_data
+            if not has_count and not has_page_count and len(tasks) > 0:
+                _cloud_page_fetch_tls.last_error = "missing_pagination_metadata"
+                return None, 0, 1
+            if has_count:
+                total, ok_c = _parse_strict_page_int(page_data.get("count"), min_value=0)
+                if not ok_c or total is None or total < len(tasks):
+                    _cloud_page_fetch_tls.last_error = "invalid_count"
+                    return None, 0, 1
+            else:
+                total = len(tasks)
+            if has_page_count:
+                # R13 P1-02: Unify empty-list contract with Core — `page_count=0, count=0, tasks=[]` is a valid empty list!
+                raw_pc, ok_pc = _parse_strict_page_int(page_data.get("page_count"), min_value=0)
+                if not ok_pc or raw_pc is None:
+                    _cloud_page_fetch_tls.last_error = "invalid_page_count"
+                    return None, 0, 1
+                if raw_pc == 0:
+                    if len(tasks) > 0 or total > 0:
+                        _cloud_page_fetch_tls.last_error = "invalid_page_count"
+                        return None, 0, 1
+                    page_count = 1
+                else:
+                    page_count = raw_pc
+            else:
+                page_count = 1
             return tasks, total, page_count
     except RateLimitAPIError:
         raise
     except Exception as e:
+        _cloud_page_fetch_tls.last_error = str(e)
         init.logger.warn(f"查询115云端离线任务第{page}页异常: {e}")
     return None, 0, 1
 
@@ -359,13 +512,15 @@ def _load_queue_groups(limit: int = 200) -> List[Dict]:
             rows = sqlite.query_all(
                 """
                 SELECT g.group_id, g.folder_name, g.save_path, g.total_count, g.created_at,
+                       g.status AS group_status,
                        SUM(CASE WHEN i.status = 'success' THEN 1 ELSE 0 END) AS s_cnt,
                        SUM(CASE WHEN i.status = 'failed' THEN 1 ELSE 0 END) AS f_cnt,
                        SUM(CASE WHEN i.status = 'dead' THEN 1 ELSE 0 END) AS d_cnt,
                        SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS p_cnt,
+                       SUM(CASE WHEN i.status = 'path_unconfirmed' THEN 1 ELSE 0 END) AS u_cnt,
                        COUNT(i.id) AS item_cnt,
                        MAX(COALESCE(i.retry_count, 0)) AS max_rc,
-                       MAX(CASE WHEN i.status IN ('failed', 'dead', 'pending') THEN COALESCE(i.retry_count, 0) END) AS max_rc_unfinished,
+                       MAX(CASE WHEN i.status IN ('failed', 'dead', 'pending', 'path_unconfirmed') THEN COALESCE(i.retry_count, 0) END) AS max_rc_unfinished,
                        MIN(CASE WHEN i.status = 'failed' THEN i.next_retry_at END) AS next_at,
                        MAX(CASE WHEN i.status = 'failed' THEN i.current_wait END) AS cur_wait,
                        SUM(CASE WHEN LOWER(i.magnet) LIKE 'magnet:%' THEN 1 ELSE 0 END) AS k_magnet,
@@ -387,15 +542,27 @@ def _load_queue_groups(limit: int = 200) -> List[Dict]:
             f_cnt = int(row.get("f_cnt") or 0)
             d_cnt = int(row.get("d_cnt") or 0)
             p_cnt = int(row.get("p_cnt") or 0)
+            u_cnt = int(row.get("u_cnt") or 0)
             item_cnt = int(row.get("item_cnt") or 0)
-            if f_cnt:
+            group_status = str(row.get("group_status") or "").strip()
+            total_val = max(int(row.get("total_count") or 0), item_cnt) or 1
+            is_path_unconfirmed = (u_cnt > 0 or group_status == "path_unconfirmed")
+            if is_path_unconfirmed:
+                # R5-P2-01: 路径待确认隔离态严禁归入 done 或显示「全部完成」!
+                category = "fail"
+                stage_override = "目标目录待确认"
+            elif f_cnt:
                 category = "retry"
-            elif p_cnt:
+                stage_override = ""
+            elif p_cnt or (item_cnt == 0 and group_status == "pending"):
                 category = "run"
+                stage_override = ""
             elif d_cnt:
                 category = "fail"
+                stage_override = ""
             else:
                 category = "done"
+                stage_override = ""
             rc = row.get("max_rc_unfinished")
             if rc is None:
                 rc = row.get("max_rc") or 0
@@ -417,11 +584,14 @@ def _load_queue_groups(limit: int = 200) -> List[Dict]:
                 "group_id": row.get("group_id"),
                 "display_name": display_name,
                 "category": category,
+                "stage_override": stage_override,
+                "group_status": group_status,
                 "s": s_cnt,
                 "f": f_cnt,
                 "d": d_cnt,
                 "p": p_cnt,
-                "total": max(int(row.get("total_count") or 0), item_cnt) or 1,
+                "u": u_cnt if u_cnt > 0 else (total_val if group_status == "path_unconfirmed" else 0),
+                "total": total_val,
                 "attempt": int(rc) + 1,
                 "next_at": row.get("next_at"),
                 "cur_wait": row.get("cur_wait"),
@@ -460,7 +630,10 @@ def build_tasks_view(filter_key: str = "all") -> Tuple[str, InlineKeyboardMarkup
     for g in groups:
         cat = g["category"]
         mode = "failed" if cat in ("retry", "fail") else "all"
-        label = f"{_QUEUE_ICONS[cat]} {g['display_name'][:20]} ({g['s']}/{g['total']}·第{g['attempt']}次)"
+        if g.get("stage_override"):
+            label = f"⚠️ {g['display_name'][:18]} ({g['stage_override']})"
+        else:
+            label = f"{_QUEUE_ICONS[cat]} {g['display_name'][:20]} ({g['s']}/{g['total']}·第{g['attempt']}次)"
         priority = {"run": 0, "retry": 1}.get(cat, 2)
         entries.append((cat, priority, label, f"panel:bd:{g['group_id']}:1:{mode}:{fk}"))
     for t in mem_unlinked_finished:
@@ -591,16 +764,31 @@ def build_batch_group_detail_view(
     summary = summarize_group_items(items)
     display_name = get_group_display_name(group_info, items)
 
-    mode = "failed" if mode == "failed" else "all"
-    filtered = [it for it in items if it.get("status") in ("failed", "dead", "pending")] if mode == "failed" else items
-    unfinished_cnt = summary["failed"] + summary["dead"] + summary["pending"]
+    # R6 R5-P2-01: 任务组隔离态优先于子项统计（即便 0 条子项写入也绝不误报「全部完成」!）
+    group_status = str(group_info.get("status") or "").strip()
+    raw_u_cnt = int(summary.get("path_unconfirmed") or 0)
+    is_path_unconfirmed = (group_status == "path_unconfirmed" or raw_u_cnt > 0)
+    effective_u_cnt = raw_u_cnt if raw_u_cnt > 0 else (max(int(group_info.get("total_count") or 0), 1) if is_path_unconfirmed else 0)
+    effective_category = "fail" if is_path_unconfirmed else summary["category"]
 
-    badge = {
-        "run": "⏳ 进行中",
-        "retry": "🔁 待自动重试",
-        "done": "✅ 全部完成",
-        "fail": "☠️ 已失败",
-    }[summary["category"]]
+    mode = "failed" if mode == "failed" else "all"
+    filtered = (
+        [it for it in items if it.get("status") in ("failed", "dead", "pending", "path_unconfirmed")]
+        if mode == "failed"
+        else items
+    )
+    unfinished_cnt = summary["failed"] + summary["dead"] + summary["pending"] + effective_u_cnt
+
+    badge = (
+        "⚠️ 目标目录待确认"
+        if is_path_unconfirmed
+        else {
+            "run": "⏳ 进行中",
+            "retry": "🔁 待自动重试",
+            "done": "✅ 全部完成",
+            "fail": "☠️ 已失败",
+        }[effective_category]
+    )
     full_path = get_group_actual_path(group_info)
     cap_label = format_retry_cap_label()
     now_ts = int(time.time())
@@ -610,6 +798,7 @@ def build_batch_group_detail_view(
         f"• 状态：{badge}｜添加时间：<code>{_fmt_ts(group_info.get('created_at'))}</code>",
         f"• 统计：成功 <b>{summary['success']}</b>｜待重试 <b>{summary['failed']}</b>｜已失败 <b>{summary['dead']}</b>"
         + (f"｜进行中 <b>{summary['pending']}</b>" if summary["pending"] else "")
+        + (f"｜待确认 <b>{effective_u_cnt}</b>" if effective_u_cnt else "")
         + f"｜共 <b>{len(items) or group_info.get('total_count', 0)}</b>",
     ]
     if full_path:
@@ -626,6 +815,8 @@ def build_batch_group_detail_view(
                 header_lines.append(f"• ⏱ 本轮等待：{_fmt_wait(summary['current_wait'])}（每次翻倍，最长 {cap_label}）")
         else:
             header_lines.append("• ⏸ 自动重试：<b>已关闭</b>（可在面板第 2 页开启，或点击下方「🔄 立即重试」手动执行）")
+    elif summary.get("path_unconfirmed") or str(group_info.get("status") or "").strip() == "path_unconfirmed":
+        header_lines.append("• ⚠️ 目标目录待确认：回退目录持久化未完成，已暂停自动与手动重试以防投递错误目录")
     elif summary["dead"]:
         header_lines.append(f"• ⛔ 等待时间已达上限（{cap_label}）仍未完成，已标记失败")
     elif summary["pending"]:
@@ -649,6 +840,8 @@ def build_batch_group_detail_view(
         elif ist == "failed":
             wait_hint = f"，本轮等待 {_fmt_wait(it.get('current_wait'))}" if it.get("current_wait") and it.get("last_retry_at") else ""
             all_detail_lines.append(f"{idx}. 🔁 {safe_name}（第 {attempt_no} 次尝试{wait_hint}）")
+        elif ist == "path_unconfirmed":
+            all_detail_lines.append(f"{idx}. ⚠️ {safe_name}（目标目录待确认）")
         elif ist == "dead":
             all_detail_lines.append(f"{idx}. ☠️ {safe_name}（第 {attempt_no} 次尝试后失败）")
         else:
@@ -815,34 +1008,66 @@ def build_task_detail_view(task_id: str, page: int = 1, mode: str = "all") -> Tu
 
 
 def build_cloud_tasks_view(chat_id: int, page: int = 1) -> Tuple[str, InlineKeyboardMarkup]:
-    """Build 115 Official Cloud Offline Task Manager view with collapsible list, per-item delete & bulk clear."""
-    from app.core.open_115 import RateLimitAPIError
+    """Build 115 Official Cloud Offline Task Manager view with account-bound cache, collapsible list & safe actions."""
+    from app.core.open_115 import OpenAPI_115, RateLimitAPIError
 
     page = max(1, int(page or 1))
     fetch_cloud_fn = _mh_attr("_fetch_cloud_tasks_page", _fetch_cloud_tasks_page)
+    state = get_chat_panel_state(chat_id)
+    view_client, view_fp, view_ver, view_scope = _get_tg_cloud_account_snapshot()
+    view_snapshot = (view_client, view_fp, view_ver, view_scope)
+    _reset_last_cloud_page_account_switched()
     rate_limit_err = None
     try:
         tasks, total_count, page_count = fetch_cloud_fn(page=page)
     except RateLimitAPIError as e:
         tasks, total_count, page_count = None, 0, 1
         rate_limit_err = str(e)
-    state = get_chat_panel_state(chat_id)
+
+    def _build_switched_cloud_view() -> Tuple[str, InlineKeyboardMarkup]:
+        invalidate_all_tg_cloud_caches()
+        sw_lines = [
+            f"<b>☁️ 115 官方磁力任务列表管理（第 {page}/1 页）</b>",
+            "",
+            "⚠️ 账号已切换，请刷新云端任务列表。",
+        ]
+        sw_markup = InlineKeyboardMarkup([[styled_button("🔄 刷新列表", callback_data=f"panel:cloud_edit:{page}")]])
+        return "\n".join(sw_lines), sw_markup
+
+    # R7 R4-P1-01 + R6-P0-01: 渲染与写入 TG 缓存前核验账号指纹与版本，切号立即清空旧缓存且绝不渲染旧数据！
+    post_client, post_fp, post_ver, post_scope = _get_tg_cloud_account_snapshot()
+    switched = _was_last_cloud_page_account_switched() or (
+        view_scope is not None
+        and (post_client is not view_client or post_fp != view_fp or post_ver != view_ver or post_scope != view_scope)
+    )
+    if switched:
+        return _build_switched_cloud_view()
+
     cache_entries: List[Tuple[str, Dict]] = []
     manage_buttons_data: List[Tuple[int, str]] = []
 
     header_lines = [f"<b>☁️ 115 官方磁力任务列表管理（第 {page}/{page_count} 页）</b>", ""]
 
-    if tasks is None:
+    if tasks is None or not _validate_single_page_cloud_tasks(tasks):
+        last_err = _get_last_cloud_page_error()
         if rate_limit_err:
             header_lines.append(f"⚠️ {html.escape(rate_limit_err)}")
+        elif tasks is not None:
+            header_lines.append("⚠️ 云端离线任务列表包含损坏或非法身份条目，已拒绝展示，请稍后刷新重试。")
+        elif last_err:
+            header_lines.append(f"⚠️ 获取 115 云端离线任务失败（上游返回错误：{html.escape(last_err[:120])}），请稍后刷新重试。")
         else:
             header_lines.append("⚠️ 无法获取 115 云端离线任务（可能未授权或网络异常，请检查 /auth）。")
         markup = InlineKeyboardMarkup([[styled_button("🔄 重试", callback_data=f"panel:cloud_edit:{page}")]])
         return "\n".join(header_lines), markup
 
-    running = [t for t in tasks if t.get("status") in (0, 1)]
-    finished = [t for t in tasks if t.get("status") == 2]
-    failed = [t for t in tasks if t.get("status") == -1]
+    # R6 P1-06: 统一复用核心终态函数，冲突态 (2/15%, 1/100%) 计入进行中而非已完成
+    finished = [t for t in tasks if OpenAPI_115._is_offline_task_completed(t)]
+    failed = [t for t in tasks if OpenAPI_115._is_offline_task_failed(t)]
+    running = [
+        t for t in tasks
+        if not OpenAPI_115._is_offline_task_completed(t) and not OpenAPI_115._is_offline_task_failed(t)
+    ]
     header_lines.append(
         f"• 云端总任务：<b>{total_count}</b> 条｜本页 {len(tasks)} 条（进行中 <b>{len(running)}</b>｜已完成 <b>{len(finished)}</b>｜失败 <b>{len(failed)}</b>）"
     )
@@ -866,6 +1091,8 @@ def build_cloud_tasks_view(chat_id: int, page: int = 1) -> Tuple[str, InlineKeyb
                     {
                         "idx": idx,
                         "info_hash": raw_hash,
+                        "task_id": _norm_cloud_task_id(t),
+                        "wp_path_id": OpenAPI_115._extract_task_wp_path_id(t),
                         "name": name,
                         "status": t.get("status"),
                         "percentDone": t.get("percentDone", 0),
@@ -875,7 +1102,35 @@ def build_cloud_tasks_view(chat_id: int, page: int = 1) -> Tuple[str, InlineKeyb
                 ))
             manage_buttons_data.append((idx, hash_prefix))
 
-    _store_cloud_cache_entries(state, page, cache_entries)
+    store_fn = _mh_attr("_store_cloud_cache_entries", _store_cloud_cache_entries)
+    try:
+        stored_ok = store_fn(
+            state,
+            page,
+            cache_entries,
+            account_scope=view_scope,
+            account_fp=view_fp,
+            token_version=view_ver,
+            client_id=id(view_client) if view_client is not None else None,
+        )
+    except TypeError:
+        stored_ok = store_fn(state, page, cache_entries, account_scope=view_scope)
+    if stored_ok is False:
+        return _build_switched_cloud_view()
+
+    # R6-P0-01: 为所有清空云端记录按钮签发与当前账号快照绑定的服务端一次性随机 nonce！
+    nonce_clear_0 = _issue_cloud_action_nonce(
+        state, action="cloud_clear", page=page, flag=0, expected_snapshot=view_snapshot
+    )
+    nonce_clear_2 = _issue_cloud_action_nonce(
+        state, action="cloud_clear", page=page, flag=2, expected_snapshot=view_snapshot
+    )
+    nonce_clear_ask_1 = _issue_cloud_action_nonce(
+        state, action="cloud_clear_ask", page=page, flag=1, expected_snapshot=view_snapshot
+    )
+    if not (nonce_clear_0 and nonce_clear_2 and nonce_clear_ask_1):
+        return _build_switched_cloud_view()
+
     lines = list(header_lines)
     lines.append("")
 
@@ -917,13 +1172,23 @@ def build_cloud_tasks_view(chat_id: int, page: int = 1) -> Tuple[str, InlineKeyb
     keyboard.append(nav_row)
 
     keyboard.append([
-        styled_button("🧹 清空已完成", callback_data=f"panel:cloud_clear:0:{page}"),
-        styled_button("🗑 清空失败任务", style=BTN_DANGER, callback_data=f"panel:cloud_clear:2:{page}"),
+        styled_button("🧹 清空已完成", callback_data=f"panel:cloud_clear:0:{page}:{nonce_clear_0}"),
+        styled_button("🗑 清空失败任务", style=BTN_DANGER, callback_data=f"panel:cloud_clear:2:{page}:{nonce_clear_2}"),
     ])
     keyboard.append([
-        styled_button("⚠️ 清空全部记录", style=BTN_DANGER, callback_data=f"panel:cloud_clear_ask:1:{page}"),
+        styled_button("⚠️ 清空全部记录", style=BTN_DANGER, callback_data=f"panel:cloud_clear_ask:1:{page}:{nonce_clear_ask_1}"),
         styled_button("📥 返回任务队列", callback_data="panel:tasks_inline"),
     ])
+
+    # Final snapshot check right before returning rendered text (blocks end-of-render account switch!)
+    end_client, end_fp, end_ver, end_scope = _get_tg_cloud_account_snapshot()
+    if (
+        end_client is not view_client
+        or end_fp != view_fp
+        or end_ver != view_ver
+        or end_scope != view_scope
+    ):
+        return _build_switched_cloud_view()
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
 
@@ -933,32 +1198,91 @@ def build_cloud_item_view(
     idx_str: str,
     hash_prefix: str = "",
 ) -> Tuple[str, InlineKeyboardMarkup]:
-    """Build single 115 cloud task detail + hash-bound delete options."""
+    """Build single 115 cloud task detail + one-time nonce-bound delete options (R6-P0-01)."""
     state = get_chat_panel_state(chat_id)
     page = max(1, int(page or 1))
+    item_client, item_fp, item_ver, item_scope = _get_tg_cloud_account_snapshot()
+    item_snapshot = (item_client, item_fp, item_ver, item_scope)
     item = None
     if hash_prefix:
         item = _lookup_cloud_cache_entry(state, page, hash_prefix)
     else:
-        with _CLOUD_CACHE_LOCK:
-            cache = state.get("cloud_cache") or {}
-            for cached in reversed(list(cache.values())):
-                if isinstance(cached, dict) and cached.get("page") == page and str(cached.get("idx")) == str(idx_str):
-                    item = dict(cached)
-                    break
+        if item_scope is not None:
+            with _CLOUD_CACHE_LOCK:
+                cache = state.get("cloud_cache") or {}
+                if state.get("cloud_cache_scope") != item_scope:
+                    if isinstance(cache, dict):
+                        cache.clear()
+                    nonces = state.get("cloud_action_nonces")
+                    if isinstance(nonces, dict):
+                        nonces.clear()
+                    state["cloud_cache_scope"] = None
+                else:
+                    for cached in reversed(list(cache.values())):
+                        if (
+                            isinstance(cached, dict)
+                            and cached.get("account_scope") == item_scope
+                            and ("account_fp" not in cached or cached.get("account_fp") == item_fp)
+                            and ("token_version" not in cached or cached.get("token_version") == item_ver)
+                            and cached.get("page") == page
+                            and str(cached.get("idx")) == str(idx_str)
+                        ):
+                            item = dict(cached)
+                            break
 
-    if not item or not item.get("info_hash"):
+    if not item or not item.get("info_hash") or item_client is None or item_scope is None:
         return (
-            "⚠️ 该云端任务缓存已刷新或与当前页不匹配，请先返回列表刷新后重试。",
+            "⚠️ 该云端任务缓存已刷新、账号已切换或与当前页不匹配，请先返回列表刷新后重试。",
             InlineKeyboardMarkup([[styled_button("⬅️ 返回云端列表", callback_data=f"panel:cloud_edit:{page}")]]),
         )
 
     icon, status_text = _cloud_status_icon(item.get("status"), item.get("percentDone"))
-    name = html.escape(str(item.get("name") or "未命名任务"))
+    raw_name = str(item.get("name") or "未命名任务")
+    name = html.escape(raw_name)
     raw_hash = str(item.get("info_hash") or "").strip()
+    raw_tid = str(item.get("task_id") or "").strip()
+    raw_wp = str(item.get("wp_path_id") or "").strip()
+    raw_url = str(item.get("url") or "").strip()
     hp = _make_cloud_hash_prefix(raw_hash)
     info_hash = html.escape(raw_hash)
-    url_preview = html.escape(str(item.get("url") or "")[:120])
+    url_preview = html.escape(raw_url[:120])
+
+    nonce_keep = _issue_cloud_action_nonce(
+        state,
+        action="cloud_del",
+        page=page,
+        info_hash=raw_hash,
+        task_id=raw_tid,
+        wp_path_id=raw_wp,
+        name=raw_name,
+        url=raw_url,
+        delete_source=False,
+        expected_snapshot=item_snapshot,
+    )
+    nonce_del_src = _issue_cloud_action_nonce(
+        state,
+        action="cloud_del",
+        page=page,
+        info_hash=raw_hash,
+        task_id=raw_tid,
+        wp_path_id=raw_wp,
+        name=raw_name,
+        url=raw_url,
+        delete_source=True,
+        expected_snapshot=item_snapshot,
+    )
+    if not (nonce_keep and nonce_del_src):
+        invalidate_all_tg_cloud_caches()
+        return (
+            "⚠️ 账号已切换，请刷新云端任务列表。",
+            InlineKeyboardMarkup([[styled_button("🔄 刷新列表", callback_data=f"panel:cloud_edit:{page}")]]),
+        )
+
+    def _del_cb(del_flag: str, nonce: str) -> str:
+        full = f"panel:cloud_del:{page}:{idx_str}:{hp}:{del_flag}:{nonce}"
+        if len(full.encode("utf-8")) <= 64:
+            return full
+        return f"panel:cloud_del:n:{nonce}"
 
     text = (
         f"<b>☁️ 115 云端任务详情 #{html.escape(str(idx_str))}</b>\n\n"
@@ -969,8 +1293,8 @@ def build_cloud_item_view(
         + "\n请选择要执行的操作："
     )
     markup = InlineKeyboardMarkup([
-        [styled_button("🗑 仅移除任务记录（保留已下文件）", style=BTN_DANGER, callback_data=f"panel:cloud_del:{page}:{idx_str}:{hp}:0")],
-        [styled_button("⚠️ 删除任务并同时删除源文件", style=BTN_DANGER, callback_data=f"panel:cloud_del:{page}:{idx_str}:{hp}:1")],
+        [styled_button("🗑 仅移除任务记录（保留已下文件）", style=BTN_DANGER, callback_data=_del_cb("0", nonce_keep))],
+        [styled_button("⚠️ 删除任务并同时删除源文件", style=BTN_DANGER, callback_data=_del_cb("1", nonce_del_src))],
         [styled_button("⬅️ 返回云端列表", callback_data=f"panel:cloud_edit:{page}")],
     ])
     return text, markup

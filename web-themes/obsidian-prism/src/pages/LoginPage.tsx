@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { Lock, User, Eye, EyeOff, Loader2, ArrowRight } from 'lucide-react'
 import { motion } from 'motion/react'
 import { api, type ThemeMode } from '@shared/api/client'
+import { getPrivacySafeErrorMessage, usePrivacyMode } from '@shared/hooks/usePrivacyMode'
 import { PrismBrandMark } from '../components/PrismBrandMark'
 import { ColorModeToggle } from '../components/ColorModeToggle'
 
@@ -12,6 +13,7 @@ interface Props {
 }
 
 export default function LoginPage({ onSuccess, colorMode, onColorModeChange }: Props) {
+  const { privacyMode } = usePrivacyMode()
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
   const [showPwd, setShowPwd] = useState(false)
@@ -147,7 +149,7 @@ export default function LoginPage({ onSuccess, colorMode, onColorModeChange }: P
                     color: 'var(--danger)',
                   }}
                 >
-                  {error}
+                  {getPrivacySafeErrorMessage(error, '登录失败，请检查账号或凭据后重试', privacyMode)}
                 </div>
               )}
 

@@ -169,14 +169,55 @@ def test_zero_config_setup_wizard_and_full_visual_config():
         assert disk_cfg2["retry_max_wait_hours"] == 96
         assert disk_cfg2["category_folder"][0]["path_map"][0]["path"] == "/115/TV/US"
 
-        # 6. Export full versioned config.yaml
+        # 6. Export versioned config.yaml: strips plaintext secrets by default while preserving non-sensitive settings,
+        #    and re-importing the redacted export preserves live online credentials!
+        orig_bot_token = disk_cfg2["bot_token"]
+        orig_api_key = disk_cfg2["web"]["api_key"]
+        orig_pwd_hash = disk_cfg2["web"]["password_hash"]
+        orig_sess_secret = disk_cfg2["web"]["session_secret"]
+        orig_mcp_token = disk_cfg2["mcp"]["token"]
+
         r_exp = client.get("/api/v1/config/export")
         assert r_exp.status_code == 200
         exported = yaml.safe_load(r_exp.text)
         assert exported["config_version"] == CONFIG_VERSION
         assert exported["db_schema_version"] == DB_SCHEMA_VERSION
-        assert exported["bot_token"] == "123456:FAKE_TOKEN_VALUE"
-        assert exported["web"]["password_hash"].startswith("pbkdf2_sha256$")
+        # Non-sensitive fields preserved intact
+        assert exported["tg_enabled"] is False
+        assert exported["auto_retry_enabled"] is True
+        assert exported["retry_max_wait_hours"] == 96
+        assert exported["default_save_path"] == "/115/Default"
+        assert exported["category_folder"][0]["path_map"][0]["path"] == "/115/TV/US"
+        assert exported["web"]["username"] == "myadmin"
+        # Plaintext secrets stripped from default export
+        assert "bot_token" not in exported
+        assert "api_key" not in (exported.get("web") or {})
+        assert "password_hash" not in (exported.get("web") or {})
+        assert "session_secret" not in (exported.get("web") or {})
+        assert "token" not in (exported.get("mcp") or {})
+        for secret_val in (orig_bot_token, orig_api_key, orig_pwd_hash, orig_sess_secret, orig_mcp_token):
+            if secret_val:
+                assert secret_val not in r_exp.text
+
+        # Re-importing the redacted export updates non-sensitive fields while preserving online credentials
+        reimport_doc = dict(exported)
+        reimport_doc["retry_max_wait_hours"] = 48
+        reimport_yaml = yaml.safe_dump(reimport_doc, allow_unicode=True)
+        csrf_hdr = {"X-Requested-With": "XMLHttpRequest"}
+        with patch("app.core.tg_bot_manager.tg_bot_manager.sync_with_config", return_value={"state": "disabled", "running": False}):
+            r_reimp = client.post(
+                "/api/v1/config/import",
+                files={"file": ("redacted_export.yaml", reimport_yaml.encode("utf-8"), "application/x-yaml")},
+                headers=csrf_hdr,
+            )
+            assert r_reimp.status_code == 200
+        disk_after_reimp = yaml.safe_load(open(init.CONFIG_FILE, "r", encoding="utf-8"))
+        assert disk_after_reimp["retry_max_wait_hours"] == 48
+        assert disk_after_reimp["bot_token"] == orig_bot_token
+        assert disk_after_reimp["web"]["api_key"] == orig_api_key
+        assert disk_after_reimp["web"]["password_hash"] == orig_pwd_hash
+        assert disk_after_reimp["web"]["session_secret"] == orig_sess_secret
+        assert disk_after_reimp["mcp"]["token"] == orig_mcp_token
 
         # 7. Import legacy v1 config.yaml (with old bote_name typo) -> auto-migrates to v2 & backs up old file inside CONFIG dir (0o600)
         legacy_v1_yaml = yaml.safe_dump(
@@ -195,7 +236,6 @@ def test_zero_config_setup_wizard_and_full_visual_config():
             },
             allow_unicode=True,
         )
-        csrf_hdr = {"X-Requested-With": "XMLHttpRequest"}
         with patch("app.core.tg_bot_manager.tg_bot_manager.sync_with_config", return_value={"state": "running", "running": True}):
             r_imp = client.post(
                 "/api/v1/config/import",
