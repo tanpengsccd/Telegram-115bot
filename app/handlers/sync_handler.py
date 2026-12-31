@@ -27,6 +27,11 @@ import init
 from app.core import open_115_files as _open_115_files_mod
 from app.core.open_115 import RateLimitAPIError
 from app.handlers.download_helpers import STRM_TREE_LOCK_MANAGER
+from app.utils.strm_path import (
+    safe_path_component,
+    safe_relative_path,
+    write_strm_atomically,
+)
 from app.utils.tg_ui import BTN_DANGER, styled_button
 
 filterwarnings(action="ignore", message=r".*CallbackQueryHandler", category=PTBUserWarning)
@@ -538,19 +543,20 @@ def _stage_and_swap_strm_files(
                 if rel_file.is_absolute() or ".." in rel_file.parts or not rel_file.name:
                     raise ValueError(f"远端文件清单包含非法或路径穿越条目: {raw_file!r}，已中止同步且未修改本地目录")
 
-                target_parent = (stage_dir_resolved / rel_file.parent).resolve()
+                safe_rel_parent = safe_relative_path(rel_file.parent)
+                target_parent = (stage_dir_resolved / safe_rel_parent).resolve()
                 if not target_parent.is_relative_to(stage_dir_resolved):
                     raise ValueError(f"远端文件清单包含越界子目录: {raw_file!r}，已中止同步且未修改本地目录")
 
                 stem = Path(rel_file.name).stem
                 if not stem or stem in (".", ".."):
                     raise ValueError(f"远端文件清单包含无效文件名: {raw_file!r}，已中止同步且未修改本地目录")
-                strm_name = stem + ".strm"
+                strm_name = safe_path_component(stem, suffix=".strm")
                 strm_file = (target_parent / strm_name).resolve()
                 if not strm_file.is_relative_to(stage_dir_resolved):
                     raise ValueError(f"目标 .strm 路径越界: {raw_file!r}，已中止同步且未修改本地目录")
 
-                final_strm_file = (sync_path / rel_file.parent / strm_name).resolve()
+                final_strm_file = (sync_path / safe_rel_parent / strm_name).resolve()
                 if not final_strm_file.is_relative_to(sync_path) or not final_strm_file.is_relative_to(strm_root_resolved):
                     raise ValueError(f"最终 .strm 路径越界: {raw_file!r}，已中止同步且未修改本地目录")
 
@@ -565,9 +571,7 @@ def _stage_and_swap_strm_files(
                         "已中止同步且未修改本地目录"
                     )
 
-                target_parent.mkdir(parents=True, exist_ok=True)
-                with open(strm_file, "w", encoding="utf-8") as f:
-                    f.write(str(video_path))
+                write_strm_atomically(strm_file, str(video_path))
                 seen_strm_targets[strm_file] = raw_file
                 created_count += 1
                 init.logger.info(f"成功创建 strm 文件: {final_strm_file}")

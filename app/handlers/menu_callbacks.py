@@ -494,14 +494,39 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await edit_html_fn(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 
-        if action.startswith("panel:tq_clear:"):
-            fk = _norm_queue_filter(action.split(":")[2] if len(action.split(":")) > 2 else "")
+        if action.startswith("panel:tq_clear_ask:") or action.startswith("panel:tq_clear:"):
+            parts = action.split(":")
+            fk = _norm_queue_filter(parts[2] if len(parts) > 2 else "")
+            if fk not in ("done", "fail"):
+                text, markup = await asyncio.to_thread(_mh_attr("build_tasks_view", build_tasks_view), "all", 1)
+                await edit_html_fn(query, text, markup, bot=context.bot, chat_id=chat_id)
+                return
+            from app.handlers.menu_views import build_clear_queue_confirm_view
+            confirm_text, confirm_markup = await asyncio.to_thread(
+                _mh_attr("build_clear_queue_confirm_view", build_clear_queue_confirm_view),
+                fk,
+            )
+            await edit_html_fn(query, confirm_text, confirm_markup, bot=context.bot, chat_id=chat_id)
+            return
+
+        if action.startswith("panel:tq_clear_confirm:"):
+            parts = action.split(":")
+            fk = _norm_queue_filter(parts[2] if len(parts) > 2 else "")
+            if fk not in ("done", "fail"):
+                text, markup = await asyncio.to_thread(_mh_attr("build_tasks_view", build_tasks_view), "all", 1)
+                await edit_html_fn(query, text, markup, bot=context.bot, chat_id=chat_id)
+                return
             removed = await asyncio.to_thread(_mh_attr("clear_queue_groups", clear_queue_groups), fk)
-            text, markup = await asyncio.to_thread(_mh_attr("build_tasks_view", build_tasks_view), fk)
             label = "已完成" if fk == "done" else "已失败"
+            try:
+                from app.utils.operation_log import record_operation
+                record_operation("TG", "清空任务记录", f"清空全部 {removed} 个{label}任务组记录（仅本地）")
+            except Exception:
+                pass
+            text, markup = await asyncio.to_thread(_mh_attr("build_tasks_view", build_tasks_view), fk, 1)
             await edit_html_fn(
                 query,
-                f"🗑 已清空 {removed} 条{label}任务记录（不影响网盘文件）。\n\n" + text,
+                f"🗑 已清空全部 {removed} 个{label}任务组记录（不影响 115 网盘文件）。\n\n" + text,
                 markup,
                 bot=context.bot,
                 chat_id=chat_id,
@@ -509,8 +534,10 @@ async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TY
             return
 
         if action.startswith("panel:tq:"):
-            fk = action.split(":")[2] if len(action.split(":")) > 2 else "all"
-            text, markup = await asyncio.to_thread(_mh_attr("build_tasks_view", build_tasks_view), fk)
+            parts = action.split(":")
+            fk = parts[2] if len(parts) > 2 else "all"
+            page_num = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
+            text, markup = await asyncio.to_thread(_mh_attr("build_tasks_view", build_tasks_view), fk, page_num)
             await edit_html_fn(query, text, markup, bot=context.bot, chat_id=chat_id)
             return
 

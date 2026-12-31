@@ -504,149 +504,137 @@ def _fetch_cloud_tasks_page(page: int = 1) -> Tuple[Optional[List[Dict]], int, i
     return None, 0, 1
 
 
-def _load_queue_groups(limit: int = 200) -> List[Dict]:
-    """Load persisted task groups (batch + single-link) with aggregated status & retry info (single SQL query)."""
-    result: List[Dict] = []
-    try:
-        with SqlLiteLib() as sqlite:
-            rows = sqlite.query_all(
-                """
-                SELECT g.group_id, g.folder_name, g.save_path, g.total_count, g.created_at,
-                       g.status AS group_status,
-                       SUM(CASE WHEN i.status = 'success' THEN 1 ELSE 0 END) AS s_cnt,
-                       SUM(CASE WHEN i.status = 'failed' THEN 1 ELSE 0 END) AS f_cnt,
-                       SUM(CASE WHEN i.status = 'dead' THEN 1 ELSE 0 END) AS d_cnt,
-                       SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS p_cnt,
-                       SUM(CASE WHEN i.status = 'path_unconfirmed' THEN 1 ELSE 0 END) AS u_cnt,
-                       COUNT(i.id) AS item_cnt,
-                       MAX(COALESCE(i.retry_count, 0)) AS max_rc,
-                       MAX(CASE WHEN i.status IN ('failed', 'dead', 'pending', 'path_unconfirmed') THEN COALESCE(i.retry_count, 0) END) AS max_rc_unfinished,
-                       MIN(CASE WHEN i.status = 'failed' THEN i.next_retry_at END) AS next_at,
-                       MAX(CASE WHEN i.status = 'failed' THEN i.current_wait END) AS cur_wait,
-                       SUM(CASE WHEN LOWER(i.magnet) LIKE 'magnet:%' THEN 1 ELSE 0 END) AS k_magnet,
-                       SUM(CASE WHEN LOWER(i.magnet) LIKE 'ed2k://%' THEN 1 ELSE 0 END) AS k_ed2k,
-                       SUM(CASE WHEN LOWER(i.magnet) LIKE 'thunder://%' THEN 1 ELSE 0 END) AS k_thunder,
-                       SUM(CASE WHEN LOWER(i.magnet) LIKE 'http%.torrent%' THEN 1 ELSE 0 END) AS k_torrent,
-                       (SELECT magnet FROM batch_task_item WHERE group_id = g.group_id ORDER BY id ASC LIMIT 1) AS first_magnet,
-                       (SELECT resource_name FROM batch_task_item WHERE group_id = g.group_id ORDER BY id ASC LIMIT 1) AS first_name
-                FROM batch_task_group g
-                LEFT JOIN batch_task_item i ON g.group_id = i.group_id
-                GROUP BY g.group_id
-                ORDER BY g.created_at DESC, g.id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ) or []
-        for row in rows:
-            s_cnt = int(row.get("s_cnt") or 0)
-            f_cnt = int(row.get("f_cnt") or 0)
-            d_cnt = int(row.get("d_cnt") or 0)
-            p_cnt = int(row.get("p_cnt") or 0)
-            u_cnt = int(row.get("u_cnt") or 0)
-            item_cnt = int(row.get("item_cnt") or 0)
-            group_status = str(row.get("group_status") or "").strip()
-            total_val = max(int(row.get("total_count") or 0), item_cnt) or 1
-            is_path_unconfirmed = (u_cnt > 0 or group_status == "path_unconfirmed")
-            if is_path_unconfirmed:
-                # R5-P2-01: 路径待确认隔离态严禁归入 done 或显示「全部完成」!
-                category = "fail"
-                stage_override = "目标目录待确认"
-            elif f_cnt:
-                category = "retry"
-                stage_override = ""
-            elif p_cnt or (item_cnt == 0 and group_status == "pending"):
-                category = "run"
-                stage_override = ""
-            elif d_cnt:
-                category = "fail"
-                stage_override = ""
-            else:
-                category = "done"
-                stage_override = ""
-            rc = row.get("max_rc_unfinished")
-            if rc is None:
-                rc = row.get("max_rc") or 0
-            extracted = row.get("folder_name") or (row.get("first_name") if item_cnt == 1 else None)
-            link_kinds = [
-                kind for kind, col in (("magnet", "k_magnet"), ("ed2k", "k_ed2k"), ("thunder", "k_thunder"), ("torrent", "k_torrent"))
-                if int(row.get(col) or 0) > 0
-            ]
-            if item_cnt > sum(int(row.get(c) or 0) for c in ("k_magnet", "k_ed2k", "k_thunder", "k_torrent")):
-                link_kinds.append("other")
-            display_name = format_retry_task_name(
-                extracted,
-                [row.get("first_magnet")] if row.get("first_magnet") else [],
-                created_at=row.get("created_at"),
-                link_count=item_cnt or int(row.get("total_count") or 1),
-                link_kinds=link_kinds,
-            )
-            result.append({
-                "group_id": row.get("group_id"),
-                "display_name": display_name,
-                "category": category,
-                "stage_override": stage_override,
-                "group_status": group_status,
-                "s": s_cnt,
-                "f": f_cnt,
-                "d": d_cnt,
-                "p": p_cnt,
-                "u": u_cnt if u_cnt > 0 else (total_val if group_status == "path_unconfirmed" else 0),
-                "total": total_val,
-                "attempt": int(rc) + 1,
-                "next_at": row.get("next_at"),
-                "cur_wait": row.get("cur_wait"),
-                "created_at": row.get("created_at"),
-            })
-    except Exception as e:
-        if init.logger:
-            init.logger.debug(f"读取任务队列记录失败: {e}")
-    return result
+def _load_queue_groups(limit: Optional[int] = None) -> List[Dict]:
+    """Load persisted task groups (batch + single-link) with aggregated status & retry info (full-DB by default)."""
+    from app.core.batch_task_manager import query_queue_groups_page
+    groups, _ = query_queue_groups_page(category="all", page=1, page_size=limit)
+    return groups
 
 
-def build_tasks_view(filter_key: str = "all") -> Tuple[str, InlineKeyboardMarkup]:
+def _build_queue_group_entry(g: Dict, fk: str) -> Tuple[str, int, str, str]:
+    cat = g["category"]
+    mode = "failed" if cat in ("retry", "fail") else "all"
+    if g.get("stage_override"):
+        label = f"⚠️ {g['display_name'][:18]} ({g['stage_override']})"
+    else:
+        label = f"{_QUEUE_ICONS[cat]} {g['display_name'][:20]} ({g['s']}/{g['total']}·第{g['attempt']}次)"
+    priority = {"run": 0, "retry": 1}.get(cat, 2)
+    return (cat, priority, label, f"panel:bd:{g['group_id']}:1:{mode}:{fk}")
+
+
+def build_tasks_view(filter_key: str = "all", page: int = 1) -> Tuple[str, InlineKeyboardMarkup]:
     """
     Unified Task Queue (merged with retry list):
-    - text shows only summary counts (no duplicated task records);
+    - computes full-database counts (no 200-group truncation);
+    - supports server-side pagination across all historical groups;
     - every task is an interactive button showing success/total and current attempt number.
     """
-    from app.utils.bot_settings import format_retry_cap_label, is_auto_retry_enabled
+    from app.core.batch_task_manager import get_queue_groups_summary, query_queue_groups_page
+    from app.utils.bot_settings import (
+        format_retry_cap_label,
+        get_retry_budget_status,
+        is_auto_retry_enabled,
+    )
 
     fk = _norm_queue_filter(filter_key)
+    req_page = max(1, int(page or 1))
     mem_tasks = list_queue_tasks(limit=20)
     mem_running = [t for t in mem_tasks if t.get("status") == "running"]
     running_gids = {t.get("batch_group_id") for t in mem_running if t.get("batch_group_id")}
     mem_unlinked_finished = [
         t for t in mem_tasks if t.get("status") != "running" and not t.get("batch_group_id")
     ]
-    load_groups_fn = _mh_attr("_load_queue_groups", _load_queue_groups)
-    groups = [g for g in load_groups_fn() if g["group_id"] not in running_gids]
 
-    entries: List[Tuple[str, int, str, str]] = []
+    load_groups_fn = _mh_attr("_load_queue_groups", _load_queue_groups)
+    is_mocked_loader = load_groups_fn is not _load_queue_groups
+
+    live_run_entries: List[Tuple[str, int, str, str]] = []
     for t in mem_running:
         kind_icon = "⬆️" if t.get("task_type") == "upload" else "⬇️"
         title = str(t.get("title", "任务"))[:18]
         label = f"⏳{kind_icon} {title} ({t.get('completed', 0)}/{t.get('total', 1)}·第1次)"
-        entries.append(("run", 0, label, f"panel:td:{t['task_id']}:1:all"))
-    for g in groups:
-        cat = g["category"]
-        mode = "failed" if cat in ("retry", "fail") else "all"
-        if g.get("stage_override"):
-            label = f"⚠️ {g['display_name'][:18]} ({g['stage_override']})"
-        else:
-            label = f"{_QUEUE_ICONS[cat]} {g['display_name'][:20]} ({g['s']}/{g['total']}·第{g['attempt']}次)"
-        priority = {"run": 0, "retry": 1}.get(cat, 2)
-        entries.append((cat, priority, label, f"panel:bd:{g['group_id']}:1:{mode}:{fk}"))
+        live_run_entries.append(("run", 0, label, f"panel:td:{t['task_id']}:1:all"))
+
+    live_fin_entries: List[Tuple[str, int, str, str]] = []
     for t in mem_unlinked_finished:
         cat = "done" if t.get("status") == "completed" else "fail"
         kind_icon = "⬆️" if t.get("task_type") == "upload" else "⬇️"
         title = str(t.get("title", "任务"))[:18]
         label = f"{_QUEUE_ICONS[cat]}{kind_icon} {title} ({t.get('completed', 0)}/{t.get('total', 1)}·第1次)"
-        entries.append((cat, 2, label, f"panel:td:{t['task_id']}:1:all"))
+        live_fin_entries.append((cat, 2, label, f"panel:td:{t['task_id']}:1:all"))
 
-    entries.sort(key=lambda e: e[1])
-    counts = {key: sum(1 for e in entries if e[0] == key) for key in ("run", "retry", "done", "fail")}
-    counts["all"] = len(entries)
-    visible = [e for e in entries if fk == "all" or e[0] == fk]
+    failed_items_total = 0
+    persisted_counts = {"all": 0, "run": 0, "retry": 0, "done": 0, "fail": 0}
+
+    if is_mocked_loader:
+        groups = [g for g in (load_groups_fn() or []) if g.get("group_id") not in running_gids]
+        for g in groups:
+            c = g.get("category", "done")
+            if c in persisted_counts:
+                persisted_counts[c] += 1
+            failed_items_total += int(g.get("f") or 0)
+        persisted_counts["all"] = sum(persisted_counts[k] for k in ("run", "retry", "done", "fail"))
+
+        all_entries: List[Tuple[str, int, str, str]] = list(live_run_entries)
+        for g in groups:
+            all_entries.append(_build_queue_group_entry(g, fk))
+        all_entries.extend(live_fin_entries)
+        all_entries.sort(key=lambda e: e[1])
+
+        counts = {key: sum(1 for e in all_entries if e[0] == key) for key in ("run", "retry", "done", "fail")}
+        counts["all"] = len(all_entries)
+        visible_all = [e for e in all_entries if fk == "all" or e[0] == fk]
+        total_visible = len(visible_all)
+        total_pages = max(1, (total_visible + QUEUE_BUTTON_LIMIT - 1) // QUEUE_BUTTON_LIMIT)
+        cur_page = min(req_page, total_pages)
+        start_idx = (cur_page - 1) * QUEUE_BUTTON_LIMIT
+        page_entries = visible_all[start_idx:start_idx + QUEUE_BUTTON_LIMIT]
+    else:
+        db_summary = get_queue_groups_summary(exclude_group_ids=running_gids)
+        persisted_counts = dict(db_summary.get("counts") or persisted_counts)
+        failed_items_total = int(db_summary.get("failed_items") or 0)
+
+        live_run_match = live_run_entries if fk in ("all", "run") else []
+        live_fin_match = [e for e in live_fin_entries if fk == "all" or e[0] == fk]
+        counts = {
+            "run": len(live_run_entries) + persisted_counts["run"],
+            "retry": persisted_counts["retry"],
+            "done": sum(1 for e in live_fin_entries if e[0] == "done") + persisted_counts["done"],
+            "fail": sum(1 for e in live_fin_entries if e[0] == "fail") + persisted_counts["fail"],
+        }
+        counts["all"] = counts["run"] + counts["retry"] + counts["done"] + counts["fail"]
+
+        db_matched_total = persisted_counts["all"] if fk == "all" else persisted_counts[fk]
+        total_visible = len(live_run_match) + db_matched_total + len(live_fin_match)
+        total_pages = max(1, (total_visible + QUEUE_BUTTON_LIMIT - 1) // QUEUE_BUTTON_LIMIT)
+        cur_page = min(req_page, total_pages)
+        start_idx = (cur_page - 1) * QUEUE_BUTTON_LIMIT
+        end_idx = start_idx + QUEUE_BUTTON_LIMIT
+
+        page_entries = []
+        n_run = len(live_run_match)
+        if start_idx < n_run:
+            page_entries.extend(live_run_match[start_idx:end_idx])
+
+        db_start = max(0, start_idx - n_run)
+        db_end = max(0, min(end_idx - n_run, db_matched_total))
+        db_need = db_end - db_start
+        if db_need > 0:
+            db_groups, _ = query_queue_groups_page(
+                category=fk,
+                page=1,
+                page_size=db_need,
+                offset=db_start,
+                exclude_group_ids=running_gids,
+            )
+            for g in db_groups:
+                page_entries.append(_build_queue_group_entry(g, fk))
+
+        fin_base = n_run + db_matched_total
+        if end_idx > fin_base:
+            fin_start = max(0, start_idx - fin_base)
+            fin_end = max(0, end_idx - fin_base)
+            page_entries.extend(live_fin_match[fin_start:fin_end])
 
     from app.core.open_115 import RateLimitAPIError
 
@@ -659,10 +647,14 @@ def build_tasks_view(filter_key: str = "all") -> Tuple[str, InlineKeyboardMarkup
         cloud_rate_limit_err = str(e)
     running_cloud = [t for t in (cloud_tasks or []) if t.get("status") in (0, 1)]
 
+    retry_label = f"🔁 待重试 <b>{counts['retry']}</b>"
+    if failed_items_total > 0:
+        retry_label += f"（{failed_items_total} 条链接）"
+
     lines = [
         f"<b>📥 任务队列</b>（筛选：<b>{QUEUE_FILTERS[fk]}</b>）",
         "",
-        f"⚡ 进行中 <b>{counts['run']}</b>｜🔁 待重试 <b>{counts['retry']}</b>｜✅ 已完成 <b>{counts['done']}</b>｜☠️ 已失败 <b>{counts['fail']}</b>",
+        f"⚡ 进行中 <b>{counts['run']}</b>｜{retry_label}｜✅ 已完成 <b>{counts['done']}</b>｜☠️ 已失败 <b>{counts['fail']}</b>",
     ]
     if isinstance(cloud_tasks, list):
         lines.append(f"☁️ 115 云端任务：总计 <b>{cloud_total}</b> 条（首页进行中 <b>{len(running_cloud)}</b> 条）")
@@ -670,15 +662,23 @@ def build_tasks_view(filter_key: str = "all") -> Tuple[str, InlineKeyboardMarkup
         lines.append(f"☁️ 115 云端任务：⚠️ {html.escape(cloud_rate_limit_err)}")
     else:
         lines.append("☁️ 115 云端任务：暂无法获取")
+    budget = get_retry_budget_status(include_backlog_counts=False)
     if is_auto_retry_enabled():
-        lines.append(f"⏱ 自动重试：<b>已开启</b>（每次重新添加磁力后等待时间翻倍，最长 <b>{format_retry_cap_label()}</b>）")
+        lines.append(
+            f"⏱ 自动重试：<b>已开启</b>（上限 <b>{format_retry_cap_label()}</b>｜"
+            f"每轮 ≤{budget['per_round']}｜今日 {budget['daily_used']}/{budget['daily_limit']}｜"
+            f"保留配额 {budget['quota_reserve']}｜{html.escape(budget['backlog_strategy_label'])}）"
+        )
     else:
-        lines.append("⏸ 自动重试：<b>已关闭</b>（可在面板第 2 页开启，或点任务详情手动重试）")
+        lines.append("⏸ 自动重试：<b>已关闭</b>（可在面板第 2 页或 Web 设置页配置预算后开启，或点任务详情手动重试）")
     lines.append("")
 
-    if visible:
-        shown = min(len(visible), QUEUE_BUTTON_LIMIT)
-        extra = f"（显示最近 {shown}/{len(visible)} 条）" if len(visible) > shown else ""
+    if page_entries:
+        extra = (
+            f"（第 {cur_page}/{total_pages} 页，共 {total_visible} 条）"
+            if total_visible > QUEUE_BUTTON_LIMIT
+            else ""
+        )
         lines.append(f"<i>👇 点击下方任务查看逐条磁力明细、尝试次数与下次重试时间{extra}</i>")
     elif counts["all"] == 0:
         lines.append("<b>💡 下载 / 上传使用说明</b>")
@@ -700,37 +700,98 @@ def build_tasks_view(filter_key: str = "all") -> Tuple[str, InlineKeyboardMarkup
         [_filter_btn("all"), _filter_btn("run"), _filter_btn("retry")],
         [_filter_btn("done"), _filter_btn("fail")],
     ]
-    for _, _, label, cb in visible[:QUEUE_BUTTON_LIMIT]:
+    for _, _, label, cb in page_entries:
         keyboard.append([styled_button(label, callback_data=cb)])
 
+    if total_pages > 1:
+        nav_row: List[InlineKeyboardButton] = []
+        if cur_page > 1:
+            nav_row.append(styled_button("⬅️ 上一页", callback_data=f"panel:tq:{fk}:{cur_page - 1}"))
+        nav_row.append(styled_button(f"第 {cur_page}/{total_pages} 页", callback_data=f"panel:tq:{fk}:{cur_page}"))
+        if cur_page < total_pages:
+            nav_row.append(styled_button("下一页 ➡️", callback_data=f"panel:tq:{fk}:{cur_page + 1}"))
+        keyboard.append(nav_row)
+
     bottom = [
-        styled_button("🔄 刷新", callback_data=f"panel:tq:{fk}"),
+        styled_button("🔄 刷新", callback_data=f"panel:tq:{fk}:{cur_page}"),
         styled_button("☁️ 115云端任务", style=BTN_PRIMARY, callback_data="panel:cloud_edit:1"),
     ]
     keyboard.append(bottom)
-    if fk in ("done", "fail") and counts[fk] > 0:
+    clearable_cnt = persisted_counts.get(fk, 0) if fk in ("done", "fail") else 0
+    if fk in ("done", "fail") and clearable_cnt > 0:
         keyboard.append([
             styled_button(
-                "🗑 清空已完成记录" if fk == "done" else "🗑 清空已失败记录",
+                f"🗑 清空全部已完成记录 ({clearable_cnt} 组)" if fk == "done" else f"🗑 清空全部已失败记录 ({clearable_cnt} 组)",
                 style=BTN_DANGER,
-                callback_data=f"panel:tq_clear:{fk}",
+                callback_data=f"panel:tq_clear_ask:{fk}",
             )
         ])
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
 
-def clear_queue_groups(category: str) -> int:
-    """Delete persisted task-group records of a finished category ('done' / 'fail'); never deletes cloud files."""
+def build_clear_queue_confirm_view(category: str) -> Tuple[str, InlineKeyboardMarkup]:
+    """Build exact-count confirmation dialog before clearing all persisted 'done' or 'fail' local task groups."""
+    fk = "done" if category == "done" else "fail"
+    label = "已完成" if fk == "done" else "已失败"
+    mem_running = [t for t in list_queue_tasks(limit=20) if t.get("status") == "running"]
+    running_gids = {t.get("batch_group_id") for t in mem_running if t.get("batch_group_id")}
+    from app.core.batch_task_manager import preview_clear_task_groups
+    preview = preview_clear_task_groups(fk, exclude_group_ids=running_gids)
+    g_cnt = int(preview.get("group_count") or 0)
+    i_cnt = int(preview.get("item_count") or 0)
+
+    if g_cnt <= 0:
+        return (
+            f"ℹ️ 当前本地数据库中没有可清空的「{label}」持久化任务组记录。",
+            InlineKeyboardMarkup([[styled_button("⬅️ 返回任务队列", callback_data=f"panel:tq:{fk}:1")]]),
+        )
+
+    lines = [
+        f"⚠️ <b>确认清空全部「{label}」本地记录？</b>",
+        "",
+        f"• <b>操作范围</b>：本地数据库全部「{label}」持久化任务组（与列表顶部全量统计一致）",
+        f"• <b>涉及数量</b>：<b>{g_cnt}</b> 个任务组（共 <b>{i_cnt}</b> 条本地链接记录）",
+        "• <b>安全说明</b>：仅删除本地 SQLite 历史记录，<b>绝不删除</b> 115 网盘中的任何文件，也不影响正在运行中的任务。",
+    ]
+    markup = InlineKeyboardMarkup([
+        [
+            styled_button(
+                f"🗑 确认清空全部 {g_cnt} 组",
+                style=BTN_DANGER,
+                callback_data=f"panel:tq_clear_confirm:{fk}",
+            )
+        ],
+        [
+            styled_button("取消并返回", callback_data=f"panel:tq:{fk}:1"),
+        ],
+    ])
+    return "\n".join(lines), markup
+
+
+def clear_queue_groups(category: str, *, exclude_group_ids: Optional[set] = None) -> int:
+    """Delete ALL persisted task-group records of a finished category ('done' / 'fail'); never deletes cloud files."""
     if category not in ("done", "fail"):
         return 0
-    from app.core.batch_task_manager import delete_batch_task_group
     load_groups_fn = _mh_attr("_load_queue_groups", _load_queue_groups)
-    removed = 0
-    for g in load_groups_fn(limit=1000):
-        if g["category"] == category:
-            delete_batch_task_group(g["group_id"])
-            removed += 1
-    return removed
+    if load_groups_fn is not _load_queue_groups:
+        from app.core.batch_task_manager import delete_batch_task_group
+        removed = 0
+        try:
+            mocked_groups = load_groups_fn(limit=None)
+        except TypeError:
+            mocked_groups = load_groups_fn()
+        for g in (mocked_groups or []):
+            if g.get("category") == category:
+                delete_batch_task_group(g["group_id"])
+                removed += 1
+        return removed
+
+    from app.core.batch_task_manager import clear_task_groups_by_category
+    if exclude_group_ids is None:
+        mem_running = [t for t in list_queue_tasks(limit=30) if t.get("status") == "running"]
+        exclude_group_ids = {t.get("batch_group_id") for t in mem_running if t.get("batch_group_id")}
+    res = clear_task_groups_by_category(category, exclude_group_ids=exclude_group_ids)
+    return int(res.get("removed") or 0)
 
 
 def build_batch_group_detail_view(

@@ -23,9 +23,9 @@ from telegram.error import BadRequest
 import init
 from app.utils.reaction import clear_message_reaction_safe
 from app.utils.tg_ui import TG_TEXT_LIMIT, clip_html_text_to_budget
+from app.version import BOT_VERSION
 
 TZ_CN = timezone(timedelta(hours=8))
-BOT_VERSION = "v3.2.13"
 MAX_TG_LOG_BYTES = 45 * 1024 * 1024   # Telegram Bot API limit is 50MB
 TRUNCATED_LOG_TAIL_BYTES = 10 * 1024 * 1024
 TASK_DETAIL_PAGE_SIZE = 15

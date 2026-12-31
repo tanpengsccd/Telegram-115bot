@@ -83,6 +83,7 @@ from app.web.services import (
     delete_group_payload,
     export_config_yaml_payload,
     get_active_cloud_extract_payload,
+    get_build_meta_safe,
     get_cloud_extract_config_payload,
     get_cloud_extract_progress_payload,
     get_cloud_extract_push_status_payload,
@@ -103,6 +104,7 @@ from app.web.services import (
     manage_cloud_extract_cookie_payload,
     parse_raw_text_payload,
     parse_uploaded_file_payload,
+    preview_clear_groups_payload,
     push_cloud_extract_payload,
     read_log_tail,
     reload_config_payload,
@@ -217,6 +219,10 @@ class UpdateSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     auto_retry_enabled: Optional[StrictBool] = None
     retry_max_wait_hours: Optional[StrictInt] = None
+    retry_budget_per_round: Optional[StrictInt] = None
+    retry_budget_daily: Optional[StrictInt] = None
+    retry_quota_reserve: Optional[StrictInt] = None
+    retry_backlog_strategy: Optional[StrictStr] = None
     notify_tg_on_web_download: Optional[StrictBool] = None
     default_save_path: Optional[StrictStr] = None
 
@@ -319,7 +325,15 @@ class CloudExtractStartRequest(BaseModel):
 
 @router.get("/health", tags=["System"])
 async def health():
-    return {"ok": True, "ts": int(time.time())}
+    meta = get_build_meta_safe()
+    return {
+        "ok": True,
+        "ts": int(time.time()),
+        "version": meta["version"],
+        "upstream_base_version": meta["upstream_base_version"],
+        "build_channel": meta["build_channel"],
+        "git_commit": meta["git_commit"],
+    }
 
 
 @router.get("/setup/status", tags=["Setup Wizard"])
@@ -681,9 +695,19 @@ async def api_submit_download(body: SubmitDownloadRequest, user: Dict = Depends(
 async def api_list_tasks(
     filter: str = Query(default="all", description="all | run | retry | done | fail"),
     limit: int = Query(default=200, ge=1, le=500),
+    page: int = Query(default=1, ge=1),
+    page_size: Optional[int] = Query(default=None, ge=1, le=200),
+    q: str = Query(default="", max_length=200),
     _: Dict = Depends(require_auth),
 ):
-    return await asyncio.to_thread(list_unified_tasks_payload, filter, limit)
+    return await asyncio.to_thread(
+        list_unified_tasks_payload,
+        filter,
+        limit,
+        page=page,
+        page_size=page_size,
+        query=q,
+    )
 
 
 @router.get("/tasks/live/{task_id}", tags=["Task Queue"])
@@ -692,6 +716,17 @@ async def api_get_live_task(task_id: str, _: Dict = Depends(require_auth)):
     if not data:
         raise HTTPException(status_code=404, detail="实时任务不存在或已过期")
     return data
+
+
+@router.get("/tasks/groups/clear-preview", tags=["Task Queue"])
+async def api_preview_clear_groups(
+    category: str = Query(..., description="done | fail"),
+    _: Dict = Depends(require_auth),
+):
+    try:
+        return await asyncio.to_thread(preview_clear_groups_payload, category)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/tasks/groups/{group_id}", tags=["Task Queue"])
@@ -760,7 +795,8 @@ async def api_clear_groups(
     try:
         res = await asyncio.to_thread(clear_groups_payload, category)
         label = "已完成" if category == "done" else "已失败"
-        record_operation(_req_source(user), "清空任务记录", f"清空 {res['removed']} 条{label}任务记录")
+        items_suffix = f"（含 {res['removed_items']} 条链接）" if res.get("removed_items") else ""
+        record_operation(_req_source(user), "清空任务记录", f"清空 {res['removed']} 个{label}任务组{items_suffix}")
         return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1118,6 +1154,10 @@ async def api_update_settings(body: UpdateSettingsRequest, user: Dict = Depends(
             update_settings_payload,
             auto_retry_enabled=body.auto_retry_enabled,
             retry_max_wait_hours=body.retry_max_wait_hours,
+            retry_budget_per_round=body.retry_budget_per_round,
+            retry_budget_daily=body.retry_budget_daily,
+            retry_quota_reserve=body.retry_quota_reserve,
+            retry_backlog_strategy=body.retry_backlog_strategy,
             notify_tg_on_web_download=body.notify_tg_on_web_download,
             default_save_path=body.default_save_path,
         )
@@ -1128,6 +1168,15 @@ async def api_update_settings(body: UpdateSettingsRequest, user: Dict = Depends(
         parts.append(f"自动重试={'开启' if body.auto_retry_enabled else '关闭'}")
     if body.retry_max_wait_hours is not None:
         parts.append(f"重试上限={res['retry_max_wait_label']}")
+    if body.retry_budget_per_round is not None:
+        parts.append(f"每轮重试预算={res['retry_budget_per_round']}")
+    if body.retry_budget_daily is not None:
+        parts.append(f"每日重试上限={res['retry_budget_daily']}")
+    if body.retry_quota_reserve is not None:
+        parts.append(f"预留手动配额={res['retry_quota_reserve']}")
+    if body.retry_backlog_strategy is not None:
+        strat_label = (res.get("retry_budget") or {}).get("backlog_strategy_label") or res["retry_backlog_strategy"]
+        parts.append(f"积压策略={strat_label}")
     if body.notify_tg_on_web_download is not None:
         parts.append(f"TG通知={'开启' if body.notify_tg_on_web_download else '关闭'}")
     if body.default_save_path is not None:
@@ -1623,7 +1672,13 @@ async def api_events_stream(
                         break
                 cur_ver = get_tracker_version()
                 if cur_ver != last_ver or (now - last_push) >= 5.0:
-                    snapshot = await asyncio.to_thread(list_unified_tasks_payload, "all", 200)
+                    snapshot = await asyncio.to_thread(
+                        list_unified_tasks_payload,
+                        "all",
+                        200,
+                        page=1,
+                        page_size=50,
+                    )
                     last_ver = cur_ver
                     last_push = now
                     yield f"event: tasks\ndata: {json.dumps(snapshot, ensure_ascii=False)}\n\n"

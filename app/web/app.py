@@ -14,7 +14,7 @@ import init
 from app.core.config_store import is_system_initialized
 from app.core.cloud_extract_115 import CloudExtractError
 from app.core.open_115 import RateLimitAPIError
-from app.handlers.menu_handler import BOT_VERSION
+from app.version import BOT_VERSION, get_build_meta
 from app.web.auth import SESSION_COOKIE_NAME, _verify_credentials, ensure_web_credentials, is_https_request
 from app.web.config import get_web_config, is_web_enabled
 from app.web.mcp import mcp_router
@@ -280,6 +280,7 @@ def create_web_app() -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+    app.state.build_meta = get_build_meta()
 
     @app.middleware("http")
     async def csrf_protection_middleware(request: Request, call_next):

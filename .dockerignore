@@ -5,8 +5,11 @@
 .vscode
 .idea
 .DS_Store
+**/.DS_Store
 *.swp
+**/*.swp
 *.swo
+**/*.swo
 
 # Python virtual environments & bytecode caches
 .venv
@@ -14,7 +17,9 @@ venv
 env
 **/__pycache__
 *.py[cod]
+**/*.py[cod]
 *$py.class
+**/*$py.class
 .pytest_cache
 .mypy_cache
 .ruff_cache
@@ -25,17 +30,31 @@ htmlcov
 config/
 tmp/
 *.db
+**/*.db
 *.db-journal
+**/*.db-journal
 *.db-wal
+**/*.db-wal
 *.db-shm
+**/*.db-shm
 *.session
+**/*.session
 *.session-journal
+**/*.session-journal
 *.log
+**/*.log
+*.pem
+**/*.pem
+*.key
+**/*.key
 .env
+**/.env
 .env.*
+**/.env.*
 
 # Frontend dependencies & pre-built themes (rebuilt cleanly in themes-builder stage)
 web-themes/node_modules
+**/node_modules
 web-themes/.vite
 app/web/themes
 

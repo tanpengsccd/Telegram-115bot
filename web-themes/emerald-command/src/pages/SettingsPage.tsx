@@ -49,10 +49,13 @@ import {
   sanitizeFullConfigForCache,
   setCachedFullConfig,
   setCachedSettings,
+  SETTINGS_QUICK_FIELDS,
   verifySessionAfterAuthExpired,
   type CloudExtractConfigPayload,
   type FullConfigPayload,
   type McpSettingsPayload,
+  type RetryBacklogStrategy,
+  type RetryBacklogStrategyOption,
   type SettingsPayload,
 } from '@shared/api/client'
 import {
@@ -144,6 +147,32 @@ const SECTION_META: Record<SettingsSection, { title: string; subtitle: string }>
 }
 
 const CLEAN_PRESETS = ['50M', '100M', '200M', '400M']
+
+const DEFAULT_RETRY_BUDGET_OPTIONS = {
+  per_round: [10, 20, 50, 100],
+  daily: [50, 100, 200, 500],
+  quota_reserve: [0, 50, 100, 200],
+}
+
+const DEFAULT_BACKLOG_STRATEGIES: ReadonlyArray<RetryBacklogStrategyOption> = [
+  {
+    value: 'newest_first',
+    label: '新任务优先',
+    description: '优先重试最近添加失败的任务组，避免被历史积压任务饿死',
+  },
+  {
+    value: 'oldest_first',
+    label: '旧任务优先',
+    description: '按到期时间从早到晚依次消化历史积压任务',
+  },
+  {
+    value: 'recent_only_7d',
+    label: '仅重试近 7 天',
+    description: '仅自动重试最近 7 天内创建的任务组，更早历史积压留待手动处理',
+  },
+]
+
+type BudgetNumberField = 'retry_budget_per_round' | 'retry_budget_daily' | 'retry_quota_reserve'
 
 type LogLevelFilter = 'ALL' | 'INFO' | 'WARN' | 'ERROR'
 type DetectedLogLevel = 'INFO' | 'WARN' | 'ERROR' | 'OTHER'
@@ -250,6 +279,23 @@ export default function SettingsPage({
 
   // Independent single-flight operation locks
   const [patchingField, setPatchingField] = useState<string | null>(null)
+  const [budgetDrafts, setBudgetDrafts] = useState<Record<BudgetNumberField, string>>(() => ({
+    retry_budget_per_round: String(
+      cachedSettings?.retry_budget_per_round ?? cachedSettings?.retry_budget?.per_round ?? 20,
+    ),
+    retry_budget_daily: String(
+      cachedSettings?.retry_budget_daily ?? cachedSettings?.retry_budget?.daily_limit ?? 100,
+    ),
+    retry_quota_reserve: String(
+      cachedSettings?.retry_quota_reserve ?? cachedSettings?.retry_budget?.quota_reserve ?? 50,
+    ),
+  }))
+  const budgetCommitGuardRef = useRef<Record<BudgetNumberField, boolean>>({
+    retry_budget_per_round: false,
+    retry_budget_daily: false,
+    retry_quota_reserve: false,
+  })
+  const backlogStrategyBtnRefs = useRef<Array<HTMLButtonElement | null>>([])
   const [resettingPath, setResettingPath] = useState(false)
   const [reloadingCfg, setReloadingCfg] = useState(false)
   const [savingCfg, setSavingCfg] = useState(false)
@@ -584,6 +630,24 @@ export default function SettingsPage({
     setDirty(true)
   }
 
+  // Sync local budget numeric drafts from authoritative settings snapshot
+  const resolvedBudgetPerRound =
+    settings?.retry_budget_per_round ?? settings?.retry_budget?.per_round ?? 20
+  const resolvedBudgetDaily =
+    settings?.retry_budget_daily ?? settings?.retry_budget?.daily_limit ?? 100
+  const resolvedQuotaReserve =
+    settings?.retry_quota_reserve ?? settings?.retry_budget?.quota_reserve ?? 50
+  const resolvedBacklogStrategy: RetryBacklogStrategy | string =
+    settings?.retry_backlog_strategy ?? settings?.retry_budget?.backlog_strategy ?? 'newest_first'
+
+  useEffect(() => {
+    setBudgetDrafts({
+      retry_budget_per_round: String(resolvedBudgetPerRound),
+      retry_budget_daily: String(resolvedBudgetDaily),
+      retry_quota_reserve: String(resolvedQuotaReserve),
+    })
+  }, [resolvedBudgetPerRound, resolvedBudgetDaily, resolvedQuotaReserve])
+
   const patchQuick = async (fieldKey: string, body: Record<string, any>, msg?: string) => {
     if (patchingField !== null) return
     const startEpoch = getClientCacheEpoch()
@@ -627,6 +691,50 @@ export default function SettingsPage({
           if (res.retry_wait_chain !== undefined) mergedSettings.retry_wait_chain = res.retry_wait_chain
           if (res.retry_cap_options !== undefined) mergedSettings.retry_cap_options = res.retry_cap_options
         }
+        if (safeKeys.has('retry_budget_per_round') && res.retry_budget_per_round !== undefined) {
+          mergedSettings.retry_budget_per_round = res.retry_budget_per_round
+        }
+        if (safeKeys.has('retry_budget_daily') && res.retry_budget_daily !== undefined) {
+          mergedSettings.retry_budget_daily = res.retry_budget_daily
+        }
+        if (safeKeys.has('retry_quota_reserve') && res.retry_quota_reserve !== undefined) {
+          mergedSettings.retry_quota_reserve = res.retry_quota_reserve
+        }
+        if (safeKeys.has('retry_backlog_strategy') && res.retry_backlog_strategy !== undefined) {
+          mergedSettings.retry_backlog_strategy = res.retry_backlog_strategy
+        }
+        if (res.retry_budget) {
+          const prevBudget = base.retry_budget
+          mergedSettings.retry_budget = {
+            ...res.retry_budget,
+            ...(prevBudget &&
+            bodyKeys.includes('retry_budget_per_round') &&
+            !safeKeys.has('retry_budget_per_round')
+              ? { per_round: prevBudget.per_round }
+              : {}),
+            ...(prevBudget &&
+            bodyKeys.includes('retry_budget_daily') &&
+            !safeKeys.has('retry_budget_daily')
+              ? { daily_limit: prevBudget.daily_limit, daily_remaining: prevBudget.daily_remaining }
+              : {}),
+            ...(prevBudget &&
+            bodyKeys.includes('retry_quota_reserve') &&
+            !safeKeys.has('retry_quota_reserve')
+              ? { quota_reserve: prevBudget.quota_reserve }
+              : {}),
+            ...(prevBudget &&
+            bodyKeys.includes('retry_backlog_strategy') &&
+            !safeKeys.has('retry_backlog_strategy')
+              ? {
+                  backlog_strategy: prevBudget.backlog_strategy,
+                  backlog_strategy_label: prevBudget.backlog_strategy_label,
+                }
+              : {}),
+          }
+        }
+        if (res.retry_budget_options) {
+          mergedSettings.retry_budget_options = res.retry_budget_options
+        }
         if (safeKeys.has('notify_tg_on_web_download')) {
           mergedSettings.notify_tg_on_web_download = res.notify_tg_on_web_download
         }
@@ -643,6 +751,18 @@ export default function SettingsPage({
           const next: FullConfigPayload = { ...prev }
           if (safeKeys.has('auto_retry_enabled')) next.auto_retry_enabled = res.auto_retry_enabled
           if (safeKeys.has('retry_max_wait_hours')) next.retry_max_wait_hours = res.retry_max_wait_hours
+          if (safeKeys.has('retry_budget_per_round') && res.retry_budget_per_round !== undefined) {
+            next.retry_budget_per_round = res.retry_budget_per_round
+          }
+          if (safeKeys.has('retry_budget_daily') && res.retry_budget_daily !== undefined) {
+            next.retry_budget_daily = res.retry_budget_daily
+          }
+          if (safeKeys.has('retry_quota_reserve') && res.retry_quota_reserve !== undefined) {
+            next.retry_quota_reserve = res.retry_quota_reserve
+          }
+          if (safeKeys.has('retry_backlog_strategy') && res.retry_backlog_strategy !== undefined) {
+            next.retry_backlog_strategy = res.retry_backlog_strategy
+          }
           if (safeKeys.has('default_save_path') && res.default_save_path !== undefined) {
             next.default_save_path = res.default_save_path
           }
@@ -682,6 +802,20 @@ export default function SettingsPage({
       }
     } catch (err: any) {
       if (mountedRef.current && startAuthGen === getAuthSessionGen()) {
+        const latest = settingsRef.current
+        if (latest) {
+          setBudgetDrafts({
+            retry_budget_per_round: String(
+              latest.retry_budget_per_round ?? latest.retry_budget?.per_round ?? 20,
+            ),
+            retry_budget_daily: String(
+              latest.retry_budget_daily ?? latest.retry_budget?.daily_limit ?? 100,
+            ),
+            retry_quota_reserve: String(
+              latest.retry_quota_reserve ?? latest.retry_budget?.quota_reserve ?? 50,
+            ),
+          })
+        }
         toastPrivacyError(err, '更新设置失败')
       }
     } finally {
@@ -689,6 +823,51 @@ export default function SettingsPage({
         setPatchingField(null)
       }
     }
+  }
+
+  const commitBudgetNumber = (
+    field: BudgetNumberField,
+    label: string,
+    min: number,
+    max: number,
+    currentVal: number,
+    source: 'enter' | 'blur',
+  ) => {
+    if (source === 'blur' && budgetCommitGuardRef.current[field]) {
+      budgetCommitGuardRef.current[field] = false
+      return
+    }
+    if (patchingField !== null) return
+    const raw = budgetDrafts[field].trim()
+    const parsed = Number(raw)
+    if (!raw || !Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+      setBudgetDrafts((prev) => ({ ...prev, [field]: String(currentVal) }))
+      toast.warning(`${label}须为 ${min} 至 ${max} 之间的整数`)
+      return
+    }
+    if (parsed === currentVal) {
+      setBudgetDrafts((prev) => ({ ...prev, [field]: String(currentVal) }))
+      return
+    }
+    if (source === 'enter') {
+      budgetCommitGuardRef.current[field] = true
+    }
+    const successMsg =
+      field === 'retry_budget_daily' && parsed === 0
+        ? '每日提交上限已设为 0（已暂停自动提交）'
+        : `${label}已更新为 ${parsed.toLocaleString()} 条`
+    void patchQuick(field, { [field]: parsed }, successMsg)
+  }
+
+  const applyBudgetPreset = (field: BudgetNumberField, label: string, nextVal: number, currentVal: number) => {
+    if (patchingField !== null || nextVal === currentVal) return
+    budgetCommitGuardRef.current[field] = false
+    setBudgetDrafts((prev) => ({ ...prev, [field]: String(nextVal) }))
+    const successMsg =
+      field === 'retry_budget_daily' && nextVal === 0
+        ? '每日提交上限已设为 0（已暂停自动提交）'
+        : `${label}已更新为 ${nextVal.toLocaleString()} 条`
+    void patchQuick(field, { [field]: nextVal }, successMsg)
   }
 
   const handleResetDefaultPath = async () => {
@@ -752,14 +931,8 @@ export default function SettingsPage({
     const startEpoch = getClientCacheEpoch()
     const startAuthGen = getAuthSessionGen()
     const startFullVer = getConfigFieldWriteVersion('__full_config__')
-    const quickTrackedFields = [
-      'auto_retry_enabled',
-      'retry_max_wait_hours',
-      'notify_tg_on_web_download',
-      'default_save_path',
-    ] as const
     const startQuickVers: Record<string, number> = {}
-    for (const k of quickTrackedFields) {
+    for (const k of SETTINGS_QUICK_FIELDS) {
       startQuickVers[k] = getConfigFieldWriteVersion(k)
     }
     setSavingCfg(true)
@@ -783,6 +956,14 @@ export default function SettingsPage({
         getConfigFieldWriteVersion('auto_retry_enabled') > startQuickVers.auto_retry_enabled
       const retryMaxMoved =
         getConfigFieldWriteVersion('retry_max_wait_hours') > startQuickVers.retry_max_wait_hours
+      const budgetPerRoundMoved =
+        getConfigFieldWriteVersion('retry_budget_per_round') > startQuickVers.retry_budget_per_round
+      const budgetDailyMoved =
+        getConfigFieldWriteVersion('retry_budget_daily') > startQuickVers.retry_budget_daily
+      const quotaReserveMoved =
+        getConfigFieldWriteVersion('retry_quota_reserve') > startQuickVers.retry_quota_reserve
+      const backlogStrategyMoved =
+        getConfigFieldWriteVersion('retry_backlog_strategy') > startQuickVers.retry_backlog_strategy
       const notifyTgMoved =
         getConfigFieldWriteVersion('notify_tg_on_web_download') >
         startQuickVers.notify_tg_on_web_download
@@ -795,6 +976,22 @@ export default function SettingsPage({
       if (retryMaxMoved) {
         const nextVal = latestSettings?.retry_max_wait_hours ?? latestFull?.retry_max_wait_hours
         if (nextVal !== undefined) mergedSaved.retry_max_wait_hours = nextVal
+      }
+      if (budgetPerRoundMoved) {
+        const nextVal = latestSettings?.retry_budget_per_round ?? latestFull?.retry_budget_per_round
+        if (nextVal !== undefined) mergedSaved.retry_budget_per_round = nextVal
+      }
+      if (budgetDailyMoved) {
+        const nextVal = latestSettings?.retry_budget_daily ?? latestFull?.retry_budget_daily
+        if (nextVal !== undefined) mergedSaved.retry_budget_daily = nextVal
+      }
+      if (quotaReserveMoved) {
+        const nextVal = latestSettings?.retry_quota_reserve ?? latestFull?.retry_quota_reserve
+        if (nextVal !== undefined) mergedSaved.retry_quota_reserve = nextVal
+      }
+      if (backlogStrategyMoved) {
+        const nextVal = latestSettings?.retry_backlog_strategy ?? latestFull?.retry_backlog_strategy
+        if (nextVal !== undefined) mergedSaved.retry_backlog_strategy = nextVal
       }
       if (notifyTgMoved) {
         const nextVal =
@@ -1183,6 +1380,71 @@ export default function SettingsPage({
     .map((seg) => seg.trim())
     .filter(Boolean)
 
+  const retryBudgetStatus = settings?.retry_budget
+  const retryBudgetDailyUsed = retryBudgetStatus?.daily_used ?? 0
+  const retryBudgetDailyRemaining =
+    retryBudgetStatus?.daily_remaining ?? Math.max(0, resolvedBudgetDaily - retryBudgetDailyUsed)
+  const retryBudgetDailyRounds = retryBudgetStatus?.daily_rounds ?? 0
+  const retryBacklogGroups = retryBudgetStatus?.backlog_groups ?? 0
+  const retryBacklogItems = retryBudgetStatus?.backlog_items ?? 0
+  const retryDueItems = retryBudgetStatus?.due_items ?? 0
+  const retryDailyUsedPct =
+    resolvedBudgetDaily > 0
+      ? Math.min(100, Math.round((retryBudgetDailyUsed / resolvedBudgetDaily) * 100))
+      : 0
+  const perRoundPresetList =
+    settings?.retry_budget_options?.per_round?.length
+      ? settings.retry_budget_options.per_round
+      : DEFAULT_RETRY_BUDGET_OPTIONS.per_round
+  const dailyPresetList = (() => {
+    const base = settings?.retry_budget_options?.daily?.length
+      ? settings.retry_budget_options.daily
+      : DEFAULT_RETRY_BUDGET_OPTIONS.daily
+    return base.includes(0) ? base : [0, ...base]
+  })()
+  const quotaReservePresetList =
+    settings?.retry_budget_options?.quota_reserve?.length
+      ? settings.retry_budget_options.quota_reserve
+      : DEFAULT_RETRY_BUDGET_OPTIONS.quota_reserve
+  const backlogStrategyOptions =
+    settings?.retry_budget_options?.backlog_strategies?.length
+      ? settings.retry_budget_options.backlog_strategies
+      : DEFAULT_BACKLOG_STRATEGIES
+  const activeBacklogStrategyLabel =
+    backlogStrategyOptions.find((s) => s.value === resolvedBacklogStrategy)?.label ||
+    retryBudgetStatus?.backlog_strategy_label ||
+    '新任务优先'
+  const isBudgetPatching =
+    patchingField === 'retry_budget_per_round' ||
+    patchingField === 'retry_budget_daily' ||
+    patchingField === 'retry_quota_reserve' ||
+    patchingField === 'retry_backlog_strategy'
+
+  const handleBacklogStrategyKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) => {
+    if (patchingField !== null || backlogStrategyOptions.length === 0) return
+    const len = backlogStrategyOptions.length
+    let nextIdx = -1
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % len
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx - 1 + len) % len
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = len - 1
+    if (nextIdx >= 0) {
+      e.preventDefault()
+      const opt = backlogStrategyOptions[nextIdx]
+      backlogStrategyBtnRefs.current[nextIdx]?.focus()
+      if (opt && opt.value !== resolvedBacklogStrategy) {
+        void patchQuick(
+          'retry_backlog_strategy',
+          { retry_backlog_strategy: opt.value },
+          `积压处理策略已切换为「${opt.label}」`,
+        )
+      }
+    }
+  }
+
   const needsSettingsMissing = section === 'general' && !settings
   const needsCfgMissing = (section === 'core' || section === 'media') && !cfg
   const sectionMissingData = needsSettingsMissing || needsCfgMissing
@@ -1254,8 +1516,8 @@ export default function SettingsPage({
             title="自动重试机制"
             summary={
               settings.auto_retry_enabled
-                ? `已开启 · 最长等待上限 ${activeRetryCapLabel}`
-                : '默认关闭；开启后按 2 倍指数退避自动重新投递未完成离线任务'
+                ? `已开启 · 上限 ${activeRetryCapLabel} · 今日预算 ${retryBudgetDailyUsed.toLocaleString()} / ${resolvedBudgetDaily.toLocaleString()} 条`
+                : `默认关闭；已预配每日上限 ${resolvedBudgetDaily.toLocaleString()} 条 · ${activeBacklogStrategyLabel}，开启后立即生效`
             }
             icon={<RefreshCw className="w-4 h-4" />}
             badge={
@@ -1426,6 +1688,483 @@ export default function SettingsPage({
                     )}
                   </div>
                 </LockedControlGuard>
+              </div>
+
+              {/* Auto-Retry Overall Budget Protection & Backlog Strategy (Demand-Driven: ALWAYS editable even when switch is OFF) */}
+              <div
+                data-setting-id="retry-budget"
+                className="scroll-mt-28 pt-4 space-y-4"
+                style={{ borderTop: '1px solid var(--border-subtle)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Shield className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+                    <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      预算保护与积压策略
+                    </span>
+                  </div>
+                  <span
+                    className="text-xs font-medium min-w-[64px] text-right inline-flex items-center justify-end gap-1"
+                    style={{ color: 'var(--accent-ink)' }}
+                    aria-live="polite"
+                  >
+                    {isBudgetPatching && (
+                      <>
+                        <Loader2 data-loading-spinner="true" className="w-3 h-3 animate-spin shrink-0" />
+                        <span>保存中…</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+
+                {/* Demand-Driven Notice when master switch is OFF */}
+                {!settings.auto_retry_enabled && (
+                  <div
+                    className="rounded-lg px-3.5 py-2.5 text-xs flex items-start gap-2 leading-relaxed"
+                    style={{
+                      backgroundColor: 'var(--info-soft)',
+                      border: '1px solid var(--info-border)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Info className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--info)' }} />
+                    <span>
+                      开关关闭中：当前预算与积压策略已保存，开启自动重试后立即生效（可先安心调好限额再打开总开关）。
+                    </span>
+                  </div>
+                )}
+
+                {/* Runtime Budget Summary Strip */}
+                <div
+                  className="rounded-xl p-3.5 space-y-2.5 text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 tabular-nums">
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span style={{ color: 'var(--text-secondary)' }}>今日自动重试</span>
+                      {resolvedBudgetDaily === 0 ? (
+                        <strong style={{ color: 'var(--warning)' }}>
+                          已暂停自动提交（每日上限 0 条 · 今日已用 {retryBudgetDailyUsed.toLocaleString()} 条）
+                        </strong>
+                      ) : (
+                        <>
+                          <strong style={{ color: 'var(--text-primary)' }}>
+                            {retryBudgetDailyUsed.toLocaleString()} / {resolvedBudgetDaily.toLocaleString()} 条
+                          </strong>
+                          <span style={{ color: 'var(--text-secondary)' }}>
+                            剩余 {retryBudgetDailyRemaining.toLocaleString()} 条
+                            {retryBudgetDailyRounds > 0 ? ` · 已执行 ${retryBudgetDailyRounds} 轮` : ''}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      积压 {retryBacklogGroups.toLocaleString()} 组 · {retryBacklogItems.toLocaleString()} 条链接
+                      {retryDueItems > 0 ? (
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          （{retryDueItems.toLocaleString()} 条已到期）
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div
+                    className="w-full h-2 rounded-full overflow-hidden"
+                    style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-[width] duration-300"
+                      style={{
+                        width: `${resolvedBudgetDaily === 0 ? 100 : retryDailyUsedPct}%`,
+                        backgroundColor:
+                          resolvedBudgetDaily === 0
+                            ? 'var(--warning)'
+                            : retryDailyUsedPct >= 100
+                            ? 'var(--danger)'
+                            : retryDailyUsedPct >= 80
+                            ? 'var(--warning)'
+                            : 'var(--accent)',
+                        opacity: resolvedBudgetDaily === 0 ? 0.55 : 1,
+                      }}
+                    />
+                  </div>
+
+                  {(resolvedBudgetDaily === 0 && (retryDueItems > 0 || retryBacklogItems > 0)) ? (
+                    <div
+                      className="rounded-lg px-3 py-2 flex items-start gap-2 leading-relaxed"
+                      style={{
+                        backgroundColor: 'var(--warning-soft)',
+                        border: '1px solid var(--warning-border)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--warning)' }} />
+                      <span>
+                        每日提交上限当前为 <strong className="tabular-nums">0</strong>，自动重试将暂停向 115 提交任务（手动立即重试不受影响）；调高每日上限后将恢复分批消化。
+                      </span>
+                    </div>
+                  ) : resolvedBudgetDaily > 0 && retryDueItems > resolvedBudgetDaily ? (
+                    <div
+                      className="rounded-lg px-3 py-2 flex items-start gap-2 leading-relaxed"
+                      style={{
+                        backgroundColor: 'var(--warning-soft)',
+                        border: '1px solid var(--warning-border)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--warning)' }} />
+                      <span className="tabular-nums">
+                        当前到期积压（<strong>{retryDueItems.toLocaleString()}</strong> 条链接）大于每日上限（
+                        <strong>{resolvedBudgetDaily.toLocaleString()}</strong> 条），预算保护将按「
+                        <strong>{activeBacklogStrategyLabel}</strong>」策略分批限流消化，避免一次性耗尽 115 离线配额。
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* 3 Numeric Budget Controls (Preset Capsules + Direct Numeric Input) */}
+                <div className="space-y-4">
+                  {/* 1. Per-Round Cap */}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="em-retry-per-round"
+                        className="text-xs font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        每轮最多提交（条 / 轮）
+                      </label>
+                      <span className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        允许范围 1–500
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {perRoundPresetList.map((val) => {
+                        const active = resolvedBudgetPerRound === val
+                        return (
+                          <button
+                            key={`pr-${val}`}
+                            type="button"
+                            disabled={patchingField !== null}
+                            onClick={() =>
+                              applyBudgetPreset('retry_budget_per_round', '每轮最多提交', val, resolvedBudgetPerRound)
+                            }
+                            className="h-8 px-3 rounded-lg text-xs font-medium tabular-nums transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-50"
+                            style={{
+                              backgroundColor: active ? 'var(--accent-solid)' : 'var(--bg-subtle)',
+                              color: active ? 'var(--accent-solid-fg)' : 'var(--text-primary)',
+                              border: `1px solid ${active ? 'var(--accent-solid)' : 'var(--border-control)'}`,
+                            }}
+                          >
+                            {val} 条
+                          </button>
+                        )
+                      })}
+                      <div className="inline-flex items-center gap-1.5 ml-auto sm:ml-1">
+                        <input
+                          id="em-retry-per-round"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={500}
+                          step={1}
+                          disabled={patchingField !== null}
+                          value={budgetDrafts.retry_budget_per_round}
+                          onChange={(e) => {
+                            budgetCommitGuardRef.current.retry_budget_per_round = false
+                            setBudgetDrafts((prev) => ({
+                              ...prev,
+                              retry_budget_per_round: e.target.value,
+                            }))
+                          }}
+                          onBlur={() =>
+                            commitBudgetNumber(
+                              'retry_budget_per_round',
+                              '每轮最多提交',
+                              1,
+                              500,
+                              resolvedBudgetPerRound,
+                              'blur',
+                            )
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              commitBudgetNumber(
+                                'retry_budget_per_round',
+                                '每轮最多提交',
+                                1,
+                                500,
+                                resolvedBudgetPerRound,
+                                'enter',
+                              )
+                            }
+                          }}
+                          className="em-input !w-24 h-8 px-2.5 text-right text-base sm:text-xs font-mono tabular-nums disabled:opacity-50"
+                        />
+                        <span className="text-xs shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                          条
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                      单次定时调度最多向 115 重新提交的链接数量，避免短时间集中调用触发风控；回车或失焦自动校验保存。
+                    </p>
+                  </div>
+
+                  {/* 2. Daily Limit */}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="em-retry-daily"
+                        className="text-xs font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        每日提交上限（条 / 天）
+                      </label>
+                      <span className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        允许范围 0–5000 · 0 表示暂停自动提交
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {dailyPresetList.map((val) => {
+                        const active = resolvedBudgetDaily === val
+                        return (
+                          <button
+                            key={`dl-${val}`}
+                            type="button"
+                            disabled={patchingField !== null}
+                            onClick={() =>
+                              applyBudgetPreset('retry_budget_daily', '每日提交上限', val, resolvedBudgetDaily)
+                            }
+                            className="h-8 px-3 rounded-lg text-xs font-medium tabular-nums transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-50"
+                            style={{
+                              backgroundColor: active ? 'var(--accent-solid)' : 'var(--bg-subtle)',
+                              color: active ? 'var(--accent-solid-fg)' : 'var(--text-primary)',
+                              border: `1px solid ${active ? 'var(--accent-solid)' : 'var(--border-control)'}`,
+                            }}
+                          >
+                            {val === 0 ? '0（暂停）' : `${val} 条`}
+                          </button>
+                        )
+                      })}
+                      <div className="inline-flex items-center gap-1.5 ml-auto sm:ml-1">
+                        <input
+                          id="em-retry-daily"
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          max={5000}
+                          step={1}
+                          disabled={patchingField !== null}
+                          value={budgetDrafts.retry_budget_daily}
+                          onChange={(e) => {
+                            budgetCommitGuardRef.current.retry_budget_daily = false
+                            setBudgetDrafts((prev) => ({
+                              ...prev,
+                              retry_budget_daily: e.target.value,
+                            }))
+                          }}
+                          onBlur={() =>
+                            commitBudgetNumber(
+                              'retry_budget_daily',
+                              '每日提交上限',
+                              0,
+                              5000,
+                              resolvedBudgetDaily,
+                              'blur',
+                            )
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              commitBudgetNumber(
+                                'retry_budget_daily',
+                                '每日提交上限',
+                                0,
+                                5000,
+                                resolvedBudgetDaily,
+                                'enter',
+                              )
+                            }
+                          }}
+                          className="em-input !w-24 h-8 px-2.5 text-right text-base sm:text-xs font-mono tabular-nums disabled:opacity-50"
+                        />
+                        <span className="text-xs shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                          条
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                      每天累计允许自动重试提交的链接总量（北京时间 00:00 自动归零）；设为 0 表示暂停自动提交，不影响手动点击重试。
+                    </p>
+                  </div>
+
+                  {/* 3. Manual Quota Reserve */}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="em-retry-reserve"
+                        className="text-xs font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        预留手动配额（条）
+                      </label>
+                      <span className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        允许范围 0–2000
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {quotaReservePresetList.map((val) => {
+                        const active = resolvedQuotaReserve === val
+                        return (
+                          <button
+                            key={`qr-${val}`}
+                            type="button"
+                            disabled={patchingField !== null}
+                            onClick={() =>
+                              applyBudgetPreset('retry_quota_reserve', '预留手动配额', val, resolvedQuotaReserve)
+                            }
+                            className="h-8 px-3 rounded-lg text-xs font-medium tabular-nums transition-[background-color,border-color,transform] active:scale-[0.97] disabled:opacity-50"
+                            style={{
+                              backgroundColor: active ? 'var(--accent-solid)' : 'var(--bg-subtle)',
+                              color: active ? 'var(--accent-solid-fg)' : 'var(--text-primary)',
+                              border: `1px solid ${active ? 'var(--accent-solid)' : 'var(--border-control)'}`,
+                            }}
+                          >
+                            {val === 0 ? '0（不预留）' : `${val} 条`}
+                          </button>
+                        )
+                      })}
+                      <div className="inline-flex items-center gap-1.5 ml-auto sm:ml-1">
+                        <input
+                          id="em-retry-reserve"
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          max={2000}
+                          step={1}
+                          disabled={patchingField !== null}
+                          value={budgetDrafts.retry_quota_reserve}
+                          onChange={(e) => {
+                            budgetCommitGuardRef.current.retry_quota_reserve = false
+                            setBudgetDrafts((prev) => ({
+                              ...prev,
+                              retry_quota_reserve: e.target.value,
+                            }))
+                          }}
+                          onBlur={() =>
+                            commitBudgetNumber(
+                              'retry_quota_reserve',
+                              '预留手动配额',
+                              0,
+                              2000,
+                              resolvedQuotaReserve,
+                              'blur',
+                            )
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              commitBudgetNumber(
+                                'retry_quota_reserve',
+                                '预留手动配额',
+                                0,
+                                2000,
+                                resolvedQuotaReserve,
+                                'enter',
+                              )
+                            }
+                          }}
+                          className="em-input !w-24 h-8 px-2.5 text-right text-base sm:text-xs font-mono tabular-nums disabled:opacity-50"
+                        />
+                        <span className="text-xs shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                          条
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                      当 115 账号剩余离线配额低于或等于该阈值时，自动跳过本轮重试，优先保留配额给你手动添加下载。
+                    </p>
+                  </div>
+                </div>
+
+                {/* Backlog Strategy Radio Cards (role="radiogroup" / role="radio") */}
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                      积压任务处理策略
+                    </span>
+                    <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                      当前：{activeBacklogStrategyLabel}
+                    </span>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="积压任务处理策略"
+                    className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+                  >
+                    {backlogStrategyOptions.map((opt, idx) => {
+                      const checked = resolvedBacklogStrategy === opt.value
+                      return (
+                        <button
+                          key={opt.value}
+                          ref={(el) => {
+                            backlogStrategyBtnRefs.current[idx] = el
+                          }}
+                          type="button"
+                          role="radio"
+                          aria-checked={checked}
+                          tabIndex={checked ? 0 : -1}
+                          disabled={patchingField !== null}
+                          onKeyDown={(e) => handleBacklogStrategyKeyDown(e, idx)}
+                          onClick={() => {
+                            if (patchingField !== null || checked) return
+                            void patchQuick(
+                              'retry_backlog_strategy',
+                              { retry_backlog_strategy: opt.value },
+                              `积压处理策略已切换为「${opt.label}」`,
+                            )
+                          }}
+                          className="flex flex-col items-start text-left min-w-0 w-full rounded-xl p-3 cursor-pointer transition-[background-color,border-color,transform] duration-150 active:scale-[0.98] disabled:opacity-55"
+                          style={{
+                            backgroundColor: checked ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                            border: `1px solid ${checked ? 'var(--accent)' : 'var(--border-control)'}`,
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2 w-full">
+                            <span
+                              className="text-xs font-semibold"
+                              style={{ color: checked ? 'var(--accent-ink)' : 'var(--text-primary)' }}
+                            >
+                              {opt.label}
+                            </span>
+                            <span
+                              className="w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0"
+                              style={{
+                                backgroundColor: checked ? 'var(--accent-solid)' : 'transparent',
+                                color: checked ? 'var(--accent-solid-fg)' : 'transparent',
+                                border: `1.5px solid ${checked ? 'var(--accent-solid)' : 'var(--border-control)'}`,
+                              }}
+                              aria-hidden="true"
+                            >
+                              {checked && <Check className="w-3 h-3" />}
+                            </span>
+                          </div>
+                          <span
+                            className="mt-1.5 text-xs leading-relaxed"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {opt.description}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
           </CollapsiblePanel>

@@ -290,7 +290,10 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "tg115_list_task_groups",
         "title": "查询本地任务队列与任务组",
-        "description": "按状态筛选列出实时进行中任务与持久化离线任务组队列，支持 all / active / retry / done / dead。",
+        "description": (
+            "按状态筛选列出实时进行中任务与持久化离线任务组队列，支持 all / active / retry / done / dead、"
+            "服务端分页（page）与全库关键词搜索（query），并返回全库真实计数与自动重试预算状态。"
+        ),
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
         "inputSchema": {
             "type": "object",
@@ -306,7 +309,19 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "minimum": 1,
                     "maximum": 100,
                     "default": 30,
-                    "description": "返回最大条数（1-100，默认 30）",
+                    "description": "每页返回最大条数（1-100，默认 30）",
+                },
+                "page": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10000,
+                    "default": 1,
+                    "description": "页码（1-10000，默认 1）",
+                },
+                "query": {
+                    "type": "string",
+                    "default": "",
+                    "description": "可选全库搜索关键词（按文件夹名、任务组 ID、保存目录、资源名或磁力链接匹配）",
                 },
             },
         },
@@ -1088,6 +1103,8 @@ def _mask_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any
         masked["remembered_save_path"] = _mask_path(masked.get("remembered_save_path"))
 
     elif tool_name == "tg115_list_task_groups":
+        if masked.get("query"):
+            masked["query"] = "[MASKED_QUERY]"
         for item in masked.get("tasks") or []:
             if isinstance(item, dict):
                 item["title"] = _mask_non_empty(item.get("title"), "[MASKED_TASK]")
@@ -1743,7 +1760,7 @@ def _execute_tool_sync(
         force_refresh = raw_force
         status_data = get_status_payload(force=force_refresh)
         tg_status = tg_bot_manager.get_status()
-        tasks_data = list_unified_tasks_payload("all", limit=100)
+        tasks_data = list_unified_tasks_payload("all", page=1, page_size=1)
         theme_rt = get_runtime_theme_payload()
         raw_cp = (getattr(init, "bot_config", None) or {}).get("clean_policy") or {}
         clean_policy = {
@@ -1752,6 +1769,9 @@ def _execute_tool_sync(
         }
         payload: Dict[str, Any] = {
             "version": status_data.get("version"),
+            "upstream_base_version": status_data.get("upstream_base_version"),
+            "build_channel": status_data.get("build_channel"),
+            "git_commit": status_data.get("git_commit"),
             "server_time": status_data.get("server_time"),
             "updated_at": status_data.get("updated_at"),
             "updated_text": status_data.get("updated_text"),
@@ -1771,6 +1791,9 @@ def _execute_tool_sync(
             "notify_tg_on_web_download": status_data.get("notify_tg_on_web_download"),
             "docs_enabled": bool(status_data.get("docs_enabled", False)),
             "task_queue_summary": tasks_data.get("counts"),
+            "task_queue_persisted_summary": tasks_data.get("persisted_counts"),
+            "retry_queue_items": tasks_data.get("item_counts"),
+            "retry_budget": tasks_data.get("retry_budget") or status_data.get("retry_budget"),
             "active_theme": {
                 "active_theme": theme_rt.get("active_theme"),
                 "effective_theme": theme_rt.get("effective_theme"),
@@ -1790,11 +1813,46 @@ def _execute_tool_sync(
                 "status 必须为 all、active、retry、done 或 dead 之一",
             )
         limit = _parse_int_arg(args, "limit", 30, min_val=1, max_val=100)
-        res = list_unified_tasks_payload(_TASK_STATUS_FILTER_MAP[status_arg], limit=limit)
+        page = _parse_int_arg(args, "page", 1, min_val=1, max_val=10000)
+        raw_query = args.get("query", "")
+        if raw_query is not None and not isinstance(raw_query, str):
+            raise McpToolError("invalid_params", "参数 query 必须为字符串")
+        query_str = (raw_query or "").strip()[:200]
+        if mask_sensitive and query_str:
+            # 防侧信道：脱敏模式下不拿明文 query 扫描隐私标题/路径/链接，仅保留全量聚合计数与预算
+            res = list_unified_tasks_payload(
+                _TASK_STATUS_FILTER_MAP[status_arg],
+                limit=1,
+                page=1,
+                page_size=1,
+                query="",
+            )
+            tasks_list: List[Dict[str, Any]] = []
+            eff_page = 1
+            eff_total_matched = 0
+            eff_total_pages = 1
+        else:
+            res = list_unified_tasks_payload(
+                _TASK_STATUS_FILTER_MAP[status_arg],
+                limit=limit,
+                page=page,
+                page_size=limit,
+                query=query_str,
+            )
+            tasks_list = res.get("tasks") or []
+            eff_page = int(res.get("page") or page)
+            eff_total_matched = int(res.get("total_matched") if res.get("total_matched") is not None else len(tasks_list))
+            eff_total_pages = int(res.get("total_pages") or 1)
         counts = res.get("counts") or {}
+        persisted_counts = res.get("persisted_counts") or {}
         payload = {
             "status": status_arg,
+            "query": query_str,
             "limit": limit,
+            "page": eff_page,
+            "page_size": limit,
+            "total_matched": eff_total_matched,
+            "total_pages": eff_total_pages,
             "counts": {
                 "all": counts.get("all", 0),
                 "active": counts.get("run", 0),
@@ -1802,9 +1860,18 @@ def _execute_tool_sync(
                 "done": counts.get("done", 0),
                 "dead": counts.get("fail", 0),
             },
+            "persisted_counts": {
+                "all": persisted_counts.get("all", 0),
+                "active": persisted_counts.get("run", 0),
+                "retry": persisted_counts.get("retry", 0),
+                "done": persisted_counts.get("done", 0),
+                "dead": persisted_counts.get("fail", 0),
+            },
+            "item_counts": res.get("item_counts") or {"failed_items": 0, "due_retry_items": 0},
             "auto_retry_enabled": res.get("auto_retry_enabled"),
             "retry_max_wait_hours": res.get("retry_max_wait_hours"),
-            "tasks": res.get("tasks") or [],
+            "retry_budget": res.get("retry_budget"),
+            "tasks": tasks_list,
         }
 
     elif tool_name == "tg115_get_task_group":

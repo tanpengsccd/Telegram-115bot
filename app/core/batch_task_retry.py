@@ -15,6 +15,7 @@
 """
 
 from collections.abc import Mapping
+import inspect
 import json
 import os
 import threading
@@ -28,10 +29,12 @@ from app.utils.message_queue import add_task_to_queue, send_document_via_bot
 from app.utils.task_tracker import format_retry_task_name, get_active_tasks
 from app.utils.bot_settings import (
     BASE_RETRY_WAIT_SECONDS,
+    get_retry_budget_status,
     get_retry_max_wait_seconds,
     format_retry_cap_label,
     format_wait_duration,
     is_auto_retry_enabled,
+    record_retry_daily_usage,
 )
 from app.core.open_115_auth import _json_loads_no_duplicate_keys
 from app.core.open_115 import (
@@ -1227,15 +1230,18 @@ def _process_retry_group(
     *,
     manual: bool = False,
     _lock_acquired: bool = False,
+    max_submit_budget: Optional[int] = None,
 ) -> Dict:
     """
     处理一个任务组中到期的重试项：
     1. 拿组锁后按数据库最新行刷新，弃用任何过期快照；
     2. 检查云端状态（区分完整分页确认不存在 vs 查询异常/分页不完整状态未知）；
-    3. 云端已完成 -> 条件更新标 success 并仅删云端任务记录；
+    3. 云端已完成 -> 条件更新标 success 并仅删云端任务记录（不消耗重提预算）；
     4. 云端活跃 (status in (0, 1)) 或状态未知 -> 绝不删除、绝不标 dead、绝不重提，仅延后复查；
     5. 完整确认缺失或 status == -1 且本轮等待已达上限 -> 条件标记 dead；
-    6. 其余重新提交磁力，并把等待时间翻倍（手动立即重试不翻倍），全部写库带条件乐观锁校验。
+    6. 自动模式支持 max_submit_budget 截断：超出本轮预算的同组未提交项保持 failed 且不增加
+       retry_count、不提前标 dead，留待下轮继续消化；手动重试不受预算限制；
+    7. 其余重新提交磁力，并把等待时间翻倍（手动立即重试不翻倍），全部写库带条件乐观锁校验。
     """
     acquired_here = False
     if not _lock_acquired:
@@ -1246,22 +1252,34 @@ def _process_retry_group(
                 "submitted": 0,
                 "newly_succeeded": 0,
                 "newly_dead": 0,
+                "budget_deferred": 0,
                 "remaining": len(tasks or []),
                 "message": "该任务组正在执行重试，请稍后再试",
             }
         acquired_here = True
 
     try:
-        return _process_retry_group_impl(group_id, tasks, manual=manual)
+        return _process_retry_group_impl(
+            group_id,
+            tasks,
+            manual=manual,
+            max_submit_budget=max_submit_budget,
+        )
     finally:
         if acquired_here:
             _release_group(group_id)
 
 
-def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool = False) -> Dict:
+def _process_retry_group_impl(
+    group_id: str,
+    tasks: List[Dict],
+    *,
+    manual: bool = False,
+    max_submit_budget: Optional[int] = None,
+) -> Dict:
     group_info = get_batch_task_group_info(group_id)
     if not group_info:
-        return {"ok": False, "submitted": 0, "newly_succeeded": 0, "newly_dead": 0, "remaining": 0,
+        return {"ok": False, "submitted": 0, "newly_succeeded": 0, "newly_dead": 0, "budget_deferred": 0, "remaining": 0,
                 "message": "未找到该任务组记录"}
 
     if str(group_info.get("status") or "").strip() not in ("pending", "partial", "completed", "failed"):
@@ -1274,6 +1292,7 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
             "newly_dead": 0,
             "skipped_running": 0,
             "deferred_unknown": 0,
+            "budget_deferred": 0,
             "remaining": summary["failed"] + summary["dead"] + summary.get("path_unconfirmed", 0),
             "message": "该任务组目标目录尚未确认，已阻断重试以防投递到错误目录，请先修复目标目录",
         }
@@ -1289,6 +1308,7 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
             "newly_dead": 0,
             "skipped_running": 0,
             "deferred_unknown": 0,
+            "budget_deferred": 0,
             "remaining": summary["failed"] + summary["dead"],
             "message": "该任务组已无待处理的到期项（可能已被其他操作完成）",
         }
@@ -1302,6 +1322,8 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
     submitted = 0
     skipped_running = 0
     deferred_unknown = 0
+    budget_deferred = 0
+    resubmit_candidates: List[Tuple[Dict, Optional[Dict]]] = []
     to_resubmit: List[Dict] = []
     succeeded_ids: set = set()
     dead_ids: set = set()
@@ -1448,10 +1470,19 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
                         dead_ids.add(tid)
                 continue
 
-            if cloud_task and _is_cloud_failed(cloud_task):
-                # 仅在归属明确、账号未切换、哈希匹配且目录无冲突时删除失败任务记录，恒传 delete_source_file=False！
-                _safe_del_cloud_for_item(cloud_task, task, group_info)
-            to_resubmit.append(task)
+            resubmit_candidates.append((task, cloud_task))
+
+        if resubmit_candidates:
+            if not manual and max_submit_budget is not None:
+                allowed_budget = max(0, int(max_submit_budget))
+                if len(resubmit_candidates) > allowed_budget:
+                    budget_deferred = len(resubmit_candidates) - allowed_budget
+                    resubmit_candidates = resubmit_candidates[:allowed_budget]
+            for task, cloud_task in resubmit_candidates:
+                if cloud_task and _is_cloud_failed(cloud_task):
+                    # 仅在归属明确、账号未切换、哈希匹配且目录无冲突时删除失败任务记录，恒传 delete_source_file=False！
+                    _safe_del_cloud_for_item(cloud_task, task, group_info)
+                to_resubmit.append(task)
 
         if to_resubmit:
             submit_ok = retry_submit_to_115(to_resubmit, actual_path)
@@ -1647,6 +1678,7 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
             "submitted": submitted,
             "newly_succeeded": newly_succeeded,
             "newly_dead": newly_dead,
+            "budget_deferred": budget_deferred,
             "remaining": remaining,
             "message": str(e),
         }
@@ -1662,16 +1694,25 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
         and newly_succeeded == 0
         and newly_dead == 0
         and skipped_running == 0
+        and budget_deferred == 0
     )
     ok = (not all_deferred_unknown) and (
-        bool(submitted) or newly_succeeded > 0 or newly_dead > 0 or skipped_running > 0 or not to_resubmit
+        bool(submitted)
+        or newly_succeeded > 0
+        or newly_dead > 0
+        or skipped_running > 0
+        or budget_deferred > 0
+        or not to_resubmit
     )
     if all_deferred_unknown:
         msg = f"云端离线状态暂时无法确认（{deferred_unknown} 条已延后复查，未计失败也未盲目重提）"
     elif skipped_running > 0 and not submitted and newly_succeeded == 0 and newly_dead == 0:
         msg = f"有 {skipped_running} 条任务仍在云端排队/下载中，已保留继续等待"
+    elif budget_deferred > 0 and not submitted and newly_succeeded == 0 and newly_dead == 0:
+        msg = f"本轮自动重试预算已用尽，{budget_deferred} 条留待下轮继续消化"
     elif ok:
-        msg = f"本次重新提交 {submitted} 条，成功补全 {newly_succeeded} 条，剩余未完成 {remaining} 条"
+        budget_hint = f"，预算延后 {budget_deferred} 条" if budget_deferred > 0 else ""
+        msg = f"本次重新提交 {submitted} 条，成功补全 {newly_succeeded} 条{budget_hint}，剩余未完成 {remaining} 条"
     else:
         msg = "提交 115 离线任务失败（可能是配额不足或授权异常），10 分钟后自动再试"
     return {
@@ -1682,6 +1723,7 @@ def _process_retry_group_impl(group_id: str, tasks: List[Dict], *, manual: bool 
         "newly_dead": newly_dead,
         "skipped_running": skipped_running,
         "deferred_unknown": deferred_unknown,
+        "budget_deferred": budget_deferred,
         "remaining": remaining,
         "message": msg,
     }
@@ -1821,8 +1863,48 @@ def recover_orphaned_pending_tasks(
     return stats
 
 
+def _parse_usable_quota(quota_info, quota_reserve: int) -> Optional[int]:
+    """Parse 115 get_quota_info() payload into usable auto-retry quota after reserve buffer.
+    Returns None when quota_info is unavailable or not a valid dict (caller conservatively falls back)."""
+    if not isinstance(quota_info, Mapping):
+        return None
+    raw_count = quota_info.get("count")
+    raw_used = quota_info.get("used")
+    if (
+        raw_count is None
+        or raw_used is None
+        or isinstance(raw_count, bool)
+        or isinstance(raw_used, bool)
+    ):
+        return None
+    try:
+        total_q = int(raw_count)
+        used_q = int(raw_used)
+    except (TypeError, ValueError):
+        return None
+    if total_q < 0 or used_q < 0:
+        return None
+    surplus = max(0, total_q - used_q)
+    return max(0, surplus - max(0, int(quota_reserve)))
+
+
+def _fetch_pending_retry_tasks(limit: int, strategy: str) -> List[Dict]:
+    """Call get_pending_retry_tasks with strategy & limit while staying compatible with zero-arg test mocks."""
+    try:
+        sig = inspect.signature(get_pending_retry_tasks)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or ("limit" in params and "strategy" in params):
+            return get_pending_retry_tasks(limit=limit, strategy=strategy)
+        if "limit" in params:
+            return get_pending_retry_tasks(limit=limit)
+        return get_pending_retry_tasks()
+    except TypeError:
+        return get_pending_retry_tasks()
+
+
 def execute_batch_retry():
-    """调度器定期调用：先恢复超时孤立 pending 子项，再在自动重试开启时处理到期的 failed 项。"""
+    """调度器定期调用：先恢复超时孤立 pending 子项，再在自动重试开启时按预算与积压策略处理到期的 failed 项。"""
     # 1. 先扫描并恢复进程异常退出遗留的超时孤立 pending 子项
     try:
         recover_orphaned_pending_tasks(startup=False)
@@ -1834,15 +1916,80 @@ def execute_batch_retry():
         init.logger.debug("⏸ 自动重试开关已关闭，跳过本轮后台自动重试")
         return
 
-    retry_tasks = get_pending_retry_tasks()
+    # 2. 读取自动重试预算配置与当日已用计数（daily_limit==0 或 daily_remaining<=0 严格硬阻断，零 115 调用）
+    budget = get_retry_budget_status(include_backlog_counts=False)
+    per_round = int(budget.get("per_round") or 0)
+    daily_limit = int(budget.get("daily_limit") or 0)
+    daily_used = int(budget.get("daily_used") or 0)
+    daily_remaining = int(budget.get("daily_remaining") or 0)
+    quota_reserve = int(budget.get("quota_reserve") or 0)
+    backlog_strategy = str(budget.get("backlog_strategy") or "newest_first")
+
+    if daily_limit <= 0 or daily_remaining <= 0 or per_round <= 0:
+        init.logger.info(
+            f"⏸ 自动重试每日预算已耗尽或已设为 0，跳过本轮（零 115 调用）："
+            f"daily_used={daily_used}, daily_limit={daily_limit}, daily_remaining={daily_remaining}, per_round={per_round}"
+        )
+        return
+
+    round_budget = min(per_round, daily_remaining)
+
+    # 3. 若 115 客户端就绪，先按积压策略检查是否存在到期任务，再仅调用一次 get_quota_info() 核验预留配额缓冲
+    retry_tasks = _fetch_pending_retry_tasks(
+        limit=max(100, round_budget * 3),
+        strategy=backlog_strategy,
+    )
     if not retry_tasks:
         init.logger.debug("✨ 当前没有到期的重试任务")
         return
 
+    effective_budget = round_budget
+    usable_quota: Optional[int] = None
+    client = getattr(init, "openapi_115", None)
+    if client is not None and callable(getattr(client, "get_quota_info", None)):
+        try:
+            quota_info = client.get_quota_info()
+            usable_quota = _parse_usable_quota(quota_info, quota_reserve)
+        except RateLimitAPIError as e:
+            init.logger.warn(f"⏸ 本轮自动重试查询 115 配额触发访问上限，跳过本轮: {e}")
+            return
+        except Exception as e:
+            init.logger.warn(f"⚠️ 本轮自动重试预检 115 配额异常，保守沿用轮次预算由下游兜底: {e}")
+            usable_quota = None
+
+    if usable_quota is not None:
+        if usable_quota <= 0:
+            init.logger.warn(
+                f"⏸ 115 剩余离线配额不足以保留手动下载缓冲（quota_reserve={quota_reserve}，usable_quota=0），"
+                f"已中止本轮自动重试以保护手动下载配额"
+            )
+            return
+        effective_budget = min(round_budget, usable_quota)
+
     group_ids = list(dict.fromkeys(task['group_id'] for task in retry_tasks if task.get('group_id')))
 
-    init.logger.info(f"🔄 本轮有 {len(retry_tasks)} 条到期重试任务，涉及 {len(group_ids)} 个任务组")
+    init.logger.info(
+        f"🔄 本轮有 {len(retry_tasks)} 条到期重试任务（涉及 {len(group_ids)} 组），"
+        f"策略={backlog_strategy}，本轮预算={effective_budget}"
+        f"（per_round={per_round}, daily_remaining={daily_remaining}, quota_reserve={quota_reserve}"
+        f"{'' if usable_quota is None else f', usable_quota={usable_quota}'}）"
+    )
+
+    remaining_budget = effective_budget
+    total_submitted_round = 0
+    total_succeeded_round = 0
+    total_dead_round = 0
+    total_budget_deferred_round = 0
+    groups_processed = 0
+    round_recorded = False
+
     for group_id in group_ids:
+        if remaining_budget <= 0:
+            init.logger.info(
+                f"⏹ 本轮自动重试提交预算已用尽（已提交 {total_submitted_round}/{effective_budget}），"
+                f"剩余任务组留待下轮继续消化"
+            )
+            break
         if not _try_acquire_group(group_id):
             init.logger.info(f"⏭ 任务组 {group_id} 正在重试中，本轮定时调度跳过")
             continue
@@ -1852,10 +1999,26 @@ def execute_batch_retry():
             if not fresh_tasks:
                 init.logger.info(f"⏭ 任务组 {group_id} 在获取组锁后已无到期 failed 项，跳过")
                 continue
-            res = _process_retry_group(group_id, fresh_tasks, _lock_acquired=True)
-            if isinstance(res, dict) and res.get("rate_limited"):
-                init.logger.warn(f"⏸ 本轮自动重试因 115 访问上限中止后续任务组: {res.get('message')}")
-                break
+            res = _process_retry_group(
+                group_id,
+                fresh_tasks,
+                _lock_acquired=True,
+                max_submit_budget=remaining_budget,
+            )
+            groups_processed += 1
+            if isinstance(res, dict):
+                grp_submitted = max(0, int(res.get("submitted") or 0))
+                total_succeeded_round += max(0, int(res.get("newly_succeeded") or 0))
+                total_dead_round += max(0, int(res.get("newly_dead") or 0))
+                total_budget_deferred_round += max(0, int(res.get("budget_deferred") or 0))
+                if grp_submitted > 0:
+                    total_submitted_round += grp_submitted
+                    remaining_budget = max(0, remaining_budget - grp_submitted)
+                    record_retry_daily_usage(grp_submitted, round_increment=(not round_recorded))
+                    round_recorded = True
+                if res.get("rate_limited"):
+                    init.logger.warn(f"⏸ 本轮自动重试因 115 访问上限中止后续任务组: {res.get('message')}")
+                    break
         except RateLimitAPIError as e:
             init.logger.warn(f"⏸ 本轮自动重试因 115 访问上限中止后续任务组: {e}")
             break
@@ -1863,7 +2026,13 @@ def execute_batch_retry():
             init.logger.error(f"❌ 处理任务组 {group_id} 重试失败: {e}")
         finally:
             _release_group(group_id)
-    init.logger.info("✅ 本轮到期重试处理完成")
+
+    init.logger.info(
+        f"✅ 本轮到期重试处理完成：策略={backlog_strategy}，本轮预算={effective_budget}，"
+        f"实际提交={total_submitted_round}，剩余预算={remaining_budget}，"
+        f"补全成功={total_succeeded_round}，标记死任务={total_dead_round}，"
+        f"预算延后={total_budget_deferred_round}，处理组={groups_processed}/{len(group_ids)}"
+    )
 
 
 def retry_batch_group_now(group_id: str) -> Dict:
@@ -1918,7 +2087,13 @@ def retry_batch_group_now(group_id: str) -> Dict:
                 "remaining": 0,
                 "message": "该任务组没有需要重试的未完成项",
             }
-        return _process_retry_group(group_id, items, manual=True, _lock_acquired=True)
+        return _process_retry_group(
+            group_id,
+            items,
+            manual=True,
+            _lock_acquired=True,
+            max_submit_budget=None,
+        )
     finally:
         _release_group(group_id)
 

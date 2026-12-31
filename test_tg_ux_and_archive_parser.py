@@ -191,7 +191,7 @@ def test_semantic_button_colors_across_panels_and_dialogs():
     assert qm["待重试 0"][1] is None
     assert qm["☁️ 115云端任务"][1] == BTN_PRIMARY
     assert qm["🔄 刷新"][1] is None
-    assert qm["🗑 清空已完成记录"][1] == BTN_DANGER
+    assert qm["🗑 清空全部已完成记录 (1 组)"][1] == BTN_DANGER
 
     # 4) Retry cap view: current cap = primary, toggle ON button = success, toggle OFF button = neutral
     from app.utils.bot_settings import set_auto_retry_enabled, set_retry_max_wait_hours

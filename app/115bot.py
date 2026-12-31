@@ -24,10 +24,11 @@ from app.core.tg_bot_manager import (
     send_start_message,
     tg_bot_manager,
 )
+from app.version import BOT_VERSION, get_build_meta
 
 
 def get_version(md_format=False):
-    version = "v3.2.13"
+    version = BOT_VERSION
     if md_format:
         return escape_markdown(version, version=2)
     return version

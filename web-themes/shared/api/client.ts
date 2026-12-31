@@ -134,8 +134,53 @@ export interface OperationRecord {
   created_text: string
 }
 
+export type RetryBacklogStrategy = 'newest_first' | 'oldest_first' | 'recent_only_7d'
+
+export interface RetryBudgetStatus {
+  per_round: number
+  daily_limit: number
+  daily_used: number
+  daily_remaining: number
+  daily_rounds: number
+  daily_date: string
+  last_run_at?: number | null
+  quota_reserve: number
+  backlog_strategy: RetryBacklogStrategy | string
+  backlog_strategy_label: string
+  backlog_groups: number
+  backlog_items: number
+  due_items: number
+}
+
+export interface RetryBacklogStrategyOption {
+  value: RetryBacklogStrategy | string
+  label: string
+  description: string
+}
+
+export interface RetryBudgetOptions {
+  per_round: number[]
+  daily: number[]
+  quota_reserve: number[]
+  backlog_strategies: RetryBacklogStrategyOption[]
+}
+
+export const SETTINGS_QUICK_FIELDS = [
+  'auto_retry_enabled',
+  'retry_max_wait_hours',
+  'retry_budget_per_round',
+  'retry_budget_daily',
+  'retry_quota_reserve',
+  'retry_backlog_strategy',
+  'notify_tg_on_web_download',
+  'default_save_path',
+] as const
+
 export interface StatusResponse {
   version?: string
+  upstream_base_version?: string
+  build_channel?: string
+  git_commit?: string
   authorized: boolean
   can_qr_auth?: boolean
   account?: AccountInfo | null
@@ -146,6 +191,7 @@ export interface StatusResponse {
   categories?: CategoryFolder[]
   auto_retry_enabled?: boolean
   retry_max_wait_label?: string
+  retry_budget?: RetryBudgetStatus
   notify_tg_on_web_download?: boolean
   recent_operations?: OperationRecord[]
   updated_text?: string
@@ -236,11 +282,53 @@ export interface UnifiedTaskItem {
   created_text: string
 }
 
+export interface TaskItemCounts {
+  failed_items: number
+  due_retry_items: number
+}
+
+export interface ListTasksOptions {
+  page?: number
+  pageSize?: number
+  q?: string
+  limit?: number
+}
+
+export interface ClearPreviewResponse {
+  ok: boolean
+  category: 'done' | 'fail' | string
+  label: string
+  scope: string
+  group_count: number
+  item_count: number
+  oldest_created_at?: number | null
+  newest_created_at?: number | null
+  oldest_created_text?: string | null
+  newest_created_text?: string | null
+}
+
+export interface ClearGroupsResponse {
+  ok?: boolean
+  category?: 'done' | 'fail' | string
+  removed: number
+  removed_items?: number
+}
+
 export interface TasksListResponse {
+  filter?: string
+  query?: string
+  page?: number
+  page_size?: number
+  total_matched?: number
+  total_pages?: number
   tasks: UnifiedTaskItem[]
   counts: TaskCounts
+  persisted_counts?: TaskCounts
+  item_counts?: TaskItemCounts
   auto_retry_enabled?: boolean
+  retry_max_wait_hours?: number
   retry_max_wait_label?: string
+  retry_budget?: RetryBudgetStatus
 }
 
 export interface TaskDetailItem {
@@ -329,6 +417,12 @@ export interface SettingsPayload {
   retry_wait_chain?: string
   retry_attempt_count?: number
   auto_retry_guide_html?: string
+  retry_budget_per_round?: number
+  retry_budget_daily?: number
+  retry_quota_reserve?: number
+  retry_backlog_strategy?: RetryBacklogStrategy | string
+  retry_budget?: RetryBudgetStatus
+  retry_budget_options?: RetryBudgetOptions
   notify_tg_on_web_download: boolean
   default_save_path?: string
 }
@@ -601,6 +695,12 @@ export interface FullConfigPayload {
   strm_root?: string
   emby_server?: string
   emby_api_key?: string
+  auto_retry_enabled?: boolean
+  retry_max_wait_hours?: number
+  retry_budget_per_round?: number
+  retry_budget_daily?: number
+  retry_quota_reserve?: number
+  retry_backlog_strategy?: RetryBacklogStrategy | string
   cloud_extract?: {
     enabled?: boolean
     qr_app?: CloudExtractQrApp
@@ -1359,8 +1459,23 @@ export const api = {
     }),
 
   // Unified Task Queue
-  listTasks: (filter = 'all', limit = 100) =>
-    apiRequest<TasksListResponse>(`/api/v1/tasks?filter=${encodeURIComponent(filter)}&limit=${limit}`),
+  listTasks: (filter = 'all', limitOrOpts?: number | ListTasksOptions) => {
+    const qs = new URLSearchParams()
+    qs.set('filter', filter || 'all')
+    if (typeof limitOrOpts === 'number') {
+      qs.set('limit', String(limitOrOpts))
+    } else if (limitOrOpts && typeof limitOrOpts === 'object') {
+      if (limitOrOpts.page !== undefined) qs.set('page', String(limitOrOpts.page))
+      if (limitOrOpts.pageSize !== undefined) qs.set('page_size', String(limitOrOpts.pageSize))
+      if (limitOrOpts.limit !== undefined) qs.set('limit', String(limitOrOpts.limit))
+      if (limitOrOpts.q !== undefined && limitOrOpts.q.trim() !== '') {
+        qs.set('q', limitOrOpts.q.trim())
+      }
+    } else {
+      qs.set('limit', '100')
+    }
+    return apiRequest<TasksListResponse>(`/api/v1/tasks?${qs.toString()}`)
+  },
   getLiveTask: (taskId: string) =>
     apiRequest<LiveTaskDetailResponse>(`/api/v1/tasks/live/${encodeURIComponent(taskId)}`),
   getGroupDetail: (groupId: string, page = 1, mode: 'all' | 'failed' = 'all') =>
@@ -1392,8 +1507,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ group_ids }),
     }),
+  previewClearGroups: (category: 'done' | 'fail') =>
+    apiRequest<ClearPreviewResponse>(
+      `/api/v1/tasks/groups/clear-preview?category=${encodeURIComponent(category)}`,
+    ),
   clearGroups: (category: 'done' | 'fail') =>
-    apiRequest<{ removed: number }>(`/api/v1/tasks/groups?category=${category}`, {
+    apiRequest<ClearGroupsResponse>(`/api/v1/tasks/groups?category=${encodeURIComponent(category)}`, {
       method: 'DELETE',
     }),
 
@@ -1421,6 +1540,10 @@ export const api = {
   updateSettings: (payload: {
     auto_retry_enabled?: boolean
     retry_max_wait_hours?: number
+    retry_budget_per_round?: number
+    retry_budget_daily?: number
+    retry_quota_reserve?: number
+    retry_backlog_strategy?: RetryBacklogStrategy | string
     notify_tg_on_web_download?: boolean
     default_save_path?: string
   }) =>

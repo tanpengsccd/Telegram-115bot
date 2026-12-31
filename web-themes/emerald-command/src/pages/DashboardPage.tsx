@@ -40,6 +40,7 @@ import {
   type QrSession,
   type StatusResponse,
   type TaskCounts,
+  type TaskItemCounts,
   type TgStatus,
 } from '@shared/api/client'
 import {
@@ -230,6 +231,7 @@ export default function DashboardPage({
     done: 0,
     fail: 0,
   })
+  const [taskItemCounts, setTaskItemCounts] = useState<TaskItemCounts | null>(null)
   const [loading, setLoading] = useState(!initialCache)
   // P1-03A: Do not expose stale cached audit stream before live UID confirmation on this mount
   const [ops, setOps] = useState<OperationRecord[]>([])
@@ -464,11 +466,12 @@ export default function DashboardPage({
 
       if (identityLost || accountSwitched || firstVerifiedScope) {
         setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
+        setTaskItemCounts(null)
       }
       if (hasVerifiedScope) {
         // Fetch tasks strictly bound to the newly verified account & postStatusEpoch
         api
-          .listTasks('all', 200)
+          .listTasks('all', { page: 1, pageSize: 20 })
           .then((freshTasks) => {
             if (
               !mountedRef.current ||
@@ -480,6 +483,7 @@ export default function DashboardPage({
             }
             setCachedTasks(freshTasks, postStatusEpoch)
             setTaskCounts(freshTasks.counts)
+            setTaskItemCounts(freshTasks.item_counts || null)
           })
           .catch(() => {})
       }
@@ -496,6 +500,7 @@ export default function DashboardPage({
       setQuickSubmitting(false)
       setConfirmReauth(false)
       setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
+      setTaskItemCounts(null)
       setOps([])
       if (!getCachedStatus()) {
         setData(null)
@@ -527,7 +532,7 @@ export default function DashboardPage({
     try {
       const [opsRes, tasksRes] = await Promise.all([
         api.operations(15),
-        api.listTasks('all', 200).catch(() => null),
+        api.listTasks('all', { page: 1, pageSize: 20 }).catch(() => null),
       ])
       if (
         !mountedRef.current ||
@@ -554,6 +559,7 @@ export default function DashboardPage({
       if (tasksRes) {
         setCachedTasks(tasksRes, startEpoch)
         setTaskCounts(tasksRes.counts)
+        setTaskItemCounts(tasksRes.item_counts || null)
       }
     } catch {
       // silent background refresh
@@ -666,6 +672,7 @@ export default function DashboardPage({
   const visibleTaskCounts: TaskCounts = identityVerified
     ? taskCounts
     : { all: 0, run: 0, retry: 0, done: 0, fail: 0 }
+  const visibleTaskItemCounts: TaskItemCounts | null = identityVerified ? taskItemCounts : null
   const visibleOps: OperationRecord[] = identityVerified ? ops : []
 
   const handleQuickSubmit = async (e: React.FormEvent) => {
@@ -761,6 +768,7 @@ export default function DashboardPage({
           setOps([])
           setRateLimitedNotice(null)
           setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
+          setTaskItemCounts(null)
           toast.success('115 开放平台扫码授权成功')
           window.setTimeout(() => {
             setQrOpen(false)
@@ -896,6 +904,7 @@ export default function DashboardPage({
         setQuickPath('')
         setOps([])
         setTaskCounts({ all: 0, run: 0, retry: 0, done: 0, fail: 0 })
+        setTaskItemCounts(null)
       }
     })
     return () => {
@@ -1185,11 +1194,25 @@ export default function DashboardPage({
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
-            <span>重试：{data?.auto_retry_enabled ? data.retry_max_wait_label || '开启' : '关闭'}</span>
+            <span
+              className="truncate"
+              title={
+                data?.retry_budget
+                  ? `每轮 ${data.retry_budget.per_round} 条 · 每日 ${data.retry_budget.daily_used}/${data.retry_budget.daily_limit} 条 · ${data.retry_budget.backlog_strategy_label}`
+                  : undefined
+              }
+            >
+              重试：
+              {data?.auto_retry_enabled
+                ? data.retry_budget
+                  ? `今日 ${data.retry_budget.daily_used}/${data.retry_budget.daily_limit}`
+                  : data.retry_max_wait_label || '开启'
+                : '关闭'}
+            </span>
             <button
               type="button"
               onClick={() => onNavigate('settings', 'general')}
-              className="hover:underline font-medium"
+              className="hover:underline font-medium shrink-0"
               style={{ color: 'var(--accent-ink)' }}
             >
               通知：{data?.notify_tg_on_web_download ? '开' : '关'}
@@ -1218,7 +1241,7 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--info-soft)', color: 'var(--info)', border: '1px solid var(--info-border)' }}
               title="筛选进行中的任务"
             >
-              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.run ?? 0) : '—'}</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.run ?? 0).toLocaleString() : '—'}</div>
               <div className="text-xs">进行</div>
             </button>
             <button
@@ -1226,9 +1249,13 @@ export default function DashboardPage({
               onClick={() => onNavigate('tasks', undefined, false, 'retry')}
               className="rounded-lg px-1.5 py-1 text-center transition-transform active:scale-[0.96] cursor-pointer"
               style={{ backgroundColor: 'var(--warning-soft)', color: 'var(--warning)', border: '1px solid var(--warning-border)' }}
-              title="筛选待重试的任务"
+              title={
+                visibleTaskItemCounts && visibleTaskItemCounts.failed_items > 0
+                  ? `待重试 ${visibleTaskCounts.retry ?? 0} 组 · 共 ${visibleTaskItemCounts.failed_items.toLocaleString()} 条未完成链接`
+                  : '筛选待重试的任务'
+              }
             >
-              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.retry ?? 0) : '—'}</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.retry ?? 0).toLocaleString() : '—'}</div>
               <div className="text-xs">重试</div>
             </button>
             <button
@@ -1238,7 +1265,7 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--success-soft)', color: 'var(--success)', border: '1px solid var(--success-border)' }}
               title="筛选已完成的任务"
             >
-              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.done ?? 0) : '—'}</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.done ?? 0).toLocaleString() : '—'}</div>
               <div className="text-xs">完成</div>
             </button>
             <button
@@ -1248,10 +1275,24 @@ export default function DashboardPage({
               style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)', border: '1px solid var(--danger-border)' }}
               title="直达已失败任务列表 (?tab=tasks&filter=fail)"
             >
-              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.fail ?? 0) : '—'}</div>
+              <div className="text-xs font-bold">{identityVerified ? (visibleTaskCounts.fail ?? 0).toLocaleString() : '—'}</div>
               <div className="text-xs">失败</div>
             </button>
           </div>
+          {identityVerified && visibleTaskItemCounts && visibleTaskItemCounts.failed_items > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate('tasks', undefined, false, 'retry')}
+              className="block w-full min-w-0 text-left text-xs tabular-nums hover:underline truncate cursor-pointer"
+              style={{ color: 'var(--warning)' }}
+              title="点击进入待重试任务列表"
+            >
+              待重试未完成链接：{visibleTaskItemCounts.failed_items.toLocaleString()} 条
+              {visibleTaskItemCounts.due_retry_items > 0
+                ? `（${visibleTaskItemCounts.due_retry_items.toLocaleString()} 条已到期）`
+                : ''}
+            </button>
+          )}
         </div>
       </section>
 

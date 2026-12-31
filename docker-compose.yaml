@@ -1,21 +1,31 @@
 services:
-  115-bot:
-    container_name: tg-bot-115
+  telegram-115bot:
+    build: .
+    # 如需启用内置 Playwright Chromium 浏览器抓取，或自定义版本构建元信息，可改用：
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    #   args:
+    #     INSTALL_PLAYWRIGHT: "true"
+    #     APP_BUILD_CHANNEL: "stable"
+    #     APP_GIT_COMMIT: "unknown"
+    image: telegram-115bot:local
+    container_name: telegram-115bot
+    restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
       DATA_DIR: /config
       TEMP_DIR: /tmp
-      # 填写代理如果需要的话
-      # HTTP_PROXY: http://your_http_proxy:proxy_port
-      # HTTPS_PROXY: http://your_https_proxy:proxy_port
-      # NO_PROXY: localhost,127.0.0.1,::1  # 根据实际需要添加其他不需代理的地址
-    image: qiqiandfei/115-bot:latest
-    # privileged: True
-    restart: unless-stopped
+      WEB_PORT: "8115"
+      # 如需通过代理访问 Telegram 或外部接口，请取消注释并修改：
+      # HTTP_PROXY: http://192.0.2.10:7890
+      # HTTPS_PROXY: http://192.0.2.10:7890
+      # NO_PROXY: localhost,127.0.0.1,::1
     ports:
-      - "8115:8115" # Web 控制台与 REST API 端口
+      - "8115:8115" # Web 控制台、REST API 与原生 MCP 服务端口
     volumes:
-      - /to/your/path/config:/config  # 配置目录
-      - /to/your/path/tmp:/tmp        # 临时目录
-      - /to/your/path/media:/media    # 媒体目录（软链目录）
-      - /to/your/path/CloudNAS:/CloudNAS:rslave # CD2挂载目录
+      - ./config:/config # 持久化配置、SQLite 数据库与用户自定义皮肤
+      - ./tmp:/tmp       # 运行日志与临时文件目录
+      # 如需生成 .strm 软链并联动 Emby / CloudDrive2，请按需取消注释并改为宿主机实际路径：
+      # - /path/to/media:/media
+      # - /path/to/CloudNAS:/CloudNAS:rslave

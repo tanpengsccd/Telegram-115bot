@@ -12,7 +12,7 @@
 [![Web UI](https://img.shields.io/badge/Web%20UI-Dual%20Theme%20PWA-6366F1?style=flat-square)](THEME_DEVELOP.md)
 [![License](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)](LICENSE)
 
-[English](README_EN.md) · [部署指南](docs/DEPLOY.md) · [AI / MCP 接入（25 工具）](docs/AI-MCP.md) · [完整使用手册](docs/GUIDE.md) · [架构与安全](docs/ARCHITECTURE.md)
+[English](README_EN.md) · [部署指南](docs/DEPLOY.md) · [AI / MCP 接入（25 工具）](docs/AI-MCP.md) · [完整使用手册](docs/GUIDE.md) · [架构与安全](docs/ARCHITECTURE.md) · [版本与上游同步](docs/UPSTREAM_SYNC.md)
 
 </div>
 
@@ -74,7 +74,7 @@ flowchart LR
 ## 30 秒极速上手
 
 ```bash
-# 1. 启动服务（Docker Compose 推荐，或宿主机 Python 3.12+）
+# 1. 启动服务（自包含多阶段 Docker Compose 一键构建运行，无需预建基础镜像）
 docker compose up -d
 # 2. 浏览器访问 http://198.51.100.10:8115，按 3 步 Web 向导完成管理员初始化与 115 扫码授权
 ```
@@ -117,6 +117,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | [docs/AI-MCP.md](docs/AI-MCP.md) | 25 个 `tg115_*` MCP 工具完整清单、文档/压缩包解析 API 与 Stdio 桥接 |
 | [docs/GUIDE.md](docs/GUIDE.md) | TG Bot 折叠面板/彩色按钮/压缩包提取、115 云端在线解压与防误删清理详解 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统分层架构、账号锁头与防跨号隔离、配置脱敏与权限模型 |
+| [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md) | 独立版本真源（`v4.0.0`）与上游 `v3.2.13 → v3.5.3` 评估及移植记录 |
 | [THEME_DEVELOP.md](THEME_DEVELOP.md) | 插件化 Web 皮肤开发契约与自定义皮肤打包规范 |
 
 致谢上游 [qiqiandfei/Telegram-115bot](https://github.com/qiqiandfei/Telegram-115bot) 与 [p115client](https://github.com/ChenyangGao/p115client) · 基于 [MIT License](LICENSE) 开源。

@@ -21,6 +21,7 @@ from app.core.config_store import has_valid_tg_config
 from app.utils import message_queue as mq
 from app.utils.logger import redact_secret_text
 from app.utils.reaction import REACTION_ERROR, REACTION_PROCESSING, set_message_reaction_safe
+from app.version import BOT_VERSION
 
 INVALID_TOKEN_ERROR_TEXT = "telegram_invalid_token: Bot Token 无效或已被吊销"
 
@@ -135,7 +136,7 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
         init.logger.debug(f"发送异常反馈消息失败: {redact_secret_text(str(notify_err))}")
 
 
-def send_start_message(version: str = "v3.2.13"):
+def send_start_message(version: str = BOT_VERSION):
     if init.openapi_115 is None or not init.get_primary_user():
         return
     line1, line2, line3, line4 = init.openapi_115.welcome_message()

@@ -75,6 +75,7 @@ from app.handlers.menu_views import (
     _get_local_batch_db_stats,
     _load_queue_groups,
     build_batch_group_detail_view,
+    build_clear_queue_confirm_view,
     build_cloud_item_view,
     build_cloud_tasks_view,
     build_help_text,

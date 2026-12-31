@@ -38,6 +38,7 @@ import {
   type QrSession,
   type StatusResponse,
   type TaskCounts,
+  type TaskItemCounts,
 } from '@shared/api/client'
 import {
   scrollToSettingAnchor,
@@ -116,6 +117,7 @@ export default function DashboardPage({
   const [loadError, setLoadError] = useState<string | null>(null)
   // P1-03A: Do not expose stale cached task counts or audit stream before live UID confirmation on this mount
   const [taskCounts, setTaskCounts] = useState<TaskCounts | null>(null)
+  const [taskItemCounts, setTaskItemCounts] = useState<TaskItemCounts | null>(null)
   const [ops, setOps] = useState<OperationRecord[]>([])
   const [opsLoading, setOpsLoading] = useState(false)
 
@@ -196,7 +198,7 @@ export default function DashboardPage({
     const startAuthGen = getAuthSessionGen()
     const startEpoch = expectedEpoch ?? getClientCacheEpoch()
     try {
-      const res = await api.listTasks('all', 200)
+      const res = await api.listTasks('all', { page: 1, pageSize: 20 })
       if (
         !mountedRef.current ||
         seq !== tasksSeqRef.current ||
@@ -210,6 +212,7 @@ export default function DashboardPage({
       }
       setCachedTasks(res, startEpoch)
       setTaskCounts(res.counts || null)
+      setTaskItemCounts(res.item_counts || null)
     } catch {
       // Non-blocking KPI summary fetch
     }
@@ -306,6 +309,7 @@ export default function DashboardPage({
         // P1-03C: Immediately wipe stale account's failed/queue task KPI counts
         tasksSeqRef.current += 1
         setTaskCounts(null)
+        setTaskItemCounts(null)
       }
       if (hasVerifiedScope) {
         void loadTaskSummary(postStatusEpoch, incomingScope, seq)
@@ -328,6 +332,7 @@ export default function DashboardPage({
       setConfirmReauth(false)
       setOps([])
       setTaskCounts(null)
+      setTaskItemCounts(null)
       // Clear stale account UI if no valid cache exists for current epoch
       if (!getCachedStatus()) {
         setData(null)
@@ -504,6 +509,7 @@ export default function DashboardPage({
             setData(null)
             setOps([])
             setTaskCounts(null)
+            setTaskItemCounts(null)
             toast.success('115 扫码授权成功')
             window.setTimeout(() => {
               setQrOpen(false)
@@ -551,6 +557,7 @@ export default function DashboardPage({
   const visibleQuota = verifiedData?.quota ?? null
   const visibleOps = identityVerified ? ops : []
   const visibleTaskCounts = identityVerified ? taskCounts : null
+  const visibleTaskItemCounts = identityVerified ? taskItemCounts : null
   const isUnauthorized = Boolean(resolvedStatus && !resolvedStatus.authorized)
   const isAuthorizedPendingProfile = Boolean(resolvedStatus?.authorized && !verifiedAccount)
   const canQrAuth = (resolvedStatus ?? data)?.can_qr_auth !== false
@@ -640,6 +647,7 @@ export default function DashboardPage({
         setLoadError(null)
         setOps([])
         setTaskCounts(null)
+        setTaskItemCounts(null)
       }
     })
     return () => {
@@ -693,6 +701,8 @@ export default function DashboardPage({
   const failedCount = visibleTaskCounts?.fail ?? 0
   const runningCount = visibleTaskCounts?.run ?? 0
   const retryCount = visibleTaskCounts?.retry ?? 0
+  const failedItemsCount = visibleTaskItemCounts?.failed_items ?? 0
+  const dueRetryItemsCount = visibleTaskItemCounts?.due_retry_items ?? 0
 
   return (
     <motion.div
@@ -1128,14 +1138,19 @@ export default function DashboardPage({
                       className="px-1.5 py-0.2 rounded-full text-xs font-semibold"
                       style={{ backgroundColor: 'var(--info-soft)', color: 'var(--info)' }}
                     >
-                      {runningCount} 进行
+                      {runningCount.toLocaleString()} 进行
                     </span>
                   )}
                 </button>
-                {retryCount > 0 && (
+                {(retryCount > 0 || failedItemsCount > 0) && (
                   <button
                     type="button"
                     onClick={() => onNavigate('tasks', undefined, false, 'retry')}
+                    title={
+                      dueRetryItemsCount > 0
+                        ? `共 ${failedItemsCount.toLocaleString()} 条未完成链接，其中 ${dueRetryItemsCount.toLocaleString()} 条已到期可重试`
+                        : '查看全部待重试任务组'
+                    }
                     className="h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 tabular-nums cursor-pointer transition-transform active:scale-[0.97]"
                     style={{
                       backgroundColor: 'var(--warning-soft)',
@@ -1143,8 +1158,11 @@ export default function DashboardPage({
                       border: '1px solid var(--warning-border)',
                     }}
                   >
-                    待重试 {retryCount}
-                    <ArrowRight className="w-3 h-3" />
+                    <span>
+                      待重试 {retryCount.toLocaleString()} 组
+                      {failedItemsCount > 0 ? ` · ${failedItemsCount.toLocaleString()} 条链接` : ''}
+                    </span>
+                    <ArrowRight className="w-3 h-3 shrink-0" />
                   </button>
                 )}
                 <button
@@ -1166,7 +1184,7 @@ export default function DashboardPage({
                   }
                 >
                   {identityVerified && failedCount > 0 && <AlertCircle className="w-3.5 h-3.5" />}
-                  <span>失败任务 {identityVerified && visibleTaskCounts ? failedCount : '—'}</span>
+                  <span>失败任务 {identityVerified && visibleTaskCounts ? failedCount.toLocaleString() : '—'}</span>
                   <ArrowRight className="w-3 h-3" />
                 </button>
                 <button
@@ -1283,10 +1301,19 @@ export default function DashboardPage({
                       onNavigate('settings', 'general')
                       scrollToSettingAnchor('auto-retry')
                     }}
-                    className="font-medium tabular-nums hover:underline cursor-pointer"
+                    title={
+                      data?.retry_budget
+                        ? `每轮上限 ${data.retry_budget.per_round} 条 · 每日上限 ${data.retry_budget.daily_limit} 条 · ${data.retry_budget.backlog_strategy_label}`
+                        : undefined
+                    }
+                    className="font-medium tabular-nums hover:underline cursor-pointer truncate"
                     style={{ color: 'var(--text-primary)' }}
                   >
-                    {data?.auto_retry_enabled ? `开启 · ${data.retry_max_wait_label}` : '关闭'}
+                    {data?.auto_retry_enabled
+                      ? data.retry_budget
+                        ? `开启 · 今日 ${data.retry_budget.daily_used}/${data.retry_budget.daily_limit} 条`
+                        : `开启 · ${data.retry_max_wait_label}`
+                      : '关闭'}
                   </button>
                 </div>
 

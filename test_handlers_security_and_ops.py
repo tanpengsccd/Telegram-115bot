@@ -1273,8 +1273,10 @@ def test_p1_16_p3_02_p3_03_container_aria2_removal_readme_and_submodule_split():
     dockerfile_base = Path(os.path.join(ROOT_DIR, "Dockerfile.base")).read_text(encoding="utf-8")
     compose = Path(os.path.join(ROOT_DIR, "docker-compose.yaml")).read_text(encoding="utf-8")
 
-    assert "ARG BASE_IMAGE=115bot:base" in dockerfile
-    assert "FROM ${BASE_IMAGE}" in dockerfile
+    assert "FROM node:22-alpine AS themes-builder" in dockerfile
+    assert "FROM python:3.13-slim" in dockerfile
+    assert "ARG INSTALL_PLAYWRIGHT=false" in dockerfile
+    assert "ARG BASE_IMAGE=115bot:base" not in dockerfile
     assert "WORKDIR /srv/app" in dockerfile
     assert "COPY ./app /srv/app/app" in dockerfile
     assert "COPY --from=themes-builder /build/app/web/themes /srv/app/app/web/themes" in dockerfile

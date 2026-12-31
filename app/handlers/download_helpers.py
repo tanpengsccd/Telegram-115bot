@@ -21,6 +21,11 @@ import init
 from app.core.open_115 import RateLimitAPIError
 from app.utils.archive_link_parser import is_supported_archive_document
 from app.utils.file_link_parser import is_supported_link_document
+from app.utils.strm_path import (
+    safe_path_component,
+    safe_relative_path,
+    write_strm_atomically,
+)
 from app.utils.tg_ui import (
     TG_CAPTION_LIMIT,
     clip_html_lines_to_budget,
@@ -569,8 +574,9 @@ def create_strm_file(new_name, file_list):
             init.logger.warn(f"拒绝越界或非法的 strm 目录路径: {new_name!r}")
             return
 
+        safe_rel_dir = safe_relative_path(relative_path)
         cd2_mount_path = (cd2_mount_root / relative_path).resolve()
-        strm_path = (strm_root / relative_path).resolve()
+        strm_path = (strm_root / safe_rel_dir).resolve()
         if not strm_path.is_relative_to(strm_root) or not cd2_mount_path.is_relative_to(cd2_mount_root):
             init.logger.warn(f"拒绝越界 strm 目标路径: strm_path={strm_path}, root={strm_root}")
             return
@@ -585,16 +591,25 @@ def create_strm_file(new_name, file_list):
                     init.logger.warn(f"跳过非法文件名（防路径穿越）: {raw_file!r}")
                     continue
 
-                target_file = (strm_path / rel_file.parent / (rel_file.stem + ".strm")).resolve()
+                stem = rel_file.stem
+                if not stem or stem in (".", ".."):
+                    init.logger.warn(f"跳过无效文件名: {raw_file!r}")
+                    continue
+
+                safe_file_parent = safe_relative_path(rel_file.parent)
+                safe_strm_name = safe_path_component(stem, suffix=".strm")
+                target_file = (strm_path / safe_file_parent / safe_strm_name).resolve()
                 mkv_file = (cd2_mount_path / rel_file).resolve()
-                if not target_file.is_relative_to(strm_root) or not mkv_file.is_relative_to(cd2_mount_root):
+                if (
+                    not target_file.is_relative_to(strm_path)
+                    or not target_file.is_relative_to(strm_root)
+                    or not mkv_file.is_relative_to(cd2_mount_root)
+                ):
                     init.logger.warn(f"跳过越界 strm 文件写入: {target_file}")
                     continue
 
-                target_file.parent.mkdir(parents=True, exist_ok=True)
-                with target_file.open("w", encoding="utf-8") as f:
-                    f.write(str(mkv_file))
-                    init.logger.info(f"strm文件创建成功，{target_file} -> {mkv_file}")
+                write_strm_atomically(target_file, str(mkv_file))
+                init.logger.info(f"strm文件创建成功，{target_file} -> {mkv_file}")
     except Exception as e:
         init.logger.info(f"Error creating .strm files: {e}")
 

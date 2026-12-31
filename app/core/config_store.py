@@ -159,6 +159,10 @@ DEFAULT_CONFIG: Dict = {
     "api_key": "",
     "retry_max_wait_hours": 24,
     "auto_retry_enabled": False,
+    "retry_budget_per_round": 20,
+    "retry_budget_daily": 100,
+    "retry_quota_reserve": 50,
+    "retry_backlog_strategy": "newest_first",
     "panel_refresh_debounce_sec": 3,
     "file_confirm_auto_timeout_sec": 30,
     "web": {
@@ -196,6 +200,7 @@ VALID_LOG_LEVELS = frozenset({"debug", "info", "warning", "warn", "error", "crit
 VALID_MCP_MODES = ("read_only", "full")
 VALID_THEME_MODES = ("system", "dark", "light")
 VALID_CLOUD_EXTRACT_QR_APPS = ("alipaymini", "wechatmini", "tv", "qandroid", "web")
+VALID_RETRY_BACKLOG_STRATEGIES = ("newest_first", "oldest_first", "recent_only_7d")
 _FORBIDDEN_CLOUD_EXTRACT_KEYS = frozenset({
     "cookie",
     "cookies",
@@ -226,6 +231,10 @@ _EXPORT_TOP_WHITELIST = frozenset({
     "emby_server",
     "retry_max_wait_hours",
     "auto_retry_enabled",
+    "retry_budget_per_round",
+    "retry_budget_daily",
+    "retry_quota_reserve",
+    "retry_backlog_strategy",
     "panel_refresh_debounce_sec",
     "file_confirm_auto_timeout_sec",
     "web",
@@ -581,6 +590,37 @@ def migrate_config_dict(raw: Optional[Dict]) -> Tuple[Dict, bool]:
                 changed = True
         except (TypeError, ValueError):
             merged["msgs_merge_interval"] = 3000
+            changed = True
+
+    # Normalize auto-retry budget & backlog policy fields safely
+    for rkey, default_v, min_v, max_v in (
+        ("retry_budget_per_round", 20, 1, 500),
+        ("retry_budget_daily", 100, 0, 5000),
+        ("retry_quota_reserve", 50, 0, 2000),
+    ):
+        raw_rv = merged.get(rkey)
+        if raw_rv is None or isinstance(raw_rv, bool):
+            if merged.get(rkey) != default_v or isinstance(raw_rv, bool):
+                merged[rkey] = default_v
+                changed = True
+        else:
+            try:
+                norm_rv = max(min_v, min(max_v, int(raw_rv)))
+                if merged.get(rkey) != norm_rv:
+                    merged[rkey] = norm_rv
+                    changed = True
+            except (TypeError, ValueError):
+                merged[rkey] = default_v
+                changed = True
+
+    raw_bs = merged.get("retry_backlog_strategy")
+    if not isinstance(raw_bs, str) or raw_bs.strip().lower() not in VALID_RETRY_BACKLOG_STRATEGIES:
+        merged["retry_backlog_strategy"] = "newest_first"
+        changed = True
+    else:
+        norm_bs = raw_bs.strip().lower()
+        if merged.get("retry_backlog_strategy") != norm_bs:
+            merged["retry_backlog_strategy"] = norm_bs
             changed = True
 
     # Silently drop legacy Aria2 block (removed in P3-02) without raising errors
@@ -1617,6 +1657,23 @@ def validate_config_dry_run(parsed: Dict) -> Dict:
         rv = parsed["retry_max_wait_hours"]
         if isinstance(rv, bool) or not isinstance(rv, int) or rv < 0:
             raise ValueError(f"配置校验失败：retry_max_wait_hours 必须为 >= 0 的整数，收到 {rv!r}")
+
+    for bkey, min_v, max_v in (
+        ("retry_budget_per_round", 1, 500),
+        ("retry_budget_daily", 0, 5000),
+        ("retry_quota_reserve", 0, 2000),
+    ):
+        if bkey in parsed and parsed[bkey] is not None:
+            bv = parsed[bkey]
+            if isinstance(bv, bool) or not isinstance(bv, int) or not (min_v <= bv <= max_v):
+                raise ValueError(f"配置校验失败：{bkey} 必须为 {min_v}-{max_v} 的整数，收到 {bv!r}")
+
+    if "retry_backlog_strategy" in parsed and parsed["retry_backlog_strategy"] is not None:
+        bs = parsed["retry_backlog_strategy"]
+        if not isinstance(bs, str) or bs.strip().lower() not in VALID_RETRY_BACKLOG_STRATEGIES:
+            raise ValueError(
+                f"配置校验失败：retry_backlog_strategy 必须为 {', '.join(VALID_RETRY_BACKLOG_STRATEGIES)} 之一，收到 {bs!r}"
+            )
 
     for fkey in ("panel_refresh_debounce_sec", "file_confirm_auto_timeout_sec"):
         if fkey in parsed and parsed[fkey] is not None:

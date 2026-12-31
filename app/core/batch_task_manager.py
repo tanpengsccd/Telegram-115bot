@@ -154,10 +154,16 @@ def initialize_batch_task_tables(reset_sql=False, sqlite: Optional[SqlLiteLib] =
             """
         )
 
-        # 幂等创建热路径查询索引（按 group_id 查明细 + 按 status/next_retry_at 扫描到期重试任务）
+        # 幂等创建热路径查询索引（按 group_id 查明细 + 按 status/next_retry_at 扫描到期重试任务 + 全量队列分页聚合）
         conn.execute_sql("CREATE INDEX IF NOT EXISTS idx_bti_group_id ON batch_task_item(group_id)")
         conn.execute_sql(
             "CREATE INDEX IF NOT EXISTS idx_bti_status_next_retry ON batch_task_item(status, next_retry_at)"
+        )
+        conn.execute_sql(
+            "CREATE INDEX IF NOT EXISTS idx_bti_group_status ON batch_task_item(group_id, status)"
+        )
+        conn.execute_sql(
+            "CREATE INDEX IF NOT EXISTS idx_btg_created_id ON batch_task_group(created_at DESC, id DESC)"
         )
 
         # 面板可配置项存储表（如重试最长等待上限）
@@ -952,14 +958,37 @@ def calculate_next_retry_time(retry_count: int) -> int:
     return int(time.time()) + int(wait)
 
 
-def get_pending_retry_tasks() -> List[Dict]:
+def get_pending_retry_tasks(
+    limit: int = 100,
+    *,
+    strategy: str = "oldest_first",
+    recent_days: int = 7,
+    now: Optional[int] = None,
+) -> List[Dict]:
     """
-    获取已到期的待重试任务（next_retry_at <= now；仅接受已确认组状态，彻底排除 path_unconfirmed）
+    获取已到期的待重试任务（next_retry_at <= now；仅接受已确认组状态，彻底排除 path_unconfirmed）。
+    支持积压调度策略：
+      - oldest_first: 优先处理最早到期的任务（历史默认）
+      - newest_first: 优先处理最新创建的任务组，防止新任务被历史积压饿死
+      - recent_only_7d: 仅处理近 recent_days 天内创建的任务组（新任务优先），跳过更老的历史积压
+    """
+    current_timestamp = int(time.time()) if now is None else int(now)
+    safe_limit = max(1, min(1000, int(limit or 100)))
+    strat = str(strategy or "oldest_first").strip().lower()
 
-    Returns:
-        待重试任务列表
-    """
-    current_timestamp = int(time.time())
+    extra_where = ""
+    params: list = [current_timestamp]
+    if strat == "recent_only_7d":
+        cutoff_ts = current_timestamp - max(1, int(recent_days or 7)) * 86400
+        extra_where = " AND btg.created_at >= ?"
+        params.append(cutoff_ts)
+        order_sql = "btg.created_at DESC, bti.next_retry_at ASC, bti.id ASC"
+    elif strat == "newest_first":
+        order_sql = "btg.created_at DESC, bti.next_retry_at ASC, bti.id ASC"
+    else:
+        order_sql = "bti.next_retry_at ASC, bti.id ASC"
+
+    params.append(safe_limit)
 
     with SqlLiteLib() as sqlite:
         sql = f"""
@@ -968,10 +997,11 @@ def get_pending_retry_tasks() -> List[Dict]:
         WHERE bti.status = 'failed'
         AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
         AND COALESCE(bti.next_retry_at, 0) <= ?
-        ORDER BY bti.next_retry_at ASC
-        LIMIT 100
+        {extra_where}
+        ORDER BY {order_sql}
+        LIMIT ?
         """
-        tasks = sqlite.query_all(sql, (current_timestamp,))
+        tasks = sqlite.query_all(sql, tuple(params))
         return tasks if tasks else []
 
 
@@ -1892,3 +1922,436 @@ def migrate_legacy_offline_tasks() -> int:
                 if getattr(init, "logger", None):
                     init.logger.error(f"原子迁移旧版 offline_task (id={row_id}) 失败并已回滚: {e}")
         return migrated
+
+
+# ── Single-Source Full-Database Queue Aggregation, Pagination, Search & Clear ──
+
+_QUEUE_GROUPS_BASE_CTE = """
+WITH group_agg AS (
+    SELECT g.id AS row_id,
+           g.group_id,
+           g.folder_name,
+           g.save_path,
+           g.effective_target_path,
+           g.total_count,
+           g.created_at,
+           g.status AS group_status,
+           SUM(CASE WHEN i.status = 'success' THEN 1 ELSE 0 END) AS s_cnt,
+           SUM(CASE WHEN i.status = 'failed' THEN 1 ELSE 0 END) AS f_cnt,
+           SUM(CASE WHEN i.status = 'dead' THEN 1 ELSE 0 END) AS d_cnt,
+           SUM(CASE WHEN i.status = 'pending' THEN 1 ELSE 0 END) AS p_cnt,
+           SUM(CASE WHEN i.status = 'path_unconfirmed' THEN 1 ELSE 0 END) AS u_cnt,
+           COUNT(i.id) AS item_cnt,
+           MAX(COALESCE(i.retry_count, 0)) AS max_rc,
+           MAX(CASE WHEN i.status IN ('failed', 'dead', 'pending', 'path_unconfirmed') THEN COALESCE(i.retry_count, 0) END) AS max_rc_unfinished,
+           MIN(CASE WHEN i.status = 'failed' THEN i.next_retry_at END) AS next_at,
+           MAX(CASE WHEN i.status = 'failed' THEN i.current_wait END) AS cur_wait,
+           SUM(CASE WHEN LOWER(i.magnet) LIKE 'magnet:%' THEN 1 ELSE 0 END) AS k_magnet,
+           SUM(CASE WHEN LOWER(i.magnet) LIKE 'ed2k://%' THEN 1 ELSE 0 END) AS k_ed2k,
+           SUM(CASE WHEN LOWER(i.magnet) LIKE 'thunder://%' THEN 1 ELSE 0 END) AS k_thunder,
+           SUM(CASE WHEN LOWER(i.magnet) LIKE 'http%.torrent%' THEN 1 ELSE 0 END) AS k_torrent
+    FROM batch_task_group g
+    LEFT JOIN batch_task_item i ON g.group_id = i.group_id
+    GROUP BY g.group_id
+),
+classified AS (
+    SELECT *,
+           CASE
+               WHEN u_cnt > 0 OR COALESCE(group_status, '') = 'path_unconfirmed' THEN 'fail'
+               WHEN f_cnt > 0 THEN 'retry'
+               WHEN p_cnt > 0 OR (item_cnt = 0 AND COALESCE(group_status, '') = 'pending') THEN 'run'
+               WHEN d_cnt > 0 THEN 'fail'
+               ELSE 'done'
+           END AS category
+    FROM group_agg
+)
+"""
+
+
+def _escape_sql_like(value: str) -> str:
+    return str(value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_exclude_group_ids(exclude_group_ids: Optional[set]) -> List[str]:
+    if not exclude_group_ids:
+        return []
+    return sorted({str(g).strip() for g in exclude_group_ids if str(g or "").strip()})
+
+
+def _batch_tables_exist(sqlite: SqlLiteLib) -> bool:
+    cnt = sqlite.query_one(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('batch_task_group', 'batch_task_item')"
+    )
+    return int(cnt or 0) >= 2
+
+
+def _build_exclude_clause(col_expr: str, excluded: List[str]) -> tuple:
+    if not excluded:
+        return "", []
+    # Bound list safely (running_gids is always tiny: active concurrent downloads)
+    placeholders = ",".join("?" for _ in excluded)
+    return f" AND {col_expr} NOT IN ({placeholders})", list(excluded)
+
+
+def _format_queue_group_row(row: Dict, first_info: Optional[Dict] = None) -> Dict:
+    from app.utils.task_tracker import format_retry_task_name
+
+    s_cnt = int(row.get("s_cnt") or 0)
+    f_cnt = int(row.get("f_cnt") or 0)
+    d_cnt = int(row.get("d_cnt") or 0)
+    p_cnt = int(row.get("p_cnt") or 0)
+    u_cnt = int(row.get("u_cnt") or 0)
+    item_cnt = int(row.get("item_cnt") or 0)
+    group_status = str(row.get("group_status") or "").strip()
+    total_val = max(int(row.get("total_count") or 0), item_cnt) or 1
+    is_path_unconfirmed = (u_cnt > 0 or group_status == "path_unconfirmed")
+    if is_path_unconfirmed:
+        category = "fail"
+        stage_override = "目标目录待确认"
+    elif f_cnt:
+        category = "retry"
+        stage_override = ""
+    elif p_cnt or (item_cnt == 0 and group_status == "pending"):
+        category = "run"
+        stage_override = ""
+    elif d_cnt:
+        category = "fail"
+        stage_override = ""
+    else:
+        category = "done"
+        stage_override = ""
+    rc = row.get("max_rc_unfinished")
+    if rc is None:
+        rc = row.get("max_rc") or 0
+    first_magnet = (first_info or {}).get("magnet") or row.get("first_magnet")
+    first_name = (first_info or {}).get("resource_name") or row.get("first_name")
+    extracted = row.get("folder_name") or (first_name if item_cnt == 1 else None)
+    link_kinds = [
+        kind for kind, col in (("magnet", "k_magnet"), ("ed2k", "k_ed2k"), ("thunder", "k_thunder"), ("torrent", "k_torrent"))
+        if int(row.get(col) or 0) > 0
+    ]
+    if item_cnt > sum(int(row.get(c) or 0) for c in ("k_magnet", "k_ed2k", "k_thunder", "k_torrent")):
+        link_kinds.append("other")
+    display_name = format_retry_task_name(
+        extracted,
+        [first_magnet] if first_magnet else [],
+        created_at=row.get("created_at"),
+        link_count=item_cnt or int(row.get("total_count") or 1),
+        link_kinds=link_kinds,
+    )
+    actual_save_path = get_group_actual_path(row)
+    return {
+        "group_id": row.get("group_id"),
+        "display_name": display_name,
+        "category": category,
+        "stage_override": stage_override,
+        "group_status": group_status,
+        "save_path": actual_save_path,
+        "s": s_cnt,
+        "f": f_cnt,
+        "d": d_cnt,
+        "p": p_cnt,
+        "u": u_cnt if u_cnt > 0 else (total_val if group_status == "path_unconfirmed" else 0),
+        "total": total_val,
+        "attempt": int(rc) + 1,
+        "next_at": row.get("next_at"),
+        "cur_wait": row.get("cur_wait"),
+        "created_at": row.get("created_at"),
+    }
+
+
+def _fetch_first_items_map(sqlite: SqlLiteLib, group_ids: List[str]) -> Dict[str, Dict]:
+    if not group_ids:
+        return {}
+    result: Dict[str, Dict] = {}
+    chunk_size = 400
+    for start in range(0, len(group_ids), chunk_size):
+        chunk = group_ids[start:start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = sqlite.query_all(
+            f"""
+            SELECT i.group_id, i.magnet, i.resource_name
+            FROM batch_task_item i
+            INNER JOIN (
+                SELECT group_id, MIN(id) AS first_id
+                FROM batch_task_item
+                WHERE group_id IN ({placeholders})
+                GROUP BY group_id
+            ) first_row ON i.id = first_row.first_id
+            """,
+            tuple(chunk),
+        ) or []
+        for r in rows:
+            gid = r.get("group_id")
+            if gid:
+                result[str(gid)] = r
+    return result
+
+
+def get_queue_groups_summary(
+    *,
+    exclude_group_ids: Optional[set] = None,
+    now: Optional[int] = None,
+) -> Dict:
+    """
+    Single-source full-database summary of ALL persisted task groups (zero LIMIT truncation).
+    Returns exact group counts per category plus total & due failed retry link item counts.
+    """
+    counts = {"all": 0, "run": 0, "retry": 0, "done": 0, "fail": 0}
+    failed_items = 0
+    due_retry_items = 0
+    now_ts = int(time.time()) if now is None else int(now)
+    excluded = _normalize_exclude_group_ids(exclude_group_ids)
+
+    try:
+        with SqlLiteLib() as sqlite:
+            if not _batch_tables_exist(sqlite):
+                return {
+                    "counts": counts,
+                    "failed_items": 0,
+                    "due_retry_items": 0,
+                }
+            ex_sql, ex_params = _build_exclude_clause("group_id", excluded)
+            rows = sqlite.query_all(
+                f"""
+                {_QUEUE_GROUPS_BASE_CTE}
+                SELECT category, COUNT(*) AS cnt
+                FROM classified
+                WHERE 1=1 {ex_sql}
+                GROUP BY category
+                """,
+                tuple(ex_params),
+            ) or []
+            for r in rows:
+                cat = str(r.get("category") or "")
+                c = int(r.get("cnt") or 0)
+                if cat in counts:
+                    counts[cat] = c
+            counts["all"] = counts["run"] + counts["retry"] + counts["done"] + counts["fail"]
+
+            ex_item_sql, ex_item_params = _build_exclude_clause("bti.group_id", excluded)
+            item_rows = sqlite.query_all(
+                f"""
+                SELECT COUNT(*) AS failed_cnt,
+                       SUM(CASE WHEN COALESCE(bti.next_retry_at, 0) <= ? THEN 1 ELSE 0 END) AS due_cnt
+                FROM batch_task_item bti
+                INNER JOIN batch_task_group btg ON btg.group_id = bti.group_id
+                WHERE bti.status = 'failed'
+                AND btg.status IN {_CONFIRMED_GROUP_STATUSES_SQL}
+                {ex_item_sql}
+                """,
+                tuple([now_ts, *ex_item_params]),
+            ) or []
+            if item_rows:
+                failed_items = int(item_rows[0].get("failed_cnt") or 0)
+                due_retry_items = int(item_rows[0].get("due_cnt") or 0)
+    except Exception as e:
+        if getattr(init, "logger", None):
+            init.logger.debug(f"统计任务队列全量汇总失败: {e}")
+
+    return {
+        "counts": counts,
+        "failed_items": failed_items,
+        "due_retry_items": due_retry_items,
+    }
+
+
+def query_queue_groups_page(
+    *,
+    category: str = "all",
+    query: str = "",
+    page: int = 1,
+    page_size: Optional[int] = 200,
+    offset: Optional[int] = None,
+    exclude_group_ids: Optional[set] = None,
+) -> tuple:
+    """
+    Single-source full-database task group query with category filter, server-side search,
+    and deterministic priority + recency pagination. Returns `(groups_list, total_matched)`.
+    """
+    cat = str(category or "all").strip().lower()
+    if cat not in ("all", "run", "retry", "done", "fail"):
+        cat = "all"
+    q_clean = str(query or "").strip().lower()
+    excluded = _normalize_exclude_group_ids(exclude_group_ids)
+
+    where_clauses = ["1=1"]
+    params: list = []
+    if excluded:
+        ex_sql, ex_params = _build_exclude_clause("classified.group_id", excluded)
+        where_clauses.append(ex_sql.lstrip(" AND "))
+        params.extend(ex_params)
+    if cat != "all":
+        where_clauses.append("classified.category = ?")
+        params.append(cat)
+    if q_clean:
+        like_pat = f"%{_escape_sql_like(q_clean)}%"
+        where_clauses.append(
+            "("
+            "LOWER(COALESCE(classified.folder_name, '')) LIKE ? ESCAPE '\\' "
+            "OR LOWER(COALESCE(classified.group_id, '')) LIKE ? ESCAPE '\\' "
+            "OR LOWER(COALESCE(classified.save_path, '')) LIKE ? ESCAPE '\\' "
+            "OR LOWER(COALESCE(classified.effective_target_path, '')) LIKE ? ESCAPE '\\' "
+            "OR EXISTS ("
+            "    SELECT 1 FROM batch_task_item bi "
+            "    WHERE bi.group_id = classified.group_id "
+            "      AND (LOWER(COALESCE(bi.resource_name, '')) LIKE ? ESCAPE '\\' "
+            "           OR LOWER(COALESCE(bi.magnet, '')) LIKE ? ESCAPE '\\')"
+            ")"
+            ")"
+        )
+        params.extend([like_pat] * 6)
+
+    where_sql = " AND ".join(where_clauses)
+    order_sql = (
+        "CASE classified.category WHEN 'run' THEN 0 WHEN 'retry' THEN 1 ELSE 2 END ASC, "
+        "classified.created_at DESC, classified.row_id DESC"
+    )
+
+    try:
+        with SqlLiteLib() as sqlite:
+            if not _batch_tables_exist(sqlite):
+                return [], 0
+            total_matched = int(
+                sqlite.query_one(
+                    f"""
+                    {_QUEUE_GROUPS_BASE_CTE}
+                    SELECT COUNT(*) FROM classified
+                    WHERE {where_sql}
+                    """,
+                    tuple(params),
+                ) or 0
+            )
+            if total_matched == 0:
+                return [], 0
+
+            data_sql = f"""
+            {_QUEUE_GROUPS_BASE_CTE}
+            SELECT * FROM classified
+            WHERE {where_sql}
+            ORDER BY {order_sql}
+            """
+            data_params = list(params)
+            if page_size is not None:
+                safe_size = max(1, int(page_size))
+                eff_offset = max(0, int(offset)) if offset is not None else max(0, (max(1, int(page or 1)) - 1) * safe_size)
+                data_sql += " LIMIT ? OFFSET ?"
+                data_params.extend([safe_size, eff_offset])
+            elif offset is not None and int(offset) > 0:
+                data_sql += " LIMIT -1 OFFSET ?"
+                data_params.append(int(offset))
+
+            rows = sqlite.query_all(data_sql, tuple(data_params)) or []
+            gids = [str(r.get("group_id")) for r in rows if r.get("group_id")]
+            first_map = _fetch_first_items_map(sqlite, gids)
+            groups = [_format_queue_group_row(r, first_map.get(str(r.get("group_id")))) for r in rows]
+            return groups, total_matched
+    except Exception as e:
+        if getattr(init, "logger", None):
+            init.logger.debug(f"分页查询任务队列记录失败: {e}")
+        return [], 0
+
+
+def preview_clear_task_groups(
+    category: str,
+    *,
+    exclude_group_ids: Optional[set] = None,
+) -> Dict:
+    """Read-only preview of exact full-database impact for clearing 'done' or 'fail' task groups."""
+    if category not in ("done", "fail"):
+        raise ValueError("category 必须为 done 或 fail")
+    excluded = _normalize_exclude_group_ids(exclude_group_ids)
+    ex_sql, ex_params = _build_exclude_clause("group_id", excluded)
+
+    with SqlLiteLib() as sqlite:
+        if not _batch_tables_exist(sqlite):
+            return {
+                "category": category,
+                "group_count": 0,
+                "item_count": 0,
+                "oldest_created_at": None,
+                "newest_created_at": None,
+            }
+        rows = sqlite.query_all(
+            f"""
+            {_QUEUE_GROUPS_BASE_CTE}
+            SELECT COUNT(*) AS group_cnt,
+                   COALESCE(SUM(item_cnt), 0) AS item_cnt,
+                   MIN(created_at) AS oldest_ts,
+                   MAX(created_at) AS newest_ts
+            FROM classified
+            WHERE category = ? {ex_sql}
+            """,
+            tuple([category, *ex_params]),
+        ) or []
+        row = rows[0] if rows else {}
+        return {
+            "category": category,
+            "group_count": int(row.get("group_cnt") or 0),
+            "item_count": int(row.get("item_cnt") or 0),
+            "oldest_created_at": row.get("oldest_ts"),
+            "newest_created_at": row.get("newest_ts"),
+        }
+
+
+def clear_task_groups_by_category(
+    category: str,
+    *,
+    exclude_group_ids: Optional[set] = None,
+) -> Dict[str, int]:
+    """
+    Atomically delete ALL persisted task groups matching `category` ('done' | 'fail') across the
+    entire database (no 200/1000 cap). Never touches 115 cloud files or global quarantine sentinel.
+    """
+    if category not in ("done", "fail"):
+        raise ValueError("category 必须为 done 或 fail")
+    excluded = _normalize_exclude_group_ids(exclude_group_ids)
+    ex_sql, ex_params = _build_exclude_clause("group_id", excluded)
+
+    removed_groups = 0
+    removed_items = 0
+    with SqlLiteLib() as sqlite:
+        if not _batch_tables_exist(sqlite):
+            return {"removed": 0, "removed_items": 0}
+        has_quarantine = bool(
+            sqlite.query_one(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ownership_quarantine'"
+            )
+        )
+        with sqlite.transaction():
+            rows = sqlite.query_all_strict(
+                f"""
+                {_QUEUE_GROUPS_BASE_CTE}
+                SELECT group_id, item_cnt
+                FROM classified
+                WHERE category = ? {ex_sql}
+                """,
+                tuple([category, *ex_params]),
+            ) or []
+            target_gids = [str(r.get("group_id")) for r in rows if r.get("group_id")]
+            removed_items = sum(int(r.get("item_cnt") or 0) for r in rows)
+            removed_groups = len(target_gids)
+
+            chunk_size = 400
+            for start in range(0, len(target_gids), chunk_size):
+                chunk = target_gids[start:start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                sqlite.execute_strict(
+                    f"DELETE FROM batch_task_item WHERE group_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                sqlite.execute_strict(
+                    f"DELETE FROM batch_task_group WHERE group_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                if has_quarantine:
+                    sqlite.execute_strict(
+                        f"DELETE FROM ownership_quarantine WHERE item_id != 0 AND group_id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+
+    if removed_groups and getattr(init, "logger", None):
+        init.logger.info(
+            f"🗑 已全量清空 {removed_groups} 个「{category}」任务组记录（含 {removed_items} 条本地磁力记录，不影响网盘文件）"
+        )
+    return {"removed": removed_groups, "removed_items": removed_items}

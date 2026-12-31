@@ -1,5 +1,11 @@
+# syntax=docker/dockerfile:1
+# 可选预构建基础镜像（内置 Playwright Chromium 浏览器与全部 Python 依赖，适合多环境复用缓存层）。
+# 常规自包含部署无需手动构建本文件：直接运行 `docker compose up -d` 或
+# `docker build --build-arg INSTALL_PLAYWRIGHT=true -t telegram-115bot:local .` 即可。
+
 FROM python:3.13-slim
-LABEL authors="qiqiandfei"
+LABEL org.opencontainers.image.title="Telegram-115Bot Base (Playwright)" \
+      org.opencontainers.image.description="Optional pre-built Python 3.13 + Playwright Chromium base image for Telegram-115Bot"
 
 # 安装基础系统依赖（Playwright Chromium 运行库由下方 `playwright install chromium --with-deps` 自动安装）
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,23 +16,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unar \
     && rm -rf /var/lib/apt/lists/*
 
-# 统一工作目录布局（与运行镜像保持一致）
+# 统一工作目录布局（与主 Dockerfile 运行镜像保持一致）
 WORKDIR /srv/app
 
-ENV PYTHONPATH="/srv/app:/srv/app/app" \
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH="/srv/app:/srv/app/app" \
     DATA_DIR="/config" \
     TEMP_DIR="/tmp" \
     APP_DIR="/srv/app/app" \
+    WEB_PORT="8115" \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0
 
-COPY requirements.txt /srv/app/
+COPY requirements.txt /srv/app/requirements.txt
 
-# 安装Python依赖
+# 安装 Python 依赖
 RUN pip install --upgrade pip --no-cache-dir && \
     pip install -r /srv/app/requirements.txt --no-cache-dir
 
-# 安装Playwright浏览器（只安装Chromium，并清理缓存）
+# 安装 Playwright 浏览器（只安装 Chromium，并清理缓存）
 RUN playwright install chromium --with-deps && \
     find /ms-playwright -name "*.log" -delete && \
     find /ms-playwright -name "*.tmp" -delete

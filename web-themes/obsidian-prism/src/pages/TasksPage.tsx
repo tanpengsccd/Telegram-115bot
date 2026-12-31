@@ -96,14 +96,63 @@ interface ConfirmAction {
   title: string
   description: string
   rawTarget?: string
+  consequences?: string[]
   confirmLabel: string
   tone: 'danger' | 'warning' | 'info'
   run: () => Promise<void>
 }
 
+function makeCountsSignature(res: TasksListResponse | null | undefined): string {
+  if (!res) return ''
+  const c = res.counts || { all: 0, run: 0, retry: 0, done: 0, fail: 0 }
+  const pc = res.persisted_counts
+  const ic = res.item_counts
+  return [
+    c.all ?? 0,
+    c.run ?? 0,
+    c.retry ?? 0,
+    c.done ?? 0,
+    c.fail ?? 0,
+    pc?.done ?? '',
+    pc?.fail ?? '',
+    ic?.failed_items ?? '',
+    ic?.due_retry_items ?? '',
+  ].join(':')
+}
+
 export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   const { privacyMode } = usePrivacyMode()
-  const initialCache = isKnownAccountScope(getCurrentAccountScope()) ? getCachedTasks() : null
+  const rawInitialCache = isKnownAccountScope(getCurrentAccountScope()) ? getCachedTasks() : null
+  const canHydrateInitial = Boolean(
+    rawInitialCache &&
+      (!initialFilter || initialFilter === 'all') &&
+      (!rawInitialCache.filter || rawInitialCache.filter === 'all') &&
+      (!rawInitialCache.page || rawInitialCache.page === 1) &&
+      !rawInitialCache.query,
+  )
+  const initialCache: TasksListResponse | null =
+    canHydrateInitial && rawInitialCache
+      ? {
+          ...rawInitialCache,
+          filter: 'all',
+          query: '',
+          page: 1,
+          page_size: LIST_PAGE_SIZE,
+          total_matched:
+            rawInitialCache.total_matched ??
+            rawInitialCache.counts?.all ??
+            (rawInitialCache.tasks || []).length,
+          total_pages: Math.max(
+            1,
+            Math.ceil(
+              (rawInitialCache.total_matched ??
+                rawInitialCache.counts?.all ??
+                (rawInitialCache.tasks || []).length) / LIST_PAGE_SIZE,
+            ),
+          ),
+          tasks: (rawInitialCache.tasks || []).slice(0, LIST_PAGE_SIZE),
+        }
+      : null
 
   const [filter, setFilter] = useState<TaskFilter>(initialFilter || 'all')
   const [page, setPage] = useState(1)
@@ -115,12 +164,29 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [sseState, setSseState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting')
   const [sseReconnectNonce, setSseReconnectNonce] = useState(0)
+  const [clearPreviewLoading, setClearPreviewLoading] = useState(false)
 
-  // Version & request sequence guards: prevent stale HTTP fetch from overwriting newer SSE push
-  const dataVersionRef = useRef(0)
+  // Version, view & request sequence guards: prevent stale HTTP fetch or SSE push from clobbering active page/filter/search
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const defaultViewSseVersionRef = useRef(0)
   const fetchSeqRef = useRef(0)
   const knownEpochRef = useRef(getClientCacheEpoch())
   const knownScopeRef = useRef(getCurrentAccountScope())
+  const lastCountsKeyRef = useRef(makeCountsSignature(initialCache))
+  const silentRefreshTimerRef = useRef<number | null>(null)
+  const viewRef = useRef({
+    filter,
+    page,
+    query: debouncedQuery,
+    privacyMode,
+  })
+  viewRef.current = { filter, page, query: debouncedQuery, privacyMode }
 
   // On-demand batch mode (clean browsing by default)
   const [batchMode, setBatchMode] = useState(false)
@@ -163,71 +229,136 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     })
   }, [initialFilter])
 
-  // 200ms debounced local search
+  // 250ms debounced server-side search
   useEffect(() => {
+    if (privacyMode) {
+      setDebouncedQuery('')
+      return
+    }
+    const nextQuery = searchInput.trim()
     const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput.trim().toLowerCase())
-      setPage(1)
-    }, 200)
+      setDebouncedQuery((prev) => {
+        if (prev !== nextQuery) {
+          setPage(1)
+          setSelectedGroups(new Set())
+        }
+        return nextQuery
+      })
+    }, 250)
     return () => window.clearTimeout(timer)
-  }, [searchInput])
+  }, [searchInput, privacyMode])
 
   // Clear search input & debounced query immediately when entering privacy mode (anti-side-channel)
   useEffect(() => {
     if (privacyMode) {
       setSearchInput('')
-      setDebouncedQuery('')
+      setDebouncedQuery((prev) => {
+        if (prev !== '') {
+          setPage(1)
+          setSelectedGroups(new Set())
+        }
+        return ''
+      })
     }
   }, [privacyMode])
 
-  const fetchQueue = async () => {
+  const fetchQueue = async (opts?: {
+    filter?: TaskFilter
+    page?: number
+    query?: string
+    silent?: boolean
+  }) => {
+    const targetFilter = opts?.filter ?? viewRef.current.filter
+    const targetPage = Math.max(1, opts?.page ?? viewRef.current.page)
+    const targetQuery = viewRef.current.privacyMode
+      ? ''
+      : (opts?.query ?? viewRef.current.query).trim()
+    const isDefaultView = targetFilter === 'all' && targetPage === 1 && !targetQuery
     const seq = ++fetchSeqRef.current
-    const startVersion = dataVersionRef.current
+    const startDefaultSseVersion = defaultViewSseVersionRef.current
     const startEpoch = getClientCacheEpoch()
     const startScope = getCurrentAccountScope()
     knownEpochRef.current = startEpoch
     knownScopeRef.current = startScope
-    setLoading(true)
-    setLoadError(null)
+    if (!opts?.silent) {
+      setLoading(true)
+      setLoadError(null)
+    }
     try {
-      const res = await api.listTasks('all', 200)
+      const res = await api.listTasks(targetFilter, {
+        page: targetPage,
+        pageSize: LIST_PAGE_SIZE,
+        q: targetQuery || undefined,
+      })
       if (
+        !mountedRef.current ||
         seq !== fetchSeqRef.current ||
         startEpoch !== getClientCacheEpoch() ||
         startScope !== getCurrentAccountScope()
       ) {
         return
       }
-      // Do not overwrite fresher SSE push that arrived while HTTP request was in flight
-      if (dataVersionRef.current > startVersion) return
-      dataVersionRef.current += 1
-      if (isKnownAccountScope(startScope)) {
-        setCachedTasks(res, startEpoch)
+      // On default view only, do not overwrite a fresher SSE push that arrived while HTTP request was in flight
+      if (isDefaultView && defaultViewSseVersionRef.current > startDefaultSseVersion) {
+        return
       }
-      setQueueData(res)
+      const totalMatched =
+        res.total_matched ??
+        (targetQuery ? (res.tasks || []).length : res.counts?.[targetFilter] ?? (res.tasks || []).length)
+      const totalPages = Math.max(1, res.total_pages ?? Math.ceil(totalMatched / LIST_PAGE_SIZE))
+      const resolvedPage = Math.min(Math.max(1, res.page ?? targetPage), totalPages)
+      const normalized: TasksListResponse = {
+        ...res,
+        filter: res.filter || targetFilter,
+        query: res.query ?? targetQuery,
+        page: resolvedPage,
+        page_size: res.page_size ?? LIST_PAGE_SIZE,
+        total_matched: totalMatched,
+        total_pages: totalPages,
+      }
+      lastCountsKeyRef.current = makeCountsSignature(normalized)
+      if (isDefaultView && isKnownAccountScope(startScope)) {
+        setCachedTasks(normalized, startEpoch)
+      }
+      setQueueData(normalized)
+      setLoadError(null)
+      if (resolvedPage !== targetPage) {
+        setPage(resolvedPage)
+      }
     } catch (err: any) {
       if (
+        !mountedRef.current ||
         seq !== fetchSeqRef.current ||
         startEpoch !== getClientCacheEpoch() ||
         startScope !== getCurrentAccountScope()
       ) {
         return
       }
-      const msg = err?.message || '加载任务队列失败'
-      setLoadError(msg)
-      toastPrivacyError(err, '加载任务队列失败')
+      if (!opts?.silent) {
+        const msg = err?.message || '加载任务队列失败'
+        setLoadError(msg)
+        toastPrivacyError(err, '加载任务队列失败')
+      }
     } finally {
-      if (seq === fetchSeqRef.current) {
+      if (mountedRef.current && seq === fetchSeqRef.current && !opts?.silent) {
         setLoading(false)
       }
     }
   }
 
+  // Server-side pagination, filter & debounced search fetch
+  useEffect(() => {
+    void fetchQueue({
+      filter,
+      page,
+      query: privacyMode ? '' : debouncedQuery,
+    })
+  }, [filter, page, debouncedQuery, sseReconnectNonce])
+
   useEffect(() => {
     let cancelled = false
     const sseEpoch = getClientCacheEpoch()
     const sseScope = getCurrentAccountScope()
-    void fetchQueue()
     setSseState('connecting')
     const es = new EventSource('/api/v1/events/stream', { withCredentials: true })
     es.onopen = () => {
@@ -260,18 +391,69 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
           return
         }
         const parsed = JSON.parse(ev.data) as TasksListResponse
-        dataVersionRef.current += 1
-        if (isKnownAccountScope(sseScope)) {
-          setCachedTasks(parsed, sseEpoch)
+        const totalAll = parsed.total_matched ?? parsed.counts?.all ?? (parsed.tasks || []).length
+        const defaultPageSlice: TasksListResponse = {
+          ...parsed,
+          filter: 'all',
+          query: '',
+          page: 1,
+          page_size: LIST_PAGE_SIZE,
+          total_matched: totalAll,
+          total_pages: Math.max(1, Math.ceil(totalAll / LIST_PAGE_SIZE)),
+          tasks: (parsed.tasks || []).slice(0, LIST_PAGE_SIZE),
         }
-        setQueueData(parsed)
-        setLoadError(null)
-        setLoading(false)
+        if (isKnownAccountScope(sseScope)) {
+          setCachedTasks(defaultPageSlice, sseEpoch)
+        }
+
+        const cur = viewRef.current
+        const curEffectiveQuery = cur.privacyMode ? '' : cur.query.trim()
+        const isDefaultView = cur.filter === 'all' && cur.page === 1 && !curEffectiveQuery
+        const nextCountsKey = makeCountsSignature(parsed)
+        const prevCountsKey = lastCountsKeyRef.current
+        lastCountsKeyRef.current = nextCountsKey
+
+        if (isDefaultView) {
+          defaultViewSseVersionRef.current += 1
+          setQueueData(defaultPageSlice)
+          setLoadError(null)
+          setLoading(false)
+        } else {
+          // Non-default view (page >= 2, filtered, or searching): NEVER overwrite current page list or jump to page 1!
+          setQueueData((prev) => {
+            if (!prev) return prev
+            return {
+              ...prev,
+              counts: parsed.counts ?? prev.counts,
+              persisted_counts: parsed.persisted_counts ?? prev.persisted_counts,
+              item_counts: parsed.item_counts ?? prev.item_counts,
+              retry_budget: parsed.retry_budget ?? prev.retry_budget,
+              auto_retry_enabled: parsed.auto_retry_enabled ?? prev.auto_retry_enabled,
+              retry_max_wait_hours: parsed.retry_max_wait_hours ?? prev.retry_max_wait_hours,
+              retry_max_wait_label: parsed.retry_max_wait_label ?? prev.retry_max_wait_label,
+            }
+          })
+          if (prevCountsKey && nextCountsKey !== prevCountsKey) {
+            if (silentRefreshTimerRef.current !== null) {
+              window.clearTimeout(silentRefreshTimerRef.current)
+            }
+            silentRefreshTimerRef.current = window.setTimeout(() => {
+              silentRefreshTimerRef.current = null
+              if (!cancelled && mountedRef.current) {
+                void fetchQueue({ silent: true })
+              }
+            }, 300)
+          }
+        }
         setSseState('connected')
       } catch {}
     })
     return () => {
       cancelled = true
+      if (silentRefreshTimerRef.current !== null) {
+        window.clearTimeout(silentRefreshTimerRef.current)
+        silentRefreshTimerRef.current = null
+      }
       es.close()
     }
   }, [sseReconnectNonce])
@@ -293,7 +475,12 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       knownEpochRef.current = epoch
       knownScopeRef.current = accountScope
       fetchSeqRef.current += 1
-      dataVersionRef.current += 1
+      defaultViewSseVersionRef.current += 1
+      lastCountsKeyRef.current = ''
+      if (silentRefreshTimerRef.current !== null) {
+        window.clearTimeout(silentRefreshTimerRef.current)
+        silentRefreshTimerRef.current = null
+      }
       detailSeqRef.current += 1
       detailSessionRef.current += 1
       detailTargetRef.current = null
@@ -305,6 +492,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       setDetailData(null)
       setDetailError(null)
       setDetailLoading(false)
+      setPage(1)
       setSseReconnectNonce((n) => n + 1)
     })
   }, [])
@@ -314,41 +502,30 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     containerRef: drawerRef,
   })
 
-  const allTasks = queueData?.tasks || []
+  const pageTasks = queueData?.tasks || []
   const counts = queueData?.counts || { all: 0, run: 0, retry: 0, done: 0, fail: 0 }
+  const persistedCounts = queueData?.persisted_counts || counts
+  const itemCounts = queueData?.item_counts
+  const retryBudget = queueData?.retry_budget
+  const failedItemsTotal = itemCounts?.failed_items ?? retryBudget?.backlog_items ?? 0
+  const dueRetryItemsTotal = itemCounts?.due_retry_items ?? retryBudget?.due_items ?? 0
+  const clearableCategoryCount =
+    filter === 'done' || filter === 'fail' ? (persistedCounts[filter] ?? counts[filter] ?? 0) : 0
 
-  const visibleTasks = useMemo(() => {
-    const byCat = filter === 'all' ? allTasks : allTasks.filter((t) => t.category === filter)
-    if (!debouncedQuery) return byCat
-    return byCat.filter((t) => {
-      if (privacyMode) {
-        // Under privacy mode, search ONLY matches masked display fields (never raw title/ID)
-        const maskedTitle = maskResourceName(t.title || t.id)
-        const statusLabel = getCategoryMeta(t.category).label
-        const hay = `${maskedTitle} ${statusLabel} ${t.next_retry_text || ''}`.toLowerCase()
-        return hay.includes(debouncedQuery)
-      }
-      const hay = `${t.title || ''} ${t.id || ''} ${t.stage || ''} ${t.next_retry_text || ''}`.toLowerCase()
-      return hay.includes(debouncedQuery)
-    })
-  }, [allTasks, filter, debouncedQuery, privacyMode])
+  const totalMatched =
+    queueData?.total_matched ??
+    (debouncedQuery ? pageTasks.length : counts[filter] ?? pageTasks.length)
+  const totalPages = Math.max(1, queueData?.total_pages ?? Math.ceil(totalMatched / LIST_PAGE_SIZE))
+  const safePage = Math.max(1, Math.min(page, totalPages))
 
-  const totalPages = Math.max(1, Math.ceil(visibleTasks.length / LIST_PAGE_SIZE))
-  const safePage = Math.min(page, totalPages)
-  const pageTasks = visibleTasks.slice((safePage - 1) * LIST_PAGE_SIZE, safePage * LIST_PAGE_SIZE)
-
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages)
-  }, [page, totalPages])
-
-  const visibleGroupIds = useMemo(
-    () => visibleTasks.filter((t) => t.kind === 'group').map((t) => t.id),
-    [visibleTasks],
+  const selectableGroupIds = useMemo(
+    () => pageTasks.filter((t) => t.kind === 'group').map((t) => t.id),
+    [pageTasks],
   )
 
-  // P2-04: Prune selectedGroups to currently visible filtered/searched groups
+  // P2-04: Prune selectedGroups to currently visible page groups
   useEffect(() => {
-    const visibleSet = new Set(visibleGroupIds)
+    const visibleSet = new Set(selectableGroupIds)
     setSelectedGroups((prev) => {
       if (prev.size === 0) return prev
       let changed = false
@@ -359,18 +536,17 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       })
       return changed ? next : prev
     })
-  }, [visibleGroupIds])
+  }, [selectableGroupIds])
 
-  const selectableGroupIds = pageTasks.filter((t) => t.kind === 'group').map((t) => t.id)
   const allPageSelected =
     selectableGroupIds.length > 0 && selectableGroupIds.every((id) => selectedGroups.has(id))
   const selectedCount = selectedGroups.size
-  const isSearchPending = searchInput.trim().toLowerCase() !== debouncedQuery
+  const isSearchPending = !privacyMode && searchInput.trim() !== debouncedQuery
 
   const isSearchPendingRef = useRef(isSearchPending)
   isSearchPendingRef.current = isSearchPending
   const visibleGroupIdSetRef = useRef<Set<string>>(new Set())
-  visibleGroupIdSetRef.current = new Set(visibleGroupIds)
+  visibleGroupIdSetRef.current = new Set(selectableGroupIds)
   const selectedGroupsRef = useRef<Set<string>>(selectedGroups)
   selectedGroupsRef.current = selectedGroups
 
@@ -379,6 +555,13 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     setPage(1)
     setSelectedGroups(new Set())
     if (onFilterChange) onFilterChange(next)
+  }
+
+  const handlePageChange = (nextPage: number) => {
+    const clamped = Math.max(1, Math.min(nextPage, totalPages))
+    if (clamped === page) return
+    setSelectedGroups(new Set())
+    setPage(clamped)
   }
 
   const toggleGroupSelect = (gid: string) => {
@@ -532,7 +715,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
 
   const requestBatchRetry = () => {
     if (batchBusy || isSearchPending) return
-    const ids = visibleGroupIds.filter((id) => selectedGroups.has(id))
+    const ids = selectableGroupIds.filter((id) => selectedGroups.has(id))
     if (ids.length === 0) return
     setConfirmState({
       title: `批量立即重试 (${ids.length} 组)`,
@@ -567,7 +750,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
 
   const requestBatchDelete = () => {
     if (batchBusy || isSearchPending) return
-    const ids = visibleGroupIds.filter((id) => selectedGroups.has(id))
+    const ids = selectableGroupIds.filter((id) => selectedGroups.has(id))
     if (ids.length === 0) return
     setConfirmState({
       title: `批量删除任务记录 (${ids.length} 组)`,
@@ -589,20 +772,97 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
     })
   }
 
-  const requestClearCategory = (cat: 'done' | 'fail') => {
+  const requestClearCategory = async (cat: 'done' | 'fail') => {
+    if (clearPreviewLoading || confirmBusy) return
     const label = cat === 'done' ? '已完成' : '已失败'
-    setConfirmState({
-      title: `清空全部「${label}」记录`,
-      description: `将移除本地任务队列中所有「${label}」状态的批次记录，不影响 115 网盘文件。`,
-      confirmLabel: `确认清空${label}`,
-      tone: 'danger',
-      run: async () => {
-        const res = await api.clearGroups(cat)
-        toast.success(`已清空 ${res.removed} 条${label}记录`)
-        setSelectedGroups(new Set())
-        await fetchQueue()
-      },
-    })
+    const startEpoch = getClientCacheEpoch()
+    const startScope = getCurrentAccountScope()
+    setClearPreviewLoading(true)
+    try {
+      const preview = await api.previewClearGroups(cat)
+      if (
+        !mountedRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
+      if (preview.group_count === 0) {
+        toast.info(`当前没有可清空的「${label}」持久化任务组记录`)
+        return
+      }
+      const consequences: string[] = [
+        `清空范围：全库持久化「${label}」任务组共 ${preview.group_count.toLocaleString()} 个（含 ${preview.item_count.toLocaleString()} 条本地链接记录）`,
+        '正在运行中的活跃任务组会自动保留，不会被误删',
+        '仅清理本地 SQLite 历史记录，绝不影响 115 网盘文件',
+      ]
+      if (preview.oldest_created_text && preview.newest_created_text) {
+        consequences.splice(
+          1,
+          0,
+          `时间跨度：${preview.oldest_created_text} 至 ${preview.newest_created_text}`,
+        )
+      }
+      setConfirmState({
+        title: `清空全部「${label}」记录 (${preview.group_count.toLocaleString()} 组)`,
+        description: `将清空本地数据库中全部 ${preview.group_count.toLocaleString()} 个「${label}」任务组（共 ${preview.item_count.toLocaleString()} 条本地链接记录），操作范围与当前分类全量统计完全一致，绝不影响 115 网盘文件。`,
+        consequences,
+        confirmLabel: `确认清空 (${preview.group_count.toLocaleString()} 组)`,
+        tone: 'danger',
+        run: async () => {
+          const res = await api.clearGroups(cat)
+          const itemsText =
+            typeof res.removed_items === 'number'
+              ? `（共 ${res.removed_items.toLocaleString()} 条链接记录）`
+              : ''
+          toast.success(`已清空 ${res.removed.toLocaleString()} 个${label}任务组${itemsText}`)
+          setSelectedGroups(new Set())
+          setPage(1)
+          await fetchQueue({ filter, page: 1, query: debouncedQuery })
+        },
+      })
+    } catch (err: any) {
+      if (
+        !mountedRef.current ||
+        startEpoch !== getClientCacheEpoch() ||
+        startScope !== getCurrentAccountScope()
+      ) {
+        return
+      }
+      const fallbackCount = persistedCounts[cat] ?? counts[cat] ?? 0
+      if (fallbackCount === 0) {
+        toast.info(`当前没有可清空的「${label}」持久化任务组记录`)
+        return
+      }
+      toast.warning(
+        `清空预检暂不可用，已回退使用全库统计（${fallbackCount.toLocaleString()} 组）`,
+      )
+      setConfirmState({
+        title: `清空全部「${label}」记录 (${fallbackCount.toLocaleString()} 组)`,
+        description: `将清空本地数据库中全部 ${fallbackCount.toLocaleString()} 个「${label}」任务组（含其全部本地链接记录），操作范围与当前分类全量统计完全一致，绝不影响 115 网盘文件。`,
+        consequences: [
+          '正在运行中的活跃任务组会自动保留，不会被误删',
+          '仅清理本地 SQLite 历史记录，绝不影响 115 网盘文件',
+        ],
+        confirmLabel: `确认清空 (${fallbackCount.toLocaleString()} 组)`,
+        tone: 'danger',
+        run: async () => {
+          const res = await api.clearGroups(cat)
+          const itemsText =
+            typeof res.removed_items === 'number'
+              ? `（共 ${res.removed_items.toLocaleString()} 条链接记录）`
+              : ''
+          toast.success(`已清空 ${res.removed.toLocaleString()} 个${label}任务组${itemsText}`)
+          setSelectedGroups(new Set())
+          setPage(1)
+          await fetchQueue({ filter, page: 1, query: debouncedQuery })
+        },
+      })
+    } finally {
+      if (mountedRef.current) {
+        setClearPreviewLoading(false)
+      }
+    }
   }
 
   const runConfirm = async () => {
@@ -665,7 +925,9 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
         </>
       ) : (
         <span className="tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-          {debouncedQuery ? `匹配 ${visibleTasks.length} 条 · ` : `当前筛选共 ${visibleTasks.length} 条 · `}
+          {debouncedQuery
+            ? `全库匹配 ${totalMatched.toLocaleString()} 组 · `
+            : `当前筛选共 ${totalMatched.toLocaleString()} 组 · `}
           第 {safePage} / {totalPages} 页
         </span>
       )}
@@ -734,28 +996,58 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
               </span>
             )}
           </div>
-          <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
+          <p className="text-xs mt-1 tabular-nums leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
             自动重试：
             {queueData?.auto_retry_enabled
-              ? `已开启（上限 ${queueData.retry_max_wait_label}）`
+              ? `已开启（上限 ${queueData.retry_max_wait_label || '24小时'}）`
               : '已关闭（可进入任务详情手动重试或开启批量模式）'}
+            {retryBudget && (
+              <>
+                {' · '}
+                {retryBudget.daily_limit === 0
+                  ? '今日自动提交已暂停（每日上限 0）'
+                  : `今日预算 ${retryBudget.daily_used.toLocaleString()} / ${retryBudget.daily_limit.toLocaleString()} 条（每轮 ${retryBudget.per_round} 条 · ${retryBudget.backlog_strategy_label}）`}
+              </>
+            )}
           </p>
+          {(failedItemsTotal > 0 || (counts.retry ?? 0) > 0) && (
+            <div
+              className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 text-xs tabular-nums"
+              style={{ color: 'var(--warning)' }}
+            >
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                待重试积压：{(counts.retry ?? 0).toLocaleString()} 组 · 共{' '}
+                {failedItemsTotal.toLocaleString()} 条未完成链接
+                {dueRetryItemsTotal > 0
+                  ? `（其中 ${dueRetryItemsTotal.toLocaleString()} 条已到期可提交）`
+                  : ''}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {(filter === 'done' || filter === 'fail') && (counts[filter] ?? 0) > 0 && (
+          {(filter === 'done' || filter === 'fail') && clearableCategoryCount > 0 && (
             <button
               type="button"
-              onClick={() => requestClearCategory(filter)}
-              className="h-9 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-[0.97]"
+              disabled={clearPreviewLoading || confirmBusy}
+              onClick={() => void requestClearCategory(filter)}
+              className="h-9 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 tabular-nums cursor-pointer transition-transform active:scale-[0.97] disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--danger-soft)',
                 color: 'var(--danger)',
                 border: '1px solid var(--danger-border)',
               }}
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              清空{filter === 'done' ? '已完成' : '已失败'}
+              {clearPreviewLoading ? (
+                <Loader2 data-loading-spinner="true" className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                清空全部{filter === 'done' ? '已完成' : '已失败'} ({clearableCategoryCount.toLocaleString()} 组)
+              </span>
             </button>
           )}
           <button
@@ -809,25 +1101,32 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
           />
         </div>
 
-        <div className="relative w-full sm:w-64 shrink-0">
+        <div className="relative w-full sm:w-72 shrink-0">
           <Search
             className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
             style={{ color: 'var(--text-muted)' }}
           />
           <input
             type="text"
-            aria-label="按关键词筛选任务队列"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="搜索任务标题、阶段或 ID…"
-            className="prism-input h-9 pl-9 pr-8 text-base sm:text-xs"
+            aria-label="全库关键词搜索任务队列"
+            value={privacyMode ? '' : searchInput}
+            disabled={privacyMode}
+            readOnly={privacyMode}
+            onChange={(e) => {
+              if (!privacyMode) setSearchInput(e.target.value)
+            }}
+            placeholder={
+              privacyMode ? '隐私脱敏模式已暂停关键词搜索' : '全库搜索任务名称、目录、磁力或 ID…'
+            }
+            className="prism-input h-9 pl-9 pr-8 text-base sm:text-xs disabled:opacity-60 disabled:cursor-not-allowed"
           />
-          {searchInput && (
+          {!privacyMode && searchInput && (
             <button
               type="button"
               onClick={() => {
                 setSearchInput('')
                 setDebouncedQuery('')
+                setPage(1)
               }}
               aria-label="清空搜索词"
               className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer"
@@ -840,14 +1139,14 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       </div>
 
       {/* Top Pagination + Batch Controls */}
-      {visibleTasks.length > 0 && (
+      {(totalMatched > 0 || pageTasks.length > 0) && (
         <PaginationBar
           position="top"
           page={safePage}
           totalPages={totalPages}
-          totalCount={visibleTasks.length}
+          totalCount={totalMatched}
           loading={loading}
-          onPageChange={setPage}
+          onPageChange={handlePageChange}
           leftSlot={batchControlsSlot}
         />
       )}
@@ -906,11 +1205,11 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
             <span>{loading ? '重试中…' : '立即重试'}</span>
           </button>
         </div>
-      ) : visibleTasks.length === 0 ? (
+      ) : pageTasks.length === 0 ? (
         <div className="prism-card rounded-2xl py-12 text-center space-y-2">
           <div className="text-xs sm:text-sm" style={{ color: 'var(--text-secondary)' }}>
             {debouncedQuery
-              ? `未找到包含「${searchInput.trim()}」的任务记录`
+              ? `未在全库找到包含「${debouncedQuery}」的任务记录`
               : '当前筛选下暂无任务记录'}
           </div>
           {debouncedQuery && (
@@ -919,6 +1218,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
               onClick={() => {
                 setSearchInput('')
                 setDebouncedQuery('')
+                setPage(1)
               }}
               className="prism-btn-secondary h-8 px-3 rounded-lg text-xs"
             >
@@ -1071,14 +1371,14 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
       )}
 
       {/* Bottom Pagination */}
-      {visibleTasks.length > 0 && (totalPages > 1 || selectedCount > 0) && (
+      {(totalMatched > 0 || pageTasks.length > 0) && (totalPages > 1 || selectedCount > 0) && (
         <PaginationBar
           position="bottom"
           page={safePage}
           totalPages={totalPages}
-          totalCount={visibleTasks.length}
+          totalCount={totalMatched}
           loading={loading}
-          onPageChange={setPage}
+          onPageChange={handlePageChange}
           leftSlot={selectedCount > 0 ? batchControlsSlot : undefined}
         />
       )}
@@ -1380,6 +1680,7 @@ export default function TasksPage({ initialFilter, onFilterChange }: Props) {
               : confirmState.rawTarget
             : undefined
         }
+        consequences={confirmState?.consequences}
         confirmLabel={confirmState?.confirmLabel || '确认'}
         tone={confirmState?.tone || 'danger'}
         loading={confirmBusy}

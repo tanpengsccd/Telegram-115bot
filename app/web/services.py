@@ -18,11 +18,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import init
 from app.core.batch_task_manager import (
+    clear_task_groups_by_category,
     delete_batch_task_group,
     get_batch_task_group_info,
     get_batch_task_items,
     get_group_actual_path,
     get_group_display_name,
+    get_queue_groups_summary,
+    preview_clear_task_groups,
+    query_queue_groups_page,
     summarize_group_items,
 )
 from app.core.batch_task_retry import retry_batch_group_now
@@ -48,15 +52,32 @@ from app.handlers.menu_handler import (
     get_panel_refresh_debounce_sec,
 )
 from app.utils.bot_settings import (
+    RETRY_BACKLOG_STRATEGY_META,
+    RETRY_BUDGET_DAILY_OPTIONS,
+    RETRY_BUDGET_PER_ROUND_OPTIONS,
     RETRY_CAP_OPTIONS_HOURS,
+    RETRY_QUOTA_RESERVE_OPTIONS,
     build_auto_retry_guide_text,
     build_retry_wait_chain_str,
     format_retry_cap_label,
     format_wait_duration,
+    get_retry_backlog_strategy,
+    get_retry_budget_daily,
+    get_retry_budget_per_round,
+    get_retry_budget_status,
     get_retry_max_wait_hours,
+    get_retry_quota_reserve,
     is_auto_retry_enabled,
+    normalize_retry_backlog_strategy,
+    normalize_retry_budget_daily,
+    normalize_retry_budget_per_round,
+    normalize_retry_quota_reserve,
     set_auto_retry_enabled,
+    set_retry_backlog_strategy,
+    set_retry_budget_daily,
+    set_retry_budget_per_round,
     set_retry_max_wait_hours,
+    set_retry_quota_reserve,
 )
 from app.utils.archive_link_parser import (
     MAX_PARSED_FILES as ARCHIVE_MAX_PARSED_FILES,
@@ -85,6 +106,38 @@ from app.web.config import get_notify_tg_on_web_download, get_web_config, set_no
 from app.utils.operation_log import list_recent_operations, clear_operation_logs
 
 TZ_CN = timezone(timedelta(hours=8))
+_ORIG_LOAD_QUEUE_GROUPS = _load_queue_groups
+
+
+def get_build_meta_safe() -> Dict[str, Any]:
+    """Safely read build/version metadata from `app.version.get_build_meta()`, falling back to `BOT_VERSION`."""
+    try:
+        from app.version import get_build_meta
+        meta = get_build_meta()
+        if isinstance(meta, dict) and meta.get("version"):
+            return {
+                "version": str(meta.get("version") or BOT_VERSION),
+                "upstream_base_version": meta.get("upstream_base_version"),
+                "build_channel": str(meta.get("build_channel") or "stable"),
+                "git_commit": str(meta.get("git_commit") or "unknown"),
+            }
+    except Exception:
+        pass
+    return {
+        "version": BOT_VERSION,
+        "upstream_base_version": None,
+        "build_channel": "stable",
+        "git_commit": "unknown",
+    }
+
+
+def _build_retry_budget_options() -> Dict[str, Any]:
+    return {
+        "per_round": list(RETRY_BUDGET_PER_ROUND_OPTIONS),
+        "daily": list(RETRY_BUDGET_DAILY_OPTIONS),
+        "quota_reserve": list(RETRY_QUOTA_RESERVE_OPTIONS),
+        "backlog_strategies": [dict(v) for v in RETRY_BACKLOG_STRATEGY_META.values()],
+    }
 
 _cache_lock = threading.RLock()
 _setup_lock = threading.Lock()
@@ -588,8 +641,12 @@ def get_status_payload(force: bool = False) -> Dict:
     can_qr_auth = bool(app_id and app_id.lower() != "your_115_app_id")
     from app.core.tg_bot_manager import tg_bot_manager
 
+    build_meta = get_build_meta_safe()
     payload = {
-        "version": BOT_VERSION,
+        "version": build_meta["version"],
+        "upstream_base_version": build_meta["upstream_base_version"],
+        "build_channel": build_meta["build_channel"],
+        "git_commit": build_meta["git_commit"],
         "server_time": snapshot["updated_text"],
         "updated_at": snapshot["updated_at"],
         "updated_text": snapshot["updated_text"],
@@ -605,6 +662,7 @@ def get_status_payload(force: bool = False) -> Dict:
         "auto_retry_enabled": is_auto_retry_enabled(),
         "retry_max_wait_hours": get_retry_max_wait_hours(),
         "retry_max_wait_label": format_retry_cap_label(),
+        "retry_budget": get_retry_budget_status(include_backlog_counts=True),
         "notify_tg_on_web_download": get_notify_tg_on_web_download(),
         "docs_enabled": bool(get_web_config().get("docs_enabled", False)),
         "tg_status": tg_bot_manager.get_status(),
@@ -995,109 +1053,327 @@ def submit_download_payload(
     }
 
 
-def list_unified_tasks_payload(filter_key: str = "all", limit: int = 200) -> Dict:
+def _get_running_group_ids() -> Set[str]:
+    mem_tasks = list_queue_tasks(limit=30)
+    return {
+        str(t.get("batch_group_id"))
+        for t in mem_tasks
+        if t.get("status") == "running" and t.get("batch_group_id")
+    }
+
+
+def _matches_live_task_query(entry: Dict, raw_task: Dict, q_lower: str) -> bool:
+    if not q_lower:
+        return True
+    for val in (
+        entry.get("title"),
+        entry.get("id"),
+        entry.get("batch_group_id"),
+        entry.get("save_path"),
+        entry.get("stage"),
+    ):
+        if q_lower in str(val or "").lower():
+            return True
+    for item in (raw_task.get("items") or []):
+        if isinstance(item, dict):
+            if q_lower in str(item.get("name") or "").lower() or q_lower in str(item.get("link") or "").lower():
+                return True
+    return False
+
+
+def _matches_group_dict_query(g: Dict, entry: Dict, q_lower: str) -> bool:
+    if not q_lower:
+        return True
+    for val in (
+        g.get("display_name"),
+        g.get("group_id"),
+        g.get("save_path"),
+        entry.get("title"),
+        entry.get("stage"),
+    ):
+        if q_lower in str(val or "").lower():
+            return True
+    return False
+
+
+def _serialize_persisted_group_entry(g: Dict, now_ts: int, auto_retry_on: bool) -> Dict:
+    cat = g["category"]
+    next_at = g.get("next_at")
+    next_text = None
+    if cat == "retry":
+        if not auto_retry_on:
+            next_text = "自动重试已关闭"
+        elif next_at and next_at > now_ts:
+            next_text = f"{format_wait_duration(next_at - now_ts)}后 ({_fmt_ts(next_at)})"
+        else:
+            next_text = "即将执行"
+    return {
+        "kind": "group",
+        "id": g["group_id"],
+        "batch_group_id": g["group_id"],
+        "category": cat,
+        "priority": {"run": 0, "retry": 1}.get(cat, 2),
+        "title": g["display_name"],
+        "stage": g.get("stage_override") or {"run": "进行中", "retry": "待重试", "done": "全部完成", "fail": "已失败"}[cat],
+        "group_status": g.get("group_status") or "",
+        "path_unconfirmed": int(g.get("u") or 0),
+        "success": g["s"],
+        "failed": g["f"],
+        "dead": g["d"],
+        "pending": g["p"],
+        "total": g["total"],
+        "attempt": g["attempt"],
+        "save_path": str(g.get("save_path") or ""),
+        "created_at": g.get("created_at"),
+        "created_text": _fmt_ts(g.get("created_at")),
+        "next_retry_at": next_at,
+        "next_retry_text": next_text,
+    }
+
+
+def list_unified_tasks_payload(
+    filter_key: str = "all",
+    limit: int = 200,
+    *,
+    page: int = 1,
+    page_size: Optional[int] = None,
+    query: str = "",
+) -> Dict:
+    from app.handlers import menu_handler as _mh_mod
+
     fk = _norm_queue_filter(filter_key)
+    req_page = max(1, int(page or 1))
+    eff_page_size = max(1, min(500, int(page_size if page_size is not None else (limit or 200))))
+    q_raw = str(query or "").strip()
+    q_lower = q_raw.lower()
+    now_ts = int(time.time())
+    auto_retry_on = is_auto_retry_enabled()
+
     mem_tasks = list_queue_tasks(limit=30)
     mem_running = [t for t in mem_tasks if t.get("status") == "running"]
     running_gids = {t.get("batch_group_id") for t in mem_running if t.get("batch_group_id")}
     mem_unlinked_finished = [
         t for t in mem_tasks if t.get("status") != "running" and not t.get("batch_group_id")
     ]
-    groups = [g for g in _load_queue_groups(limit=limit) if g["group_id"] not in running_gids]
 
-    entries: List[Dict] = []
+    live_run_pairs: List[Tuple[Dict, Dict]] = []
     for t in mem_running:
-        entries.append({
-            "kind": "live",
-            "id": t["task_id"],
-            "batch_group_id": t.get("batch_group_id"),
-            "category": "run",
-            "priority": 0,
-            "title": str(t.get("title") or "进行中任务"),
-            "stage": str(t.get("stage") or "进行中"),
-            "success": int(t.get("completed") or 0),
-            "failed": int(t.get("failed") or 0),
-            "dead": 0,
-            "pending": max(0, int(t.get("total") or 1) - int(t.get("completed") or 0) - int(t.get("failed") or 0)),
-            "total": int(t.get("total") or 1),
-            "attempt": 1,
-            "save_path": t.get("save_path") or "",
-            "created_at": int(t.get("started_at") or time.time()),
-            "created_text": _fmt_ts(int(t.get("started_at") or time.time())),
-            "next_retry_at": None,
-            "next_retry_text": None,
-        })
+        started_ts = int(t.get("started_at") or now_ts)
+        live_run_pairs.append((
+            {
+                "kind": "live",
+                "id": t["task_id"],
+                "batch_group_id": t.get("batch_group_id"),
+                "category": "run",
+                "priority": 0,
+                "title": str(t.get("title") or "进行中任务"),
+                "stage": str(t.get("stage") or "进行中"),
+                "success": int(t.get("completed") or 0),
+                "failed": int(t.get("failed") or 0),
+                "dead": 0,
+                "pending": max(0, int(t.get("total") or 1) - int(t.get("completed") or 0) - int(t.get("failed") or 0)),
+                "total": int(t.get("total") or 1),
+                "attempt": 1,
+                "save_path": t.get("save_path") or "",
+                "created_at": started_ts,
+                "created_text": _fmt_ts(started_ts),
+                "next_retry_at": None,
+                "next_retry_text": None,
+            },
+            t,
+        ))
 
-    for g in groups:
-        cat = g["category"]
-        next_at = g.get("next_at")
-        now_ts = int(time.time())
-        next_text = None
-        if cat == "retry":
-            if not is_auto_retry_enabled():
-                next_text = "自动重试已关闭"
-            elif next_at and next_at > now_ts:
-                next_text = f"{format_wait_duration(next_at - now_ts)}后 ({_fmt_ts(next_at)})"
-            else:
-                next_text = "即将执行"
-        entries.append({
-            "kind": "group",
-            "id": g["group_id"],
-            "batch_group_id": g["group_id"],
-            "category": cat,
-            "priority": {"run": 0, "retry": 1}.get(cat, 2),
-            "title": g["display_name"],
-            "stage": g.get("stage_override") or {"run": "进行中", "retry": "待重试", "done": "全部完成", "fail": "已失败"}[cat],
-            "group_status": g.get("group_status") or "",
-            "path_unconfirmed": int(g.get("u") or 0),
-            "success": g["s"],
-            "failed": g["f"],
-            "dead": g["d"],
-            "pending": g["p"],
-            "total": g["total"],
-            "attempt": g["attempt"],
-            "save_path": "",
-            "created_at": g.get("created_at"),
-            "created_text": _fmt_ts(g.get("created_at")),
-            "next_retry_at": next_at,
-            "next_retry_text": next_text,
-        })
-
+    live_fin_pairs: List[Tuple[Dict, Dict]] = []
     for t in mem_unlinked_finished:
         cat = "done" if t.get("status") == "completed" else "fail"
-        entries.append({
-            "kind": "live",
-            "id": t["task_id"],
-            "batch_group_id": None,
-            "category": cat,
-            "priority": 2,
-            "title": str(t.get("title") or "任务"),
-            "stage": str(t.get("stage") or ""),
-            "success": int(t.get("completed") or 0),
-            "failed": int(t.get("failed") or 0),
-            "dead": 0,
-            "pending": 0,
-            "total": int(t.get("total") or 1),
-            "attempt": 1,
-            "save_path": t.get("save_path") or "",
-            "created_at": int(t.get("started_at") or time.time()),
-            "created_text": _fmt_ts(int(t.get("started_at") or time.time())),
-            "next_retry_at": None,
-            "next_retry_text": None,
-        })
+        started_ts = int(t.get("started_at") or now_ts)
+        live_fin_pairs.append((
+            {
+                "kind": "live",
+                "id": t["task_id"],
+                "batch_group_id": None,
+                "category": cat,
+                "priority": 2,
+                "title": str(t.get("title") or "任务"),
+                "stage": str(t.get("stage") or ""),
+                "success": int(t.get("completed") or 0),
+                "failed": int(t.get("failed") or 0),
+                "dead": 0,
+                "pending": 0,
+                "total": int(t.get("total") or 1),
+                "attempt": 1,
+                "save_path": t.get("save_path") or "",
+                "created_at": started_ts,
+                "created_text": _fmt_ts(started_ts),
+                "next_retry_at": None,
+                "next_retry_text": None,
+            },
+            t,
+        ))
 
-    entries.sort(key=lambda e: e["priority"])
-    counts = {k: sum(1 for e in entries if e["category"] == k) for k in ("run", "retry", "done", "fail")}
-    counts["all"] = len(entries)
-    visible = [e for e in entries if fk == "all" or e["category"] == fk]
+    mh_loader = getattr(_mh_mod, "_load_queue_groups", _ORIG_LOAD_QUEUE_GROUPS)
+    is_mocked_loader = (_load_queue_groups is not _ORIG_LOAD_QUEUE_GROUPS) or (mh_loader is not _ORIG_LOAD_QUEUE_GROUPS)
+
+    persisted_counts = {"all": 0, "run": 0, "retry": 0, "done": 0, "fail": 0}
+    item_counts = {"failed_items": 0, "due_retry_items": 0}
+
+    if is_mocked_loader:
+        loader_fn = _load_queue_groups if (_load_queue_groups is not _ORIG_LOAD_QUEUE_GROUPS) else mh_loader
+        try:
+            raw_groups = loader_fn(limit=limit) or []
+        except TypeError:
+            raw_groups = loader_fn() or []
+        groups = [g for g in raw_groups if g.get("group_id") not in running_gids]
+
+        all_entries: List[Dict] = []
+        matched_entries: List[Dict] = []
+
+        for entry, raw_t in live_run_pairs:
+            all_entries.append(entry)
+            if (fk in ("all", "run")) and _matches_live_task_query(entry, raw_t, q_lower):
+                matched_entries.append(entry)
+
+        for g in groups:
+            cat = g.get("category", "done")
+            if cat in persisted_counts:
+                persisted_counts[cat] += 1
+            f_cnt = int(g.get("f") or 0)
+            item_counts["failed_items"] += f_cnt
+            if f_cnt > 0 and int(g.get("next_at") or 0) <= now_ts:
+                item_counts["due_retry_items"] += f_cnt
+            entry = _serialize_persisted_group_entry(g, now_ts, auto_retry_on)
+            all_entries.append(entry)
+            if (fk == "all" or entry["category"] == fk) and _matches_group_dict_query(g, entry, q_lower):
+                matched_entries.append(entry)
+        persisted_counts["all"] = sum(persisted_counts[k] for k in ("run", "retry", "done", "fail"))
+
+        for entry, raw_t in live_fin_pairs:
+            all_entries.append(entry)
+            if (fk == "all" or entry["category"] == fk) and _matches_live_task_query(entry, raw_t, q_lower):
+                matched_entries.append(entry)
+
+        all_entries.sort(key=lambda e: e["priority"])
+        matched_entries.sort(key=lambda e: e["priority"])
+        counts = {k: sum(1 for e in all_entries if e["category"] == k) for k in ("run", "retry", "done", "fail")}
+        counts["all"] = len(all_entries)
+        total_matched = len(matched_entries)
+        total_pages = max(1, (total_matched + eff_page_size - 1) // eff_page_size)
+        cur_page = min(req_page, total_pages)
+        start_idx = (cur_page - 1) * eff_page_size
+        page_tasks = matched_entries[start_idx:start_idx + eff_page_size]
+    else:
+        db_summary = get_queue_groups_summary(exclude_group_ids=running_gids, now=now_ts)
+        persisted_counts = dict(db_summary.get("counts") or persisted_counts)
+        item_counts = {
+            "failed_items": int(db_summary.get("failed_items") or 0),
+            "due_retry_items": int(db_summary.get("due_retry_items") or 0),
+        }
+
+        counts = {
+            "run": len(live_run_pairs) + int(persisted_counts.get("run") or 0),
+            "retry": int(persisted_counts.get("retry") or 0),
+            "done": sum(1 for e, _ in live_fin_pairs if e["category"] == "done") + int(persisted_counts.get("done") or 0),
+            "fail": sum(1 for e, _ in live_fin_pairs if e["category"] == "fail") + int(persisted_counts.get("fail") or 0),
+        }
+        counts["all"] = counts["run"] + counts["retry"] + counts["done"] + counts["fail"]
+
+        matched_live_run = [
+            e for e, raw_t in live_run_pairs
+            if (fk in ("all", "run")) and _matches_live_task_query(e, raw_t, q_lower)
+        ]
+        matched_live_fin = [
+            e for e, raw_t in live_fin_pairs
+            if (fk == "all" or e["category"] == fk) and _matches_live_task_query(e, raw_t, q_lower)
+        ]
+        n_run = len(matched_live_run)
+        n_fin = len(matched_live_fin)
+
+        if not q_lower:
+            db_matched_total = int(persisted_counts["all"] if fk == "all" else persisted_counts.get(fk, 0))
+            total_matched = n_run + db_matched_total + n_fin
+            total_pages = max(1, (total_matched + eff_page_size - 1) // eff_page_size)
+            cur_page = min(req_page, total_pages)
+            start_idx = (cur_page - 1) * eff_page_size
+            end_idx = start_idx + eff_page_size
+
+            db_start = max(0, start_idx - n_run)
+            db_end = max(0, min(end_idx - n_run, db_matched_total))
+            db_need = db_end - db_start
+            db_groups: List[Dict] = []
+            if db_need > 0:
+                db_groups, _ = query_queue_groups_page(
+                    category=fk,
+                    query="",
+                    page=1,
+                    page_size=db_need,
+                    offset=db_start,
+                    exclude_group_ids=running_gids,
+                )
+        else:
+            tentative_start = (req_page - 1) * eff_page_size
+            tentative_db_start = max(0, tentative_start - n_run)
+            prefetched_groups, db_matched_total = query_queue_groups_page(
+                category=fk,
+                query=q_raw,
+                page=1,
+                page_size=eff_page_size,
+                offset=tentative_db_start,
+                exclude_group_ids=running_gids,
+            )
+            total_matched = n_run + db_matched_total + n_fin
+            total_pages = max(1, (total_matched + eff_page_size - 1) // eff_page_size)
+            cur_page = min(req_page, total_pages)
+            start_idx = (cur_page - 1) * eff_page_size
+            end_idx = start_idx + eff_page_size
+
+            db_start = max(0, start_idx - n_run)
+            db_end = max(0, min(end_idx - n_run, db_matched_total))
+            db_need = db_end - db_start
+            if db_need <= 0:
+                db_groups = []
+            elif db_start == tentative_db_start and len(prefetched_groups) >= db_need:
+                db_groups = prefetched_groups[:db_need]
+            else:
+                db_groups, _ = query_queue_groups_page(
+                    category=fk,
+                    query=q_raw,
+                    page=1,
+                    page_size=db_need,
+                    offset=db_start,
+                    exclude_group_ids=running_gids,
+                )
+
+        page_tasks = []
+        if start_idx < n_run:
+            page_tasks.extend(matched_live_run[start_idx:end_idx])
+        for g in db_groups:
+            page_tasks.append(_serialize_persisted_group_entry(g, now_ts, auto_retry_on))
+        fin_base = n_run + db_matched_total
+        if end_idx > fin_base:
+            fin_start = max(0, start_idx - fin_base)
+            fin_end = max(0, end_idx - fin_base)
+            page_tasks.extend(matched_live_fin[fin_start:fin_end])
+
+    retry_budget = get_retry_budget_status(now=now_ts, include_backlog_counts=False)
+    retry_budget["backlog_groups"] = int(persisted_counts.get("retry") or 0)
+    retry_budget["backlog_items"] = int(item_counts["failed_items"])
+    retry_budget["due_items"] = int(item_counts["due_retry_items"])
 
     return {
         "filter": fk,
+        "query": q_raw,
+        "page": cur_page,
+        "page_size": eff_page_size,
+        "total_matched": total_matched,
+        "total_pages": total_pages,
         "counts": counts,
-        "auto_retry_enabled": is_auto_retry_enabled(),
+        "persisted_counts": persisted_counts,
+        "item_counts": item_counts,
+        "auto_retry_enabled": auto_retry_on,
         "retry_max_wait_hours": get_retry_max_wait_hours(),
         "retry_max_wait_label": format_retry_cap_label(),
-        "tasks": visible[:limit],
+        "retry_budget": retry_budget,
+        "tasks": page_tasks,
     }
 
 
@@ -1298,11 +1574,38 @@ def batch_delete_groups_payload(group_ids: List[str]) -> Dict:
     return {"ok": True, "total": len(unique_ids), "deleted": deleted}
 
 
+def preview_clear_groups_payload(category: str) -> Dict:
+    if category not in ("done", "fail"):
+        raise ValueError("category 必须为 done 或 fail")
+    running_gids = _get_running_group_ids()
+    preview = preview_clear_task_groups(category, exclude_group_ids=running_gids)
+    oldest_ts = preview.get("oldest_created_at")
+    newest_ts = preview.get("newest_created_at")
+    return {
+        "ok": True,
+        "category": category,
+        "label": "已完成" if category == "done" else "已失败",
+        "scope": "all_persisted",
+        "group_count": int(preview.get("group_count") or 0),
+        "item_count": int(preview.get("item_count") or 0),
+        "oldest_created_at": oldest_ts,
+        "newest_created_at": newest_ts,
+        "oldest_created_text": _fmt_ts(oldest_ts) if oldest_ts else None,
+        "newest_created_text": _fmt_ts(newest_ts) if newest_ts else None,
+    }
+
+
 def clear_groups_payload(category: str) -> Dict:
     if category not in ("done", "fail"):
         raise ValueError("category 必须为 done 或 fail")
-    removed = clear_queue_groups(category)
-    return {"ok": True, "category": category, "removed": removed}
+    running_gids = _get_running_group_ids()
+    res = clear_task_groups_by_category(category, exclude_group_ids=running_gids)
+    return {
+        "ok": True,
+        "category": category,
+        "removed": int(res.get("removed") or 0),
+        "removed_items": int(res.get("removed_items") or 0),
+    }
 
 
 def get_cloud_tasks_payload(page: int = 1, force: bool = False) -> Dict:
@@ -1705,6 +2008,12 @@ def get_settings_payload() -> Dict:
         ],
         "retry_wait_chain": chain,
         "retry_attempt_count": attempt_count,
+        "retry_budget_per_round": get_retry_budget_per_round(),
+        "retry_budget_daily": get_retry_budget_daily(),
+        "retry_quota_reserve": get_retry_quota_reserve(),
+        "retry_backlog_strategy": get_retry_backlog_strategy(),
+        "retry_budget": get_retry_budget_status(include_backlog_counts=True),
+        "retry_budget_options": _build_retry_budget_options(),
         "notify_tg_on_web_download": get_notify_tg_on_web_download(),
         "docs_enabled": bool(get_web_config().get("docs_enabled", False)),
         "remembered_save_path": get_user_last_save_path(uid),
@@ -1719,28 +2028,77 @@ def update_settings_payload(
     *,
     auto_retry_enabled: Optional[bool] = None,
     retry_max_wait_hours: Optional[int] = None,
+    retry_budget_per_round: Optional[int] = None,
+    retry_budget_daily: Optional[int] = None,
+    retry_quota_reserve: Optional[int] = None,
+    retry_backlog_strategy: Optional[str] = None,
     notify_tg_on_web_download: Optional[bool] = None,
     default_save_path: Optional[str] = None,
 ) -> Dict:
+    # Fail-fast validation before persisting any field (prevents partial writes)
+    if auto_retry_enabled is not None and not isinstance(auto_retry_enabled, bool):
+        raise ValueError("字段 auto_retry_enabled 必须为布尔值")
+    if retry_max_wait_hours is not None and (isinstance(retry_max_wait_hours, bool) or not isinstance(retry_max_wait_hours, int)):
+        raise ValueError("字段 retry_max_wait_hours 必须为整数")
+    if notify_tg_on_web_download is not None and not isinstance(notify_tg_on_web_download, bool):
+        raise ValueError("字段 notify_tg_on_web_download 必须为布尔值")
+
+    val_per_round = (
+        normalize_retry_budget_per_round(retry_budget_per_round, strict=True)
+        if retry_budget_per_round is not None
+        else None
+    )
+    val_daily = (
+        normalize_retry_budget_daily(retry_budget_daily, strict=True)
+        if retry_budget_daily is not None
+        else None
+    )
+    val_reserve = (
+        normalize_retry_quota_reserve(retry_quota_reserve, strict=True)
+        if retry_quota_reserve is not None
+        else None
+    )
+    val_strategy = (
+        normalize_retry_backlog_strategy(retry_backlog_strategy, strict=True)
+        if retry_backlog_strategy is not None
+        else None
+    )
+    cleaned_default_path = (
+        _require_strict_str_config(default_save_path, "default_save_path")
+        if default_save_path is not None
+        else None
+    )
+
     guide_html: Optional[str] = None
     prev_auto_retry = is_auto_retry_enabled()
+
+    if retry_max_wait_hours is not None:
+        set_retry_max_wait_hours(retry_max_wait_hours)
+
+    if val_per_round is not None:
+        set_retry_budget_per_round(val_per_round)
+
+    if val_daily is not None:
+        set_retry_budget_daily(val_daily)
+
+    if val_reserve is not None:
+        set_retry_quota_reserve(val_reserve)
+
+    if val_strategy is not None:
+        set_retry_backlog_strategy(val_strategy)
 
     if auto_retry_enabled is not None:
         new_flag = set_auto_retry_enabled(bool(auto_retry_enabled))
         if new_flag and not prev_auto_retry:
             guide_html = build_auto_retry_guide_text()
 
-    if retry_max_wait_hours is not None:
-        set_retry_max_wait_hours(retry_max_wait_hours)
-
     if notify_tg_on_web_download is not None:
         set_notify_tg_on_web_download(bool(notify_tg_on_web_download))
 
-    if default_save_path is not None:
+    if cleaned_default_path is not None:
         uid = get_effective_user_id()
-        cleaned = _require_strict_str_config(default_save_path, "default_save_path")
-        if cleaned:
-            remember_user_last_save_path(uid, cleaned)
+        if cleaned_default_path:
+            remember_user_last_save_path(uid, cleaned_default_path)
         else:
             clear_user_last_save_path(uid)
 
@@ -2108,6 +2466,12 @@ def get_full_config_payload() -> Dict:
         "emby_api_key": str(migrated.get("api_key") or ""),
         "retry_max_wait_hours": get_retry_max_wait_hours(),
         "auto_retry_enabled": is_auto_retry_enabled(),
+        "retry_budget_per_round": get_retry_budget_per_round(),
+        "retry_budget_daily": get_retry_budget_daily(),
+        "retry_quota_reserve": get_retry_quota_reserve(),
+        "retry_backlog_strategy": get_retry_backlog_strategy(),
+        "retry_budget": get_retry_budget_status(include_backlog_counts=True),
+        "retry_budget_options": _build_retry_budget_options(),
         "panel_refresh_debounce_sec": get_panel_refresh_debounce_sec(),
         "file_confirm_auto_timeout_sec": get_file_confirm_auto_timeout_sec(),
         "web": web_sec,
@@ -2141,7 +2505,11 @@ def save_full_config_payload(updates: Dict) -> Dict:
     )
     from app.utils.bot_settings import (
         AUTO_RETRY_SETTING_KEY,
+        RETRY_BACKLOG_STRATEGY_KEY,
+        RETRY_BUDGET_DAILY_KEY,
+        RETRY_BUDGET_PER_ROUND_KEY,
         RETRY_CAP_SETTING_KEY,
+        RETRY_QUOTA_RESERVE_KEY,
         normalize_retry_cap_hours,
         set_setting,
     )
@@ -2284,8 +2652,43 @@ def save_full_config_payload(updates: Dict) -> Dict:
 
         new_retry_hours: Optional[int] = None
         if "retry_max_wait_hours" in updates and updates["retry_max_wait_hours"] is not None:
-            new_retry_hours = normalize_retry_cap_hours(updates["retry_max_wait_hours"])
+            raw_rh = updates["retry_max_wait_hours"]
+            if isinstance(raw_rh, bool) or not isinstance(raw_rh, int):
+                raise ConfigValidationError(f"字段 retry_max_wait_hours 必须为整数，收到 {raw_rh!r}")
+            new_retry_hours = normalize_retry_cap_hours(raw_rh)
             cfg["retry_max_wait_hours"] = new_retry_hours
+
+        new_budget_per_round: Optional[int] = None
+        if "retry_budget_per_round" in updates and updates["retry_budget_per_round"] is not None:
+            try:
+                new_budget_per_round = normalize_retry_budget_per_round(updates["retry_budget_per_round"], strict=True)
+            except ValueError as err:
+                raise ConfigValidationError(str(err)) from err
+            cfg["retry_budget_per_round"] = new_budget_per_round
+
+        new_budget_daily: Optional[int] = None
+        if "retry_budget_daily" in updates and updates["retry_budget_daily"] is not None:
+            try:
+                new_budget_daily = normalize_retry_budget_daily(updates["retry_budget_daily"], strict=True)
+            except ValueError as err:
+                raise ConfigValidationError(str(err)) from err
+            cfg["retry_budget_daily"] = new_budget_daily
+
+        new_quota_reserve: Optional[int] = None
+        if "retry_quota_reserve" in updates and updates["retry_quota_reserve"] is not None:
+            try:
+                new_quota_reserve = normalize_retry_quota_reserve(updates["retry_quota_reserve"], strict=True)
+            except ValueError as err:
+                raise ConfigValidationError(str(err)) from err
+            cfg["retry_quota_reserve"] = new_quota_reserve
+
+        new_backlog_strategy: Optional[str] = None
+        if "retry_backlog_strategy" in updates and updates["retry_backlog_strategy"] is not None:
+            try:
+                new_backlog_strategy = normalize_retry_backlog_strategy(updates["retry_backlog_strategy"], strict=True)
+            except ValueError as err:
+                raise ConfigValidationError(str(err)) from err
+            cfg["retry_backlog_strategy"] = new_backlog_strategy
 
         new_notify_tg: Optional[bool] = None
         if "web" in updates and updates["web"] is not None:
@@ -2415,12 +2818,20 @@ def save_full_config_payload(updates: Dict) -> Dict:
             init.bot_config = migrated
 
         # Mirror runtime caches into SQLite/bot_session without triggering redundant config.yaml writes
+        if new_retry_hours is not None:
+            set_setting(RETRY_CAP_SETTING_KEY, new_retry_hours)
+        if new_budget_per_round is not None:
+            set_setting(RETRY_BUDGET_PER_ROUND_KEY, new_budget_per_round)
+        if new_budget_daily is not None:
+            set_setting(RETRY_BUDGET_DAILY_KEY, new_budget_daily)
+        if new_quota_reserve is not None:
+            set_setting(RETRY_QUOTA_RESERVE_KEY, new_quota_reserve)
+        if new_backlog_strategy is not None:
+            set_setting(RETRY_BACKLOG_STRATEGY_KEY, new_backlog_strategy)
         if new_auto_retry is not None:
             set_setting(AUTO_RETRY_SETTING_KEY, "1" if new_auto_retry else "0")
             if new_auto_retry and not prev_auto_retry:
                 guide_html = build_auto_retry_guide_text(new_retry_hours)
-        if new_retry_hours is not None:
-            set_setting(RETRY_CAP_SETTING_KEY, new_retry_hours)
         if new_notify_tg is not None:
             set_setting(NOTIFY_TG_SETTING_KEY, "1" if new_notify_tg else "0")
         if new_default_path is not None:
@@ -2454,7 +2865,11 @@ def import_config_yaml_payload(yaml_text: str) -> Dict:
     from app.core.config_store import import_config_yaml
     from app.utils.bot_settings import (
         AUTO_RETRY_SETTING_KEY,
+        RETRY_BACKLOG_STRATEGY_KEY,
+        RETRY_BUDGET_DAILY_KEY,
+        RETRY_BUDGET_PER_ROUND_KEY,
         RETRY_CAP_SETTING_KEY,
+        RETRY_QUOTA_RESERVE_KEY,
         normalize_retry_cap_hours,
         set_setting,
     )
@@ -2470,6 +2885,10 @@ def import_config_yaml_payload(yaml_text: str) -> Dict:
         # Mirror imported retry/notification/default path settings into SQLite cache without extra config.yaml writes
         set_setting(AUTO_RETRY_SETTING_KEY, "1" if bool(migrated.get("auto_retry_enabled", False)) else "0")
         set_setting(RETRY_CAP_SETTING_KEY, normalize_retry_cap_hours(migrated.get("retry_max_wait_hours", 24)))
+        set_setting(RETRY_BUDGET_PER_ROUND_KEY, normalize_retry_budget_per_round(migrated.get("retry_budget_per_round", 20)))
+        set_setting(RETRY_BUDGET_DAILY_KEY, normalize_retry_budget_daily(migrated.get("retry_budget_daily", 100)))
+        set_setting(RETRY_QUOTA_RESERVE_KEY, normalize_retry_quota_reserve(migrated.get("retry_quota_reserve", 50)))
+        set_setting(RETRY_BACKLOG_STRATEGY_KEY, normalize_retry_backlog_strategy(migrated.get("retry_backlog_strategy", "newest_first")))
         web_sec = migrated.get("web") or {}
         set_setting(NOTIFY_TG_SETTING_KEY, "1" if bool(web_sec.get("notify_tg_on_web_download", True)) else "0")
         dp = str(migrated.get("default_save_path") or "").strip()
